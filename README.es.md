@@ -146,6 +146,12 @@ Reproducción libmpv integrada con posición, audio, subtítulos, Anime4K y epis
 
 ![Reproductor nativo Windows con Anime4K y subtítulos](docs/img/current/native-player.webp)
 
+### Anime de temporada
+
+Filtra el catálogo por género y ordénalo por puntuación, popularidad o tendencias. Abre la ficha de una serie antes de añadirla.
+
+![Catálogo de temporada con filtros por género](docs/img/current/anime-season.webp)
+
 ### Calendario de estrenos
 
 Consulta estrenos por día y cambia entre semana y agenda. Los horarios dependen de los metadatos del catálogo.
@@ -173,11 +179,11 @@ flowchart LR
 
 Cine mantiene biblioteca y navegación propias, sin mezclar títulos con anime.
 
-![Biblioteca de Cine](docs/img/current/cine.webp)
+![Inicio de Cine con Breaking Bad](docs/img/current/cine.webp)
 
 ## Android
 
-El complemento es otro proyecto Kotlin/Jetpack Compose en la carpeta hermana `animanga-android`; su código y APK no se incluyen aquí.
+[AniManga Studio para Android](https://github.com/RoierOc/AniManga_Studio_Android) es un proyecto independiente en Kotlin y Jetpack Compose. Su repositorio incluye el código, la guía de compilación y la documentación de arquitectura.
 
 - Biblioteca y descargas locales mediante MangaDex y extensiones compatibles.
 - Lectura offline sin depender del PC para títulos de fuentes del móvil.

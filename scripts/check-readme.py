@@ -40,7 +40,7 @@ def main():
     expected = {
         'home.webp', 'manga-library.webp', 'tomo-builder.webp',
         'anime-library.webp', 'anime-detail.webp', 'native-player.webp',
-        'anime-schedule.webp', 'cine.webp', 'manga-versions.webp',
+        'anime-season.webp', 'anime-schedule.webp', 'cine.webp', 'manga-versions.webp',
         'manga-translation.webp', 'manga-model-selector.webp',
     }
     assert {p.name for p in screenshots} == expected, 'Reviewed screenshot set does not match'

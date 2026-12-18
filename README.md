@@ -146,6 +146,12 @@ Integrated libmpv playback with timeline, audio, subtitles, Anime4K and episode 
 
 ![Native Windows player with Anime4K and subtitles](docs/img/current/native-player.webp)
 
+### Seasonal discovery
+
+Browse the season by genre and switch between score, popularity and trending releases. Open a title to inspect its details before adding it.
+
+![Seasonal anime catalog with genre filters](docs/img/current/anime-season.webp)
+
 ### Airing calendar
 
 See releases by day and switch between weekly and agenda views. Times depend on catalog metadata.
@@ -173,11 +179,11 @@ flowchart LR
 
 Cinema mode has its own library and navigation, without mixing titles into the anime collection.
 
-![Cinema library](docs/img/current/cine.webp)
+![Cinema home featuring Breaking Bad](docs/img/current/cine.webp)
 
 ## Android
 
-The companion is a separate Kotlin/Jetpack Compose project in the sibling folder `animanga-android`; its code and APK are not included here.
+[AniManga Studio for Android](https://github.com/RoierOc/AniManga_Studio_Android) is a separate Kotlin and Jetpack Compose project. Its repository contains the source, build guide and architecture documentation.
 
 - Local manga library and downloads through MangaDex and compatible extensions.
 - Offline manga reading without requiring an active PC for mobile-source titles.
