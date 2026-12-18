@@ -13,18 +13,21 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0  # necesario para el diff de "solo archivos cambiados"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           # Igual que el venv local (3.14.3): si CI corre en otra menor, un fallo de sintaxis
           # o de stdlib sólo aparece en uno de los dos lados.
           python-version: "3.14"
 
       - name: Instalar dependencias de pruebas
-        run: python -m pip install -r requirements-ci.txt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install -r requirements-ci.txt
 
       - name: Comprobar documentación
         run: python scripts/check-readme.py
@@ -65,15 +68,15 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: pnpm/action-setup@v4
         with:
           version: 9
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
