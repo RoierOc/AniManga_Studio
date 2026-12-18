@@ -5,68 +5,59 @@ import { formatBytes } from '@/lib/format'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
+import { batchFolders, batchMatches } from '@/lib/animeBatchSelection'
+import { useModal } from '@/lib/useModal'
 
-const store = useAnimeStore()
+const props = defineProps({ controller: { type: Object, default: null } })
+const store = props.controller || useAnimeStore()
 const selector = computed(() => store.batchSelector)
 const selected = ref(new Set())
+const modal = ref(null)
+const folders = computed(() => batchFolders(selector.value?.files || []))
+const review = computed(() => {
+  if (props.controller) return store.reviewSelection(selector.value?.files || [], selected.value)
+  try {
+    const total = store.library.find(anime => anime.id === selector.value?.animeId)?.total_episodes || 0
+    return { matches: batchMatches(selector.value?.files || [], [...selected.value], total), error: '' }
+  } catch (error) { return { matches: {}, error: error.message, issues: error.issues || {} } }
+})
+useModal(() => !!selector.value, close, modal)
 
 watch(() => selector.value?.files, () => {
-  selected.value = new Set((selector.value?.files || []).filter(f => f.selected).map(f => f.id))
+  selected.value = new Set(props.controller ? (selector.value?.files || []).filter(f => f.selected && !f.other_series).map(f => f.id) : [])
 }, { immediate: true })
 
-const groups = computed(() => {
-  const map = new Map()
-  for (const file of selector.value?.files || []) {
-    if (!map.has(file.group)) map.set(file.group, [])
-    map.get(file.group).push(file)
-  }
-  return [...map.entries()].sort(([a], [b]) => {
-    const an = Number(a.match(/\d+/)?.[0] || 999)
-    const bn = Number(b.match(/\d+/)?.[0] || 999)
-    return an - bn || a.localeCompare(b)
-  }).map(([label, files]) => ({ label, files }))
-})
 const selectedFiles = computed(() => (selector.value?.files || []).filter(f => selected.value.has(f.id)))
 const selectedSize = computed(() => selectedFiles.value.reduce((total, file) => total + (file.size || 0), 0))
 const videoCount = computed(() => selectedFiles.value.filter(f => f.is_video).length)
 
-function setSelected(id, value) {
+function toggleFiles(files, checked) {
   const next = new Set(selected.value)
-  if (value) next.add(id)
-  else next.delete(id)
+  for (const file of files) {
+    if (file.other_series) continue
+    if (checked) next.add(file.id)
+    else next.delete(file.id)
+  }
   selected.value = next
 }
-function toggle(id) { setSelected(id, !selected.value.has(id)) }
-function toggleGroup(files) {
-  const all = files.every(file => selected.value.has(file.id))
-  const next = new Set(selected.value)
-  for (const file of files) all ? next.delete(file.id) : next.add(file.id)
-  selected.value = next
-}
-function selectMissing() {
-  selected.value = new Set((selector.value?.files || [])
-    .filter(file => file.is_video && !file.already_local)
-    .map(file => file.id))
-}
-function selectAll() { selected.value = new Set((selector.value?.files || []).map(file => file.id)) }
 function clearAll() { selected.value = new Set() }
-function close() { store.closeBatchSelector() }
+function close() { if (selector.value?.status !== 'applying') store.closeBatchSelector() }
 function retry() {
   const torrent = selector.value?.torrent
   close()
   if (torrent) store.openBatchSelector(torrent)
 }
-function apply() { store.applyBatchSelection([...selected.value]) }
+function apply() { store.applyBatchSelection([...selected.value], review.value.matches) }
 </script>
 
 <template>
   <Teleport to="body">
     <div v-if="selector" class="batch-modal" role="dialog" aria-modal="true" aria-labelledby="batch-title">
       <button class="batch-modal__scrim" aria-label="Cerrar selector" @click="close" />
-      <section class="batch-modal__panel">
+      <section ref="modal" class="batch-modal__panel">
         <header class="batch-modal__head">
           <div>
-            <h2 id="batch-title">Elegir archivos del batch</h2>
+            <h2 id="batch-title">Elegir archivos para descargar</h2>
             <p class="batch-modal__sub">{{ selector.torrent?.title }}</p>
           </div>
           <button class="batch-modal__close" aria-label="Cerrar" @click="close"><Icon name="close" :size="18" /></button>
@@ -74,8 +65,8 @@ function apply() { store.applyBatchSelection([...selected.value]) }
 
         <div v-if="selector.status === 'adding' || selector.status === 'waiting_metadata'" class="batch-state">
           <Spinner :size="22" />
-          <strong>{{ selector.status === 'adding' ? 'Añadiendo el torrent pausado…' : 'Esperando metadata de qBittorrent…' }}</strong>
-          <p>El torrent permanece pausado hasta que confirmes los archivos.</p>
+          <strong>{{ selector.preparationHint || (selector.status === 'adding' ? 'Añadiendo el torrent pausado…' : 'Esperando metadata de qBittorrent…') }}</strong>
+          <p>{{ controller ? 'No se añade ni descarga hasta que confirmes.' : 'El torrent permanece pausado hasta que confirmes los archivos.' }}</p>
         </div>
         <ErrorState v-else-if="selector.status === 'error'" :detail="selector.error" @retry="retry" />
         <div v-else-if="selector.status === 'applying'" class="batch-state">
@@ -85,58 +76,49 @@ function apply() { store.applyBatchSelection([...selected.value]) }
         </div>
 
         <template v-else>
+          <p v-if="selector.error" class="batch-hint" role="alert">{{ selector.error }}</p>
           <div class="batch-toolbar">
             <div class="batch-toolbar__copy">
               <strong>{{ videoCount }} vídeo{{ videoCount === 1 ? '' : 's' }}</strong>
               <span>{{ formatBytes(selectedSize) }} seleccionados</span>
             </div>
             <div class="batch-toolbar__actions">
-              <button @click="selectMissing">Sólo faltantes</button>
-              <button @click="selectAll">Todos</button>
               <button @click="clearAll">Ninguno</button>
             </div>
           </div>
 
-          <p class="batch-hint">Los archivos locales aparecen conservados y no se seleccionan de nuevo. Puedes revisar rutas, temporadas y episodios antes de descargar.</p>
+          <p class="batch-hint">Marca una carpeta o capítulos sueltos de esta temporada. La numeración se asigna automáticamente; nada se descarga hasta confirmar.</p>
+          <p v-if="controller" class="batch-hint">Se comprueba espacio para la descarga y una copia en la biblioteca. El original se conserva para sembrar.</p>
+          <p v-if="review.error" class="batch-hint batch-hint--error" role="alert">{{ review.error }}</p>
           <div class="batch-groups">
-            <section v-for="group in groups" :key="group.label" class="batch-group">
-              <header class="batch-group__head">
-                <button class="batch-group__toggle" @click="toggleGroup(group.files)">
-                  <span class="batch-check" :class="{ 'is-on': group.files.every(file => selected.has(file.id)) }">
-                    <Icon v-if="group.files.every(file => selected.has(file.id))" name="check" :size="11" />
-                  </span>
-                  <strong>{{ group.label }}</strong>
-                  <span>{{ group.files.length }} archivo{{ group.files.length === 1 ? '' : 's' }}</span>
-                </button>
-              </header>
-              <label v-for="file in group.files" :key="file.id" class="batch-file" :class="{ 'is-selected': selected.has(file.id), 'is-local': file.already_local }">
-                <input type="checkbox" :checked="selected.has(file.id)"
-                       @click.stop @change.stop="setSelected(file.id, $event.target.checked)" />
-                <span class="batch-check" :class="{ 'is-on': selected.has(file.id) }">
-                  <Icon v-if="selected.has(file.id)" name="check" :size="11" />
+            <details v-for="folder in folders" :key="folder.name" class="batch-folder" :open="folders.length === 1 || folder.files.some(f => review.issues?.[f.id])">
+              <summary>
+                <input type="checkbox" :aria-label="`Seleccionar carpeta ${folder.name}`"
+                  :checked="folder.files.filter(f => !f.other_series).length > 0 && folder.files.filter(f => !f.other_series).every(f => selected.has(f.id))"
+                  :indeterminate="folder.files.some(f => selected.has(f.id)) && !folder.files.filter(f => !f.other_series).every(f => selected.has(f.id))"
+                  :disabled="folder.files.every(f => f.other_series)" @click.stop @change="toggleFiles(folder.files, $event.target.checked)" />
+                <Icon class="batch-folder__arrow" name="chevron" :size="13" />
+                <Icon name="folder" :size="17" />
+                <span class="batch-folder__name">{{ folder.name }}</span>
+                <span class="batch-file__size">{{ folder.files.filter(f => selected.has(f.id)).length }}/{{ folder.files.length }}</span>
+              </summary>
+              <label v-for="file in folder.files" :key="file.id" class="batch-file" :class="{ 'is-selected': selected.has(file.id) }">
+                <input type="checkbox" :aria-label="`Seleccionar ${file.name}`" :checked="selected.has(file.id)" :disabled="!!file.other_series"
+                  @change="toggleFiles([file], $event.target.checked)" />
+                <span class="batch-file__name">{{ file.name.split('/').pop() }}
+                  <small v-if="review.issues?.[file.id]" role="alert">{{ review.issues[file.id] }} · Desmarca este archivo o su otra versión.</small>
+                  <small v-else-if="file.other_series">{{ file.other_series }}</small>
+                  <small v-else-if="file.already_local">Ya descargado</small>
+                  <small v-else-if="selected.has(file.id) && review.matches[file.id]">{{ review.matches[file.id].ep_type === 'special' ? 'Extra' : 'Episodio' }} {{ review.matches[file.id].episode }}</small>
                 </span>
-                <span class="batch-file__main">
-                  <span class="batch-file__name">{{ file.name }}</span>
-                  <span class="batch-file__meta">
-                    <span v-if="file.season && file.episode">S{{ String(file.season).padStart(2, '0') }} · Episodio {{ file.episode }}</span>
-                    <span v-else-if="file.is_video">Vídeo sin temporada identificada</span>
-                    <span v-else>Archivo auxiliar</span>
-                    <span>· {{ formatBytes(file.size) }}</span>
-                  </span>
-                </span>
-                <span class="batch-file__status">
-                  <span v-if="file.already_local" class="batch-badge batch-badge--local">Ya local</span>
-                  <span v-else-if="file.progress >= 100" class="batch-badge batch-badge--done">Completo</span>
-                  <span v-else-if="file.progress > 0" class="batch-badge">{{ Math.round(file.progress) }}%</span>
-                  <span v-else class="batch-badge">Pendiente</span>
-                </span>
+                <span class="batch-file__size">{{ formatBytes(file.size) }}</span>
               </label>
-            </section>
+            </details>
           </div>
 
           <footer class="batch-modal__foot">
             <button class="batch-cancel" @click="close">Cancelar</button>
-            <button class="batch-confirm" :disabled="!selectedFiles.length" @click="apply">
+            <button class="batch-confirm" :disabled="!selectedFiles.length || !!review.error" @click="apply">
               <Icon name="download" :size="15" /> Descargar selección
             </button>
           </footer>
@@ -166,24 +148,18 @@ function apply() { store.applyBatchSelection([...selected.value]) }
 .batch-toolbar__actions button:hover { color: var(--azure-bright); border-color: var(--azure); }
 .batch-hint { margin: 0; padding: var(--s-3) var(--s-6); color: var(--ink-faint); font-size: var(--fs-xs); line-height: 1.5; }
 .batch-groups { overflow: auto; padding: 0 var(--s-6) var(--s-4); }
-.batch-group { border-top: 1px solid var(--line); }
-.batch-group__head { padding: var(--s-3) 0; }
-.batch-group__toggle { display: flex; align-items: center; gap: var(--s-2); color: var(--ink); font-size: var(--fs-sm); }
-.batch-group__toggle span:last-child { color: var(--ink-faint); font-size: var(--fs-xs); font-weight: 400; }
-.batch-check { display: inline-grid; place-items: center; width: 1.1rem; height: 1.1rem; flex: 0 0 auto; color: #fff; border: 1px solid var(--line-strong); border-radius: var(--r-xs); background: var(--surface-2); }
-.batch-check.is-on { border-color: var(--azure); background: var(--azure); }
-.batch-file { position: relative; display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); cursor: pointer; }
-.batch-file:hover { background: var(--surface); }
-.batch-file.is-selected { background: var(--azure-haze); }
-.batch-file.is-local { opacity: .7; }
-.batch-file input { position: absolute; left: var(--s-3); width: 1.5rem; height: 1.5rem; z-index: 2; margin: 0; opacity: 0; cursor: pointer; }
-.batch-file__main { min-width: 0; flex: 1; }
-.batch-file__name { display: block; color: var(--ink); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.batch-file__meta { display: flex; gap: var(--s-2); margin-top: 2px; color: var(--ink-faint); font-family: var(--font-mono); font-size: var(--fs-2xs); }
-.batch-file__status { flex: 0 0 auto; }
-.batch-badge { padding: 2px var(--s-2); color: var(--ink-soft); border-radius: var(--r-pill); background: var(--surface-3); font-family: var(--font-mono); font-size: var(--fs-2xs); }
-.batch-badge--local { color: var(--jade); background: color-mix(in srgb, var(--jade) 14%, transparent); }
-.batch-badge--done { color: var(--azure-bright); background: var(--azure-haze); }
+.batch-folder { border-bottom: 1px solid var(--line); }
+.batch-folder summary { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3) 0; cursor: pointer; }
+.batch-folder__arrow { transform: rotate(0); }
+.batch-folder[open] .batch-folder__arrow { transform: rotate(90deg); }
+.batch-folder__name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.batch-file { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3); cursor: pointer; border-radius: var(--r-sm); }
+.batch-file:hover, .batch-file.is-selected { background: var(--surface-2); }
+.batch-file__name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.batch-file__name small { display: block; color: var(--ink-soft); font-size: var(--fs-xs); margin-top: var(--s-1); }
+.batch-file__size { flex-shrink: 0; color: var(--ink-soft); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.batch-groups input { accent-color: var(--azure); width: 1rem; height: 1rem; flex-shrink: 0; }
+.batch-hint--error { color: var(--ink); }
 .batch-modal__foot { display: flex; justify-content: flex-end; gap: var(--s-3); padding: var(--s-4) var(--s-6); border-top: 1px solid var(--line); background: var(--surface); }
 .batch-cancel, .batch-confirm { display: inline-flex; align-items: center; gap: var(--s-2); padding: var(--s-2) var(--s-4); border-radius: var(--r-sm); font-size: var(--fs-sm); font-weight: 600; }
 .batch-cancel { color: var(--ink-soft); border: 1px solid var(--line-strong); }

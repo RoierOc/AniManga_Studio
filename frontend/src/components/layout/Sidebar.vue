@@ -1,10 +1,14 @@
 <script setup>
-import { computed } from 'vue'
+import StudioBrand from './StudioBrand.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
+import { computed, shallowRef, ref } from 'vue'
 import { useUiStore, VIEWS, MODES } from '@/stores/ui'
 import { useAnimeStore } from '@/stores/anime'
 import { useMediaStore } from '@/stores/media'
 import { sseState } from '@/lib/sse'
 import Icon from '@/components/ui/Icon.vue'
+const props = defineProps({ horizontal: Boolean })
+defineEmits(['search'])
 const ui = useUiStore()
 
 const CONN = {
@@ -41,29 +45,69 @@ function select(item, group) {
   if (item.sub) SUBBED[item.id]?.set(item.sub)
   // Un ítem de un modo concreto (no transversal) fija el "home" de ese modo: al conmutar vuelves aquí.
   if (group?.mode === 'anime' || group?.mode === 'cine') ui.setModeHome(group.mode, item.id)
-  ui.goto(item.id)
+  ui.goto(item.id, { matchMode: props.horizontal && group.mode !== 'both' })
 }
 const isActive = (item) =>
   ui.currentView === item.id && (!item.sub || SUBBED[item.id]?.get() === item.sub)
+// Los destinos siguen siendo los de VIEWS. El grupo General se mantiene en ambos modos.
+const general = VIEWS.find(g => g.group === 'General')
+const currentSection = computed(() => general.items.some(isActive) ? null : ui.currentView)
+const sections = ['','Anime','Manga','Series y Películas'].map(name => {
+  const group = VIEWS.find(g => g.group === name)
+  const item = group.items[0]
+  return { group, item, label: name === 'Series y Películas' ? 'Cine' : name || item.label,
+    icon: { anime: 'screen', library: 'book' }[item.id] || item.icon }
+})
+const menu = shallowRef(null)
+const expanded = ref(false)
+function openSection(event, group) {
+  const anchor = event.currentTarget
+  if (expanded.value && menu.value.anchor === anchor) { expanded.value = false; return }
+  const { left, bottom } = anchor.getBoundingClientRect()
+  menu.value = { group, anchor, x: left, y: bottom + 6, items: group.items.map(item => ({
+    label: item.label, icon: item.icon, action: () => select(item, group),
+  })) }
+  expanded.value = true
+}
 </script>
 
 <template>
-  <aside class="sidebar" :class="{ 'is-collapsed': ui.sidebarCollapsed, 'is-mobile-open': ui.sidebarMobileOpen }">
+  <template v-if="horizontal">
+    <StudioBrand class="pr-brand" />
+    <nav class="pr-nav" aria-label="Principal">
+      <div v-for="{ group, item, icon, label } in sections" :key="item.id" class="pr-destination"
+           :class="{ 'is-active': group.items.some(i => i.id === currentSection) }">
+        <span class="pr-indicator" aria-hidden="true" />
+        <button class="pr-link" :data-view="item.id" :aria-current="group.items.some(i => i.id === currentSection) ? 'page' : undefined" @click="select(item, group)">
+          <Icon :name="icon" :size="18" />{{ label }}
+        </button>
+        <button v-if="group.items.length > 1" class="pr-options" :aria-label="'Opciones de ' + label"
+                aria-haspopup="menu" :aria-expanded="expanded && menu.group === group"
+                @click="openSection($event, group)"><Icon name="chevron" :size="13" /></button>
+      </div>
+    </nav>
+    <ContextMenu v-if="menu" v-model:open="expanded" :items="menu.items" :anchor="menu.anchor" :x="menu.x" :y="menu.y" :aria-label="menu.group.group" />
+    <div class="pr-tools">
+      <span class="pr-connection" :class="['status-chip--' + conn.tone, { 'status-chip--hid': ui.hiddenModeActive }]"
+            :data-tip="conn.hint" role="status" :aria-label="conn.label">
+        <span class="status-chip__dot" />
+        <span v-if="ui.hiddenModeActive">Oculta</span>
+        <span v-else-if="conn.tone !== 'ok'">{{ conn.label }}</span>
+      </span>
+      <button class="pr-tool" aria-label="Buscar" data-tip="Buscar · Ctrl+K" @click="$emit('search')"><Icon name="search" :size="19" /></button>
+      <button v-for="item in general.items" :key="item.label" class="pr-tool" :class="{ 'is-active': isActive(item) }"
+              :aria-label="item.label" :data-tip="item.label" @click="select(item, general)">
+        <Icon :name="item.icon" :size="18" />
+      </button>
+    </div>
+  </template>
+  <aside v-else class="sidebar" :class="{ 'is-collapsed': ui.sidebarCollapsed, 'is-mobile-open': ui.sidebarMobileOpen }">
     <!-- Brand -->
     <div class="brand">
       <!-- La marca es el atajo al Inicio, como el logotipo de cualquier sitio. No abre un menú ni
            despliega nada: un clic, la puerta de la app. -->
-      <button class="brand__home" data-tip="Ir al inicio" aria-label="Ir al inicio" @click="ui.goto('home')">
-        <span class="brand__mark">
-          <span class="brand__kanji jp">青</span>
-          <span class="brand__pulse" />
-        </span>
-        <span class="brand__text">
-          <span class="brand__name">AniManga</span>
-          <span class="brand__sub">STUDIO</span>
-        </span>
-      </button>
-      <button class="brand__collapse" @click="ui.toggleSidebar()" :data-tip="ui.sidebarCollapsed ? 'Expandir' : 'Colapsar'">
+      <StudioBrand />
+      <button class="brand__collapse" :aria-label="ui.sidebarCollapsed ? 'Expandir menú' : 'Plegar menú'" :aria-expanded="!ui.sidebarCollapsed" @click="ui.toggleSidebar()" :data-tip="ui.sidebarCollapsed ? 'Expandir' : 'Colapsar'">
         <Icon name="chevron" :size="16" :style="{ transform: ui.sidebarCollapsed ? 'none' : 'rotate(180deg)' }" />
       </button>
     </div>
@@ -86,7 +130,7 @@ const isActive = (item) =>
              que además esconde el siguiente destino. -->
         <button
           v-for="item in g.items" :key="item.id + (item.sub || '')"
-          class="nav__item" :class="{ 'is-active': isActive(item) }"
+          class="nav__item" :aria-label="item.label" :class="{ 'is-active': isActive(item) }"
           @click="select(item, g)"
           :data-tip="ui.sidebarCollapsed ? item.label : null"
         >
@@ -135,32 +179,6 @@ const isActive = (item) =>
 }
 /* El botón sólo aporta el gesto: no pinta caja propia para que la marca se vea igual que antes.
    El realce al pasar por encima es del kanji, que es lo que se lee como logotipo. */
-.brand__home {
-  display: flex; align-items: center; gap: var(--s-3); min-width: 0;
-  text-align: left; border-radius: var(--r-sm);
-  transition: transform var(--t-fast) var(--ease-snap);
-}
-.brand__home:hover .brand__mark { box-shadow: 0 0 0 1px var(--azure-glow), var(--glow-azure); }
-.brand__home:active { transform: scale(.97); }
-.is-collapsed .brand__home { gap: 0; }
-.brand__mark {
-  position: relative;
-  width: 2.375rem; height: 2.375rem; flex-shrink: 0;
-  display: grid; place-items: center;
-  border-radius: var(--r-sm);
-  background: radial-gradient(circle at 30% 25%, var(--azure) 0%, var(--azure-ink) 90%);
-  box-shadow: var(--glow-azure);
-}
-.brand__kanji { font-size: 1.25rem; color: #fff; font-weight: 700; }
-.brand__pulse {
-  position: absolute; inset: -3px;
-  border-radius: inherit;
-  border: 1px solid var(--azure-glow);
-  animation: pulse-live 3s var(--ease-drift) infinite;
-}
-.brand__text { display: flex; flex-direction: column; line-height: 1; overflow: hidden; }
-.brand__name { font-family: var(--font-display); font-weight: 600; font-size: 1.05rem; letter-spacing: -0.01em; white-space: nowrap; }
-.brand__sub  { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--azure); letter-spacing: var(--tracking-caps); }
 .brand__collapse {
   margin-left: auto; width: 1.75rem; height: 1.75rem; flex-shrink: 0;
   display: grid; place-items: center; color: var(--ink-faint);
@@ -168,7 +186,6 @@ const isActive = (item) =>
   transition: all var(--t-fast) var(--ease-silk);
 }
 .brand__collapse:hover { color: var(--ink); border-color: var(--line-strong); background: var(--surface-2); }
-.is-collapsed .brand__text { display: none; }
 .is-collapsed .brand { flex-direction: column; gap: var(--s-2); padding: var(--s-3) var(--s-3); height: auto; align-items: center; }
 .is-collapsed .brand__collapse { margin-left: 0; }
 
@@ -263,7 +280,8 @@ const isActive = (item) =>
 /* ── Mobile ───────────────────────────────────────────────────────────── */
 @media (max-width: 860px) {
   .sidebar {
-    position: fixed; left: 0; top: 0;
+    position: fixed; left: 0;
+    z-index: calc(var(--z-topbar) + 2);
     transform: translateX(-100%);
     transition: transform var(--t-base) var(--ease-silk);
     box-shadow: var(--shadow-xl);

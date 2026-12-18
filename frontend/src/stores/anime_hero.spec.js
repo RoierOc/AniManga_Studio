@@ -67,3 +67,31 @@ describe('heroItems · biblioteca al azar', () => {
     expect(porId).toEqual({ 1: true, 2: false })
   })
 })
+
+describe('rotación de Mi Anime', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it('puede empezar por la última obra incluso con más de cien series', () => {
+    const s = useAnimeStore()
+    s.library = Array.from({ length: 180 }, (_, i) => conArte(i + 1))
+    const random = vi.spyOn(Math, 'random').mockReturnValueOnce(.39).mockReturnValueOnce(.999)
+    try { s.tirarDadoHero() } finally { random.mockRestore() }
+    expect(s.heroItems[0].anime.id).toBe(180)
+    expect(s.heroItems[1].anime.id).toBe(1)
+  })
+
+  it('intercala temporada tras dos estrenos sin recomendar series propias', () => {
+    const s = useAnimeStore()
+    s.heroBiblioteca = false
+    s.library = [conArte(1), conArte(2)]
+    s.seasonal = [conArte(2, { score: 99 }), conArte(3, { score: 80 })]
+    const now = Date.now() / 1000
+    s.airing = {
+      1: { last_episode: 3, last_aired_at: now - 60 },
+      2: { last_episode: 5, last_aired_at: now - 10 },
+    }
+    expect(s.heroItems.map(i => [i.kind, i.anime.id])).toEqual([
+      ['new', 2], ['new', 1], ['recommendation', 3],
+    ])
+  })
+})

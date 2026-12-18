@@ -14,6 +14,7 @@ warn() { printf '\033[1;33m[bootstrap-user]\033[0m %s\n' "$*" >&2; }
 
 # ── 1. Motor: venv + frontend (sin crear lanzador; el shell nativo del Setup lo es) ──
 say "preparando venv + frontend (motor-solo)…"
+export PIP_NO_CACHE_DIR=1  # No duplicar las ruedas de instalación dentro del VHDX.
 ANIMANGA_ENGINE_ONLY=1 bash desktop/install.sh
 
 # ── 2. PyTorch con CUDA (índice de PyTorch, NO PyPI) ──────────────────────────

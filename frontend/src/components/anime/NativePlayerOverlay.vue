@@ -1,6 +1,10 @@
 <script setup>
-import { animeThumb } from '@/lib/img'
-import { animeEpisodeKey, compareAnimeEpisodes, nextEpisodeAfter } from '@/lib/anime'
+import { usePrisma } from '@/lib/usePrisma'
+import { tintArtwork } from '@/lib/prismaPalette'
+import { nativeSubtitleIndex } from '@/lib/subtitleTiming'
+import { animeThumb, imgProxy } from '@/lib/img'
+import { CINEMA_MODES } from '@/lib/cinemaUpscaling'
+import { animeEpisodeKey, animeEpLabel, compareAnimeEpisodes, nextEpisodeAfter, batchInfo, isEpisodePlayable } from '@/lib/anime'
 // Overlay del reproductor NATIVO embebido (libmpv en la shell). El vídeo lo pinta
 // mpv por DEBAJO del WebView2 transparente (ver desktop/native): aquí va SOLO la UI,
 // con la MISMA estética/funcionalidad que PlayerOverlay.vue (clases wp__*). "Airspace":
@@ -10,13 +14,54 @@ import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { send as nativeSend } from '@/lib/nativeBridge'
 import Icon from '@/components/ui/Icon.vue'
+import { useLanguageStudyStore } from '@/stores/languageStudy'
+import LanguageStudyPanel from './LanguageStudyPanel.vue'
+import PlayerTrackList from './PlayerTrackList.vue'
+import SubtitleTrackList from './SubtitleTrackList.vue'
+import SubtitleCalibrationPanel from './SubtitleCalibrationPanel.vue'
+import { useSubtitleTimingStore } from '@/stores/subtitleTiming'
+import StudyReadingSubtitles from './StudyReadingSubtitles.vue'
 
+const prisma = usePrisma()
 const store = useAnimeStore()
+const calibration = useSubtitleTimingStore()
+let calibrationTrigger
+watch(() => calibration.visible, value => { if (!value) nextTick(() => calibrationTrigger?.focus()) })
+async function openCalibration(event) { calibrationTrigger = event?.currentTarget; menuOpen.value = ''; epPanel.value = false; dismissCue(); await calibration.open(); poke() }
+watch(() => [store.nativePlayer, store.nativePlayer?.sid, store.nativePlayer?.subTracks?.[nativeSubtitleIndex(store.nativePlayer)]], () => calibration.cancel(), { flush: 'sync' })
+onBeforeUnmount(() => calibration.cancel())
 const np = computed(() => store.nativePlayer)
 
 const uiVisible = ref(true)
 const menuOpen = ref('')
 const epPanel = ref(false)
+const study = ref(null)
+const studyBounds = ref({})
+function measureStudy() {
+  if (!study.value?.active) return
+  const head = barEl.value?.parentElement?.querySelector('.wp__head')
+  studyBounds.value = {
+    '--study-top': `${head ? head.offsetTop + (head.offsetHeight || 64) : 64}px`,
+    '--study-bottom': `${uiVisible.value ? (barEl.value?.offsetHeight || 128) : 0}px`,
+    '--study-panel-space': study.value.panelOpen ? 'min(27rem, 90vw)' : '0rem',
+  }
+}
+function toggleStudy() {
+  if (calibration.visible) return
+  if (study.value?.active) { study.value.panelOpen ? hideStudyPanel() : study.value.showPanel(); poke(); nextTick(measureStudy); return }
+  if (!np.value || np.value.loading || np.value.isLive) return
+  study.value = useLanguageStudyStore()
+  epPanel.value = false; menuOpen.value = ''; dismissCue()
+  const ep = np.value.ep
+  study.value.open({ anime_id: np.value.anime.id, episode: ep.num, episode_key: animeEpisodeKey(ep),
+    info_hash: ep.info_hash || '', file_index: ep.file_index, relative_path: ep.relative_path || '', local_path: ep.local_path })
+  poke(); nextTick(measureStudy)
+}
+function closeStudy() { study.value?.close(); poke() }
+function hideStudyPanel() { study.value?.hidePanel(); poke(); nextTick(measureStudy) }
+watch(() => np.value, (value, previous) => { if (value !== previous && study.value?.active) study.value.close() })
+watch(() => store.nativeFullscreen, () => nextTick(measureStudy))
+onBeforeUnmount(() => study.value?.close())
 const tlHover = ref(-1)
 const tlLeft = ref(0)
 const lastVol = ref(store.nativeVol || 100)
@@ -38,20 +83,16 @@ const A4K_TIER_LABEL = {
 }
 // Imagen real (series/películas): Anime4K no aplica —está entrenado en line art—, así que el
 // menú ofrece los shaders genéricos. Los tiers los resuelve `tier_shaders()` en player.rs.
-const LIVE_MODES = [
-  { id: 'off', label: 'Desactivado' },
-  { id: 'live', label: 'FSRCNNX + SSimSuperRes (máx. detalle)' },
-  { id: 'live_lite', label: 'SSimSuperRes (ligero)' },
-]
-const scaleModes = computed(() => (np.value?.isLive ? LIVE_MODES : A4K_MODES))
+const scaleModes = computed(() => (np.value?.isLive ? CINEMA_MODES : A4K_MODES))
 // El botón se llama por lo que hay detrás: en anime es Anime4K; en imagen real no lo es, así que
 // decir "Anime4K" ahí era mentira. Nombre genérico: "Shaders".
 const scaleName = computed(() => (np.value?.isLive ? 'Shaders' : 'Anime4K'))
 const scaleLabel = computed(() => {
+  if (np.value?.profileChanging) return 'Preparando RTX…'
   // Ya horneado: decirlo en el botón, o «Desactivado» parece que has perdido la calidad.
   if (np.value?.yaHorneado && np.value?.tier === 'off') return 'A4K·Horneado'
   if (np.value?.tier === 'off') return scaleName.value
-  return np.value?.isLive ? 'Shaders·On' : (A4K_TIER_LABEL[np.value?.tier] || 'A4K·On')
+  return np.value?.isLive ? (np.value.tier === 'live_rtx' ? 'RTX VSR' : 'Shaders·On') : (A4K_TIER_LABEL[np.value?.tier] || 'A4K·On')
 })
 const skipTarget = computed(() => store.nativeSkipTarget())
 const skipLabel = computed(() => skipTarget.value?.kind === 'ed' ? 'Saltar ED' : 'Saltar OP')
@@ -78,7 +119,7 @@ const pct = computed(() => {
 const muted = computed(() => store.nativeVol === 0)
 
 const audioIndex = computed(() => (np.value ? np.value.aid - 1 : 0))
-const subIndex = computed(() => (np.value ? np.value.sid - 1 : -1))
+const subIndex = computed(() => nativeSubtitleIndex(np.value))
 
 // Episodios para el panel lateral (cambiar sin salir), igual que el original.
 // `playlist` la pasa quien abre el reproductor desde otro dominio (series/películas); el anime
@@ -88,8 +129,26 @@ const panelEps = computed(() => {
     .filter((e) => e.num > 0 && e.ep_type !== 'special')
   return [...eps].sort(compareAnimeEpisodes)
 })
+const watchedEpisodes = computed(() => {
+  const a = np.value?.anime
+  const current = (store.library || []).find(item => String(item.id) === String(a?.id)) || a
+  return new Map((current?.episodes || []).map(e => [animeEpisodeKey(e), !!e.watched]))
+})
+function episodeWatched(e) { return np.value?.isLive ? !!e.watched : (watchedEpisodes.value.get(animeEpisodeKey(e)) ?? !!e.watched) }
+function episodeTitle(e) {
+  if (np.value?.isLive) return e.title || 'Título no disponible'
+  const meta = store.epMeta?.[np.value?.anime?.id]
+  return meta?.[animeEpisodeKey(e)]?.title || meta?.[e.num]?.title
+    || (e.title ? animeEpLabel(np.value?.anime, e) : 'Título no disponible')
+}
+function toggleEpisodePanel() {
+  hideStudyPanel()
+  epPanel.value = !epPanel.value
+  if (epPanel.value && !np.value?.isLive) void store.loadEpMeta(np.value.anime)
+}
+const batch = computed(() => batchInfo(np.value?.anime?.episodes || []))
 function isPlayable(e) {
-  return !!(e.in_local || e.info_hash)
+  return np.value?.playlist ? !!e.in_local : !!isEpisodePlayable(e, batch.value)
 }
 // Miniatura: la del episodio si la trae (series, vía Sonarr), si no la ruta de anime.
 function epThumb(e) {
@@ -103,17 +162,14 @@ function fmt(s) {
   const r = String(s % 60).padStart(2, '0')
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`
 }
-function trackLabel(t, i) {
-  const base = t.lang || t.codec || `pista ${i + 1}`
-  return t.title ? `${i + 1}. ${base} · ${t.title}` : `${i + 1}. ${base}`
-}
 
 // Airspace: transparenta la página y oculta el shell mientras hay vídeo nativo.
 watch(
   () => !!np.value,
-  (open) => {
+  (open, _, onCleanup) => {
     document.documentElement.classList.toggle('native-video', open)
     if (open) {
+      onCleanup(() => clearTimeout(hideTimer))
       poke(); menuOpen.value = ''; epPanel.value = false
       // El motor se REUTILIZA entre episodios: `sub-pos` sobrevive al cambio de archivo, así que
       // hay que reponerlo al abrir o el subtítulo arranca donde lo dejó el episodio anterior.
@@ -128,13 +184,15 @@ function poke() {
   uiVisible.value = true
   clearTimeout(hideTimer)
   hideTimer = setTimeout(() => {
-    if (np.value && playing.value && !menuOpen.value && !epPanel.value) uiVisible.value = false
+    if (np.value && playing.value && !menuOpen.value && !epPanel.value && !study.value?.panelOpen && !study.value?.inspectedSegment && !calibration.visible) uiVisible.value = false
   }, 3000)
 }
 
 // El cursor Win32 lo gestiona el host (en composición el WebView no controla el cursor
 // de la ventana). Avisar a Rust para ocultarlo cuando la UI se oculta y viceversa.
-watch(uiVisible, (v) => { nativeSend('cursor', { hide: !v }); liftSubs(v) })
+watch(uiVisible, (v) => { nativeSend('cursor', { hide: !v }); liftSubs(v); nextTick(measureStudy) })
+watch(() => study.value?.panelOpen, () => nextTick(measureStudy))
+watch(() => study.value?.inspectedSegment, (value) => { if (value) poke() })
 
 /* Al sacar los controles, la barra tapaba justo la línea de subtítulo: mover el ratón para
  * buscar un momento te dejaba sin leer. Ahora el subtítulo SUBE lo que ocupa la barra y baja al
@@ -146,10 +204,12 @@ watch(uiVisible, (v) => { nativeSend('cursor', { hide: !v }); liftSubs(v) })
  * tamaño de la ventana, sigue cuadrando.
  */
 const barEl = ref(null)
+watch(() => store.nativeSubStyle.position, () => liftSubs(uiVisible.value))
 function liftSubs(up) {
+  if (study.value?.active) return
   const h = up ? (barEl.value?.offsetHeight || 0) : 0
   const pct = h ? Math.min(30, Math.round((h / (window.innerHeight || 1080)) * 100)) : 0
-  nativeSend('setprop', { name: 'sub-pos', value: String(100 - pct) })
+  nativeSend('setprop', { name: 'sub-pos', value: String(Math.min(Number(store.nativeSubStyle.position ?? 100), 100 - pct)) })
 }
 
 function togglePlay() {
@@ -290,6 +350,7 @@ const activeCue = ref(null)          // id del aviso visible, o null
 const shownCues = ref(new Set())     // ids ya mostrados en este episodio (no repetir)
 const cueHover = ref(false)          // ratón sobre la tarjeta → no auto-ocultar
 let cueTimer = null
+onBeforeUnmount(() => clearTimeout(cueTimer))
 
 // Miniatura del siguiente episodio para la tarjeta (misma fuente que el panel).
 const nextThumb = computed(() =>
@@ -305,7 +366,7 @@ function cueLeave(ms = 1500) { cueHover.value = false; if (activeCue.value) armC
 function cuePlayNext() { dismissCue(); goNext() }
 
 function evalCues() {
-  if (!np.value || activeCue.value || !duration.value) return
+  if (!np.value || activeCue.value || !duration.value || study.value?.active || calibration.visible) return
   const remaining = duration.value - pos.value
   for (const cue of PLAYER_CUES) {
     if (shownCues.value.has(cue.id)) continue
@@ -331,6 +392,7 @@ watch(pos, evalCues)
 // fuera de campos de texto. preventDefault evita el scroll de la página con espacio/flechas.
 function onKey(e) {
   if (!np.value) return
+  if (e.defaultPrevented || e.target?.closest?.('.study-panel, .usel__menu, .subcal')) return
   const tag = (e.target?.tagName || '').toLowerCase()
   if (tag === 'input' || tag === 'textarea' || tag === 'select') return
   switch (e.key) {
@@ -349,13 +411,15 @@ function onKey(e) {
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onMounted(() => window.addEventListener('resize', measureStudy))
+onBeforeUnmount(() => window.removeEventListener('resize', measureStudy))
 </script>
 
 <template>
   <Teleport to="body">
     <div
       v-if="np"
-      class="wp"
+      class="wp" data-artwork
       :class="{ 'is-idle': !uiVisible }"
       @mousemove="poke"
       @click.self="togglePlay"
@@ -373,6 +437,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
       <!-- cabecera -->
       <header class="wp__head">
+        <img v-if="prisma && np.anime?.cover" hidden style="display:none" :src="imgProxy(np.anime.cover, 96)" alt="" @load="tintArtwork" />
         <button class="wp__ic" aria-label="Cerrar reproductor" data-tip="Volver" @click="close">
           <Icon name="chevron" :size="20" style="transform: rotate(90deg)" />
         </button>
@@ -433,17 +498,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <button class="wp__ctl" :class="{ 'is-on': menuOpen === 'audio' }"
                     :data-tip="np.isLive ? 'Cambiar pista de audio' : 'La elección se recuerda para este anime'"
                     @click="menuOpen = menuOpen === 'audio' ? '' : 'audio'">Audio</button>
-            <div v-if="menuOpen === 'audio'" class="wp__menu" @wheel.stop>
-              <button v-for="(t, i) in np.audioTracks" :key="'a' + i"
-                      :class="{ 'is-sel': i === audioIndex }" @click="setAudio(i)">{{ trackLabel(t, i) }}</button>
+            <div v-if="menuOpen === 'audio'" class="wp__menu wp__menu--tracks" @wheel.stop>
+              <PlayerTrackList kind="audio" compact :tracks="np.audioTracks" :selected="audioIndex" @select="setAudio" />
             </div>
           </div>
           <!-- subtítulos: siempre disponible (delay/tamaño/config), incluso con 0-1 pistas -->
           <div class="wp__menuwrap">
             <button class="wp__ctl" :class="{ 'is-on': menuOpen === 'subs' }"
-                    :data-tip="np.isLive ? 'Cambiar subtítulos' : 'La elección se recuerda para este anime'"
+                    :disabled="!!study?.active"
+                    :data-tip="study?.active ? 'Ajusta las pistas en el panel de estudio' : np.isLive ? 'Cambiar subtítulos' : 'La elección se recuerda para este anime'"
                     @click="menuOpen = menuOpen === 'subs' ? '' : 'subs'">Subtítulos</button>
-            <div v-if="menuOpen === 'subs'" class="wp__menu" @wheel.stop>
+            <div v-if="menuOpen === 'subs'" class="wp__menu wp__menu--tracks" @wheel.stop>
               <div v-if="!np.subTracks.length" class="wp__subsize wp__subnote" @click.stop>
                 <span>Este episodio no tiene pistas de subtítulos</span>
               </div>
@@ -459,14 +524,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                 <b :class="{ 'is-zero': np.subSync === 0 }" @dblclick="bumpSubSync(-np.subSync)">{{ np.subSync > 0 ? '+' : '' }}{{ np.subSync.toFixed(1) }}s</b>
                 <button aria-label="Retrasar" @click="bumpSubSync(0.1)">+</button>
               </div>
-              <button :class="{ 'is-sel': subIndex === -1 }" @click="setSub(-1)">Sin subtítulos</button>
-              <button v-for="(t, i) in np.subTracks" :key="'s' + i"
-                      :class="{ 'is-sel': i === subIndex }" @click="setSub(i)">{{ trackLabel(t, i) }}</button>
+              <button :disabled="np.loading || !np.sid || study?.active" @click="openCalibration"><Icon name="clock" :size="13" /> Ajustar sincronización</button>
+              <p v-if="np.subTracks?.[subIndex]?.timing_error" role="alert">{{ np.subTracks[subIndex].timing_error }}</p>
+              <SubtitleTrackList compact :tracks="np.subTracks" :selected="subIndex" @select="setSub" />
+              <button v-if="!np.isLive" @click="menuOpen = ''; store.translateSubs(np.anime, np.ep)"><Icon name="globe" :size="13" /> Buscar o sustituir subtítulos</button>
             </div>
           </div>
           <!-- Shaders (Anime4K en anime, genéricos en imagen real) -->
           <div class="wp__menuwrap">
             <button class="wp__ctl" :class="{ 'is-on': menuOpen === 'a4k', 'is-glow': np.tier !== 'off' }"
+                    :aria-label="scaleName"
+                    :aria-busy="!!np.profileChanging"
                     :data-tip="np.isLive ? `${scaleName} (ajuste global)` : `${scaleName} (se recuerda por anime)`"
                     @click="menuOpen = menuOpen === 'a4k' ? '' : 'a4k'">
               <Icon name="spark" :size="13" /> {{ scaleLabel }}
@@ -489,6 +557,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                 Volver a activarlos pasa la red dos veces.
               </p>
               <button v-for="m in scaleModes" :key="m.id" :class="{ 'is-sel': m.id === np.tier }"
+                      :disabled="np.profileChanging"
+                      :data-tip="m.id === 'live_rtx' ? 'Requiere NVIDIA RTX y Super Resolution activado en NVIDIA App. Solo si el vídeo necesita ampliarse.' : undefined"
                       @click="setA4k(m.id)">{{ m.label }}</button>
             </div>
           </div>
@@ -504,17 +574,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             </div>
           </div>
 
+          <button v-if="!np.isLive" class="wp__ctl" :class="{ 'is-on': study?.active }" :disabled="np.loading || calibration.visible"
+                  aria-label="Modo estudio" :aria-pressed="!!study?.active" data-tip="Estudiar subtítulos y repetir frases" @click="toggleStudy">Estudio</button>
           <button v-if="nextEp" class="wp__ctl" data-tip="Siguiente episodio" @click="goNext">
             Siguiente <Icon name="skip-next" :size="15" />
           </button>
           <button v-if="panelEps.length > 1" class="wp__ctl" :class="{ 'is-on': epPanel }"
-                  data-tip="Lista de episodios" @click="epPanel = !epPanel">
+                  data-tip="Lista de episodios" aria-label="Lista de episodios" @click="toggleEpisodePanel">
             <Icon name="menu" :size="14" /> Episodios
           </button>
-          <button class="wp__ic" :class="{ 'is-on': np.fullscreen }"
-                  :aria-label="np.fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'"
-                  :data-tip="np.fullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'" @click="toggleFs">
-            <Icon :name="np.fullscreen ? 'collapse' : 'expand'" :size="18" />
+          <button class="wp__ic" :class="{ 'is-on': store.nativeFullscreen }"
+                  :aria-label="store.nativeFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'"
+                  :data-tip="store.nativeFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'" @click="toggleFs">
+            <Icon :name="store.nativeFullscreen ? 'collapse' : 'expand'" :size="18" />
           </button>
         </div>
       </footer>
@@ -541,6 +613,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       </Transition>
 
       <!-- panel de episodios -->
+      <LanguageStudyPanel v-if="study?.active && study.panelOpen" :style="studyBounds" @close="hideStudyPanel" @stop="closeStudy" @interact="poke" />
+      <SubtitleCalibrationPanel />
+      <StudyReadingSubtitles v-if="study?.active" :style="studyBounds" />
       <Transition name="wp-eps">
         <aside v-if="epPanel" class="wp__eps" @click.stop @mousemove.stop="poke" @wheel.stop>
           <header class="wp__eps-head">
@@ -548,8 +623,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             <button class="wp__ic" aria-label="Cerrar lista de episodios" data-tip="Cerrar" @click="epPanel = false"><Icon name="close" :size="16" /></button>
           </header>
           <div class="wp__eps-list">
-            <button v-for="e in panelEps" :key="e.num" class="wp__ep"
-                    :class="{ 'is-cur': e.num === np.ep.num, 'is-off': !isPlayable(e) }"
+            <button v-for="e in panelEps" :key="e.num" class="wp__ep" :disabled="!isPlayable(e)"
+                    :class="{ 'is-cur': e.num === np.ep.num, 'is-off': !isPlayable(e), 'is-watched': episodeWatched(e) }"
+                    :aria-label="`${e.label || `Episodio ${e.num}`} · ${episodeTitle(e)}${episodeWatched(e) ? ' · Visto' : ''}`"
                     @click="playFromPanel(e)">
               <span class="wp__ep-th">
                 <img v-if="epThumb(e)" :src="epThumb(e)" alt="" loading="lazy" decoding="async" @error="($event.target.style.visibility = 'hidden')" />
@@ -557,7 +633,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               </span>
               <span class="wp__ep-info">
                 <span class="wp__ep-num">{{ e.label || `Episodio ${e.num}` }}</span>
-                <span class="wp__ep-meta">{{ e.title || (e.in_local ? 'Local' : 'Torrent') }}</span>
+                <span class="wp__ep-title" :data-tip="episodeTitle(e)">{{ episodeTitle(e) }}</span>
               </span>
             </button>
           </div>
@@ -687,6 +763,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   background: rgba(10, 14, 24, 0.96); border: 1px solid var(--line); border-radius: var(--r-md);
   backdrop-filter: blur(10px); box-shadow: var(--shadow-lg);
 }
+.wp__menu--tracks { width: 14rem; max-width: calc(100vw - 2 * var(--s-4)); }
 .wp__menu button {
   display: block; width: 100%; text-align: left; padding: var(--s-2) var(--s-3);
   border: none; background: transparent; color: var(--ink); font-size: var(--fs-xs);
@@ -746,13 +823,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   position: relative; flex-shrink: 0; width: 6.5rem; aspect-ratio: 16 / 9;
   border-radius: var(--r-xs); overflow: hidden; background: rgba(255, 255, 255, 0.06);
 }
-.wp__ep-th img { width: 100%; height: 100%; object-fit: cover; }
+.wp__ep-th img { width: 100%; height: 100%; object-fit: cover; transition: filter var(--t-fast); }
+.wp__ep.is-watched .wp__ep-th img { filter: brightness(.72); }
+.wp__ep.is-watched:hover .wp__ep-th img, .wp__ep.is-watched:focus-visible .wp__ep-th img { filter: brightness(.85); }
 .wp__ep-now { position: absolute; inset: 0; display: grid; place-items: center;
   color: #fff; background: rgba(7, 10, 18, 0.45); }
 .wp__ep-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .wp__ep-num { font-size: var(--fs-sm); font-weight: 600; color: #fff; }
-.wp__ep-meta { font-size: var(--fs-2xs); color: var(--ink-soft);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wp__ep-title { font-size: var(--fs-xs); color: var(--ink-soft); line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .wp__ep-th img { transition: none; } }
 
 /* Aviso "Siguiente episodio" (Netflix-style). Flota abajo-derecha, sobre los controles,
    visible aunque la UI esté oculta. Miniatura del próximo episodio + CTA. */

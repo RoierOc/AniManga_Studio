@@ -1,4 +1,6 @@
 <script setup>
+import { usePrisma } from '@/lib/usePrisma'
+import DiscoveryBanner from '@/components/anime/DiscoveryBanner.vue'
 import { computed, onMounted } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { SEASON_ES } from '@/lib/anime'
@@ -10,6 +12,7 @@ import Select from '@/components/ui/Select.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import { genero } from '@/lib/etiquetas'
 
+const prisma = usePrisma()
 const store = useAnimeStore()
 
 const SORTS = [
@@ -56,24 +59,29 @@ onMounted(() => { if (!store.seasonal.length) store.loadSeasonal() })
       <div>
         <p class="eyebrow"><span class="tick" /> DESCUBRE</p>
         <div class="season__nav">
-          <button class="navbtn" @click="store.seasonNav(-1)"><Icon name="chevron" :size="16" :style="{ transform: 'rotate(180deg)' }" /></button>
+          <button class="navbtn" aria-label="Temporada anterior" @click="store.seasonNav(-1)"><Icon name="chevron" :size="16" :style="{ transform: 'rotate(180deg)' }" /></button>
           <h1>{{ label }}</h1>
-          <button class="navbtn" @click="store.seasonNav(1)"><Icon name="chevron" :size="16" /></button>
+          <button class="navbtn" aria-label="Temporada siguiente" @click="store.seasonNav(1)"><Icon name="chevron" :size="16" /></button>
         </div>
       </div>
 
       <div class="season__controls">
         <Select :model-value="`${store.season}|${store.year}`" aria-label="Temporada"
                 :options="periods" @change="setPeriod($event)" />
-        <div class="segm">
-          <button v-for="s in SORTS" :key="s.id" :class="{ 'is-active': store.seasonSort === s.id }" @click="setSort(s.id)">{{ s.label }}</button>
+        <div class="segm" role="group" aria-label="Orden de temporada">
+          <button v-for="s in SORTS" :key="s.id" :aria-pressed="store.seasonSort === s.id" :class="{ 'is-active': store.seasonSort === s.id }" @click="setSort(s.id)">{{ s.label }}</button>
         </div>
       </div>
     </header>
 
+    <DiscoveryBanner v-if="prisma && !store.seasonalLoading && !store.seasonalError && filtered[0]?.banner"
+                     :key="filtered[0].al_id" :anime="filtered[0]" :label="label"
+                     @open="store.openDiscoveryDetail(filtered[0])">
+      {{ (filtered[0].genres || []).slice(0, 3).map(g => genero(g)).join(' · ') }}
+    </DiscoveryBanner>
     <div v-if="genres.length" class="genres">
-      <button class="gchip" :class="{ 'is-active': !store.seasonGenre }" @click="store.seasonGenre = ''">Todos</button>
-      <button v-for="g in genres" :key="g" class="gchip" :class="{ 'is-active': store.seasonGenre === g }"
+      <button class="gchip" :aria-pressed="!store.seasonGenre" :class="{ 'is-active': !store.seasonGenre }" @click="store.seasonGenre = ''">Todos</button>
+      <button v-for="g in genres" :key="g" class="gchip" :aria-pressed="store.seasonGenre === g" :class="{ 'is-active': store.seasonGenre === g }"
               @click="store.seasonGenre = store.seasonGenre === g ? '' : g">{{ genero(g) }}</button>
     </div>
 
@@ -86,7 +94,7 @@ onMounted(() => { if (!store.seasonal.length) store.loadSeasonal() })
     <EmptyState v-else-if="!filtered.length" icon="spark" title="Sin resultados para esta temporada."
                 :hint="store.seasonGenre ? `Ningún título de esta temporada es de ${store.seasonGenre}.` : ''" />
     <div v-else class="grid">
-      <DiscoverCard v-for="a in filtered" :key="a.al_id" :anime="a" />
+      <DiscoverCard v-for="a in filtered" :key="a.al_id" :anime="a" detail-on-open />
     </div>
   </div>
 </template>

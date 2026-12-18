@@ -13,7 +13,7 @@
  * vista porque las tres estanterías comparten esta barra: puesto tres veces a mano volvería a
  * divergir, que es justo por lo que existe este componente.
  */
-import { computed } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
 import Select from '@/components/ui/Select.vue'
 import { generoActivo, filtroDeGenero } from '@/lib/generos'
@@ -21,6 +21,7 @@ import { generoActivo, filtroDeGenero } from '@/lib/generos'
 const props = defineProps({
   filters: { type: Array, default: () => [] },
   filter: { type: String, default: '' },
+  compactSort: Boolean,
   sorts: { type: Array, default: () => [] },
   sort: { type: String, default: '' },
   search: { type: String, default: '' },
@@ -34,10 +35,31 @@ const genre = computed({
   get: () => generoActivo(props.filter),
   set: (g) => emit('update:filter', filtroDeGenero(g)),
 })
+const bar = ref(null)
+let lastY = 0
+function onScroll() {
+  const y = window.scrollY
+  if (Math.abs(y - lastY) < 20 && y > 0) return
+  const down = y > lastY
+  lastY = y
+  const el = bar.value
+  if (!down) el.classList.remove('is-tucked')
+  else if (!el.classList.contains('is-tucked') && !el.matches(':focus-within')) {
+    const style = getComputedStyle(el)
+    if (style.position === 'sticky' && el.getBoundingClientRect().top <= parseFloat(style.top) + 1)
+      el.classList.add('is-tucked')
+  }
+}
+onMounted(() => {
+  if (!bar.value.closest('.alib, .libhub')) return
+  lastY = window.scrollY
+  window.addEventListener('scroll', onScroll, { passive: true })
+})
+onUnmounted(() => window.removeEventListener('scroll', onScroll))
 </script>
 
 <template>
-  <div class="toolbar stagger">
+  <div ref="bar" class="toolbar stagger">
     <div class="filters" style="--i:2">
       <button v-for="f in filters" :key="f.id"
               v-show="f.n == null || f.n > 0 || f.id === filter"
@@ -57,7 +79,10 @@ const genre = computed({
            vistazo por qué estás mirando lo que estás mirando. -->
       <Select v-if="genres.length" v-model="genre" icon="palette" class="tb__gen"
               :class="{ 'is-on': !!genre }" aria-label="Filtrar por género" :options="genres" />
-      <div v-if="sorts.length" class="sorts">
+      <Select v-if="compactSort && sorts.length" :model-value="sort" aria-label="Ordenar por"
+              :options="sorts.map(s => ({ value: s.id, label: s.label }))"
+              @update:model-value="$emit('update:sort', $event)" />
+      <div v-else-if="sorts.length" class="sorts">
         <button v-for="s in sorts" :key="s.id" class="sort" :class="{ 'is-active': sort === s.id }"
                 @click="$emit('update:sort', s.id)">{{ s.label }}</button>
       </div>

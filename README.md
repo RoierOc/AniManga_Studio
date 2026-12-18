@@ -12,6 +12,17 @@ Anime shaders process frames during playback without changing the video file. Ma
 
 ![AniManga Studio home with featured works and continue actions](docs/img/current/home.webp)
 
+## Choose your edition
+
+- **[Prisma 2.0 for PC](https://github.com/RoierOc/AniManga_Studio/releases/tag/v2.0.0)** · Windows, WebView2 and WSL2. Play locally with libmpv, switch Anime4K profiles during playback and manage your collection from the desktop.
+- **[Linux Lite 2.0](https://github.com/RoierOc/AniManga_Studio/releases/tag/v2.0.0-linux-lite)** · Run the library and renderer on a Linux laptop. Stream an episode over your home network with shaders off, A+A M or A+A VL Lite. [Setup and hardware requirements](docs/LINUX_LITE.md).
+
+Both archives include the compiled interface. They still require the runtime dependencies and your own media. Screenshots use a demonstration collection and sample progress.
+
+### Pick up where you left off
+
+Home brings unfinished episodes, current reads and new chapters together. Each featured title sets the backdrop and accent color. Open a series to check individual downloads, select files from a season pack or prepare Spanish subtitles while you browse. The history calendar groups viewing and reading by day.
+
 ## Features
 
 ### Manga: choose the edition, improve the pages, keep reading
@@ -39,8 +50,8 @@ Anime shaders process frames during playback without changing the video file. Ma
   - **Maximum / triple restoration:** highlight clamp → Restore CNN VL → Upscale CNN x2 UL → automatic pre-downscale stages → Restore CNN VL → Upscale CNN x2 UL → Restore CNN UL → Thin HQ.
 
   VL and UL identify Anime4K network variants. “Triple” counts restoration stages: it does **not** mean three full video encodes, guaranteed 3× quality or fixed output resolution. Effective processing depends on shader conditions, input resolution and playback size; higher presets consume more GPU time.
-- **Subtitles.** Select embedded tracks or search configured external providers, synchronize timing with ffsubsync, translate with local Ollama inference and embed prepared subtitles with mkvmerge. Availability depends on provider access, credentials and compatible tracks. The current translation implementation has no Gemini fallback.
-- **Language study.** This development branch also supports English/Japanese study tracks with a secondary translation track, always-visible or on-demand assistance, independent timing and text sizes, and Japanese dictionary lookup. It requires actual subtitle tracks, not automatic speech transcription.
+- **Subtitles.** Select embedded tracks or search configured external providers, synchronize timing with ffsubsync, translate with a ChatGPT subscription (Luna Max), Cohere or local Ollama, and optionally embed prepared subtitles with mkvmerge. A shared editable prompt preserves translation conventions across providers. Luna uses a continuous queue of up to six blocks; provider access, quotas and compatible tracks still apply. See [subtitle translation](docs/SUBTITLE_TRANSLATION.md).
+- **Language study.** AniManga supports English/Japanese study tracks with a secondary translation track, always-visible or on-demand assistance, independent timing and text sizes, and Japanese dictionary lookup. It requires actual subtitle tracks, not automatic speech transcription.
 
 ### Local-first collection
 
@@ -149,7 +160,7 @@ Embedded tracks and external subtitles are distinct inputs. Use an existing suit
 flowchart LR
     A["Embedded subtitle track"] --> C["Choose subtitle"]
     B["Configured external provider"] --> C
-    C --> D["Optional local translation with Ollama"]
+    C --> D["Optional translation: Luna / Cohere / Ollama"]
     C --> E["Optional timing synchronization with ffsubsync"]
     D --> E
     E --> F["Prepared subtitle"]
@@ -186,8 +197,8 @@ The main desktop configuration is **Windows with a native Rust/WebView2 + libmpv
 4. Configure qBittorrent's WebUI for torrents and Suwayomi for additional sources.
 
 ```bash
-git clone https://github.com/RoierOc/animanga-studio.git
-cd animanga-studio
+git clone https://github.com/RoierOc/AniManga_Studio.git
+cd AniManga_Studio
 ```
 
 [Backend installation](docs/INSTALL.md) covers dependencies, frontend compilation and system tools. After setup, `./start_server.sh` starts the backend at `http://localhost:5101` by default; it does not itself build the native Windows player.

@@ -2,6 +2,7 @@
 // Selector MANUAL de torrent, al estilo del panel de anime: tú eliges el release mirando
 // seeders, tamaño y grupo, en vez de dejar que Sonarr decida por su perfil de calidad.
 import { computed, onMounted, ref } from 'vue'
+import { useModal } from '@/lib/useModal'
 import { api } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 import { useUiStore } from '@/stores/ui'
@@ -9,6 +10,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
+import { useMediaBatchStore } from '@/stores/mediaBatch'
 
 const props = defineProps({
   kind: { type: String, required: true },     // episode | season | movie
@@ -19,7 +21,10 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'grabbed'])
 
+const box = ref(null)
+useModal(() => true, () => emit('close'), box)
 const ui = useUiStore()
+const batches = useMediaBatchStore()
 const loading = ref(true)
 const err = ref('')
 const releases = ref([])
@@ -29,7 +34,7 @@ const grabbing = ref('')
 const onlyHealthy = ref(false)
 
 const shown = computed(() => onlyHealthy.value
-  ? releases.value.filter(r => (r.seeders || 0) > 0 && !r.rejected)
+  ? releases.value.filter(r => (r.seeders || 0) > 0)
   : releases.value)
 
 async function load() {
@@ -49,6 +54,11 @@ async function load() {
 onMounted(load)
 
 async function grab(r) {
+  if (props.kind !== 'movie' && r.selection_token) {
+    batches.openBatchSelector(r)
+    emit('close')
+    return
+  }
   grabbing.value = r.guid
   try {
     await api.post('/api/media/releases/grab', {
@@ -74,13 +84,13 @@ const age = (h) => (h < 24 ? `${Math.round(h)} h` : `${Math.round(h / 24)} d`)
 
 <template>
   <div class="rp" @click.self="emit('close')">
-    <div class="rp__box">
+    <div ref="box" class="rp__box" role="dialog" aria-modal="true" aria-label="Elegir torrent">
       <header class="rp__head">
         <div>
           <h3>Elegir torrent</h3>
           <p v-if="label" class="rp__sub">{{ label }}</p>
         </div>
-        <button class="rp__x" @click="emit('close')"><Icon name="close" :size="16" /></button>
+        <button class="rp__x" aria-label="Cerrar" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
 
       <!-- Un indexer caído NO puede parecer "no hay releases": es el fallo que más caro sale. -->
@@ -128,9 +138,10 @@ const age = (h) => (h < 24 ? `${Math.round(h)} h` : `${Math.round(h / 24)} d`)
             </p>
             <!-- Sonarr ya lo ha juzgado: decir por qué lo rechazaría evita elegir a ciegas. -->
             <p v-if="r.rejected" class="rp__rej">Sonarr lo rechazaría: {{ r.rejections.join(' · ') }}</p>
+            <p v-if="r.rejected && r.selection_token" class="rp__meta">Estos avisos corresponden al paquete completo. La selección se comprobará antes de descargar.</p>
           </div>
           <button class="rp__get" :disabled="grabbing === r.guid" @click="grab(r)">
-            {{ grabbing === r.guid ? '…' : 'Descargar' }}
+            {{ grabbing === r.guid ? '…' : (kind !== 'movie' && r.selection_token ? 'Elegir archivos' : 'Descargar') }}
           </button>
         </li>
       </ul>

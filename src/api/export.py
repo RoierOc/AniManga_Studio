@@ -29,7 +29,7 @@ from flask import Blueprint, jsonify, request, send_file
 from PIL import Image
 
 from api import export_queue
-from api.runtime import manga_dir, upscaled_dir, normalize_chapter, cache_get, cache_set, DATA_ROOT
+from api.runtime import normalize_chapter, cache_get, cache_set, DATA_ROOT
 from api.observability import record_error
 from api.config_store import get_prefs
 from api.platform import is_wsl, is_macos
@@ -40,6 +40,7 @@ _COLOR_TTL = 30 * 86400   # la firma de contenido en la clave auto-invalida; el 
 _export_tasks: dict = {}          # task_id → task dict
 _export_requests: dict = {}       # task_id → petición mínima para reanudar/reintentar
 _export_lock = threading.Lock()
+_sync_export_active = 0
 _state_write_lock = threading.Lock()
 _export_semaphore = threading.Semaphore(3)  # max 3 concurrent exports
 _EXPORT_TTL = 7200                # clean up temp files after 2 hours
@@ -166,6 +167,14 @@ def get_export_tasks() -> dict:
     _start_recovered_exports()
     with _export_lock:
         return {key: dict(value) for key, value in _export_tasks.items()}
+
+def cleanup_export_cache(clean):
+    """Keep unregistered in-progress archives safe and block new jobs during removal."""
+    with _export_lock:
+        if _sync_export_active or any(t.get('status') in ('queued', 'running') for t in _export_tasks.values()):
+            return 0
+        return clean({key: dict(task) for key, task in _export_tasks.items()})
+
 
 def _set_export(task_id: str, updates: dict):
     force = False
@@ -361,15 +370,18 @@ def _collect_images(title: str, chapters: list, exclude_pages: set = None, arc_e
     # funde las raíces, así que exportar caps 1-10 de C: y 11-20 de D: da UN cbz correcto.
     # Sin esto, exportar veía media obra y el tomo salía con huecos, sin avisar.
     from api.roots import series_pages
-    up_all = series_pages(title, upscaled=True)
+    normalized = [normalize_chapter(ch) for ch in sorted(chapters, key=_sort_key)]
+    if not normalized:
+        return []
+    prefixes = tuple(_chapter_prefix(ch) for ch in normalized)
+    up_all = series_pages(title, upscaled=True, prefix=prefixes)
+    original_all = series_pages(title, prefix=prefixes)
     result = []
     exclude = exclude_pages or set()
 
-    for ch in sorted(chapters, key=_sort_key):
-        ch_norm = normalize_chapter(ch)
+    for ch_norm in normalized:
         prefix = _chapter_prefix(ch_norm)
-
-        orig_files = sorted(series_pages(title, prefix=prefix).values(), key=lambda p: p.name)
+        orig_files = sorted((path for name, path in original_all.items() if name.startswith(prefix)), key=lambda p: p.name)
 
         for orig in orig_files:
             if orig.name in exclude:
@@ -565,14 +577,19 @@ def build_archive(data, progress_cb=None) -> tuple:
 
 @export_bp.route("/cbz", methods=["POST"])
 def create_cbz():
+    global _sync_export_active
     data = request.get_json(silent=True) or {}
+    with _export_lock:
+        _sync_export_active += 1
     try:
         tmp_path, filename = build_archive(data)
+        return send_file(tmp_path, mimetype=_MIME, as_attachment=True,
+                         download_name=filename, max_age=0)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-
-    return send_file(tmp_path, mimetype=_MIME, as_attachment=True,
-                     download_name=filename, max_age=0)
+    finally:
+        with _export_lock:
+            _sync_export_active -= 1
 
 
 @export_bp.route("/preview", methods=["POST"])
@@ -590,7 +607,12 @@ def preview_cbz():
         return jsonify({"pages": 0, "size_mb": 0, "est_mb": 0, "chapters": []})
 
     images = _collect_images(title, chapters, exclude_pages)
-    raw_bytes = sum(p.stat().st_size for _, p in images if p.exists())
+    raw_bytes = 0
+    for _, path in images:
+        try:
+            raw_bytes += path.stat().st_size
+        except FileNotFoundError:
+            pass  # A page may be removed between collection and the estimate.
     # "Escalada" = está bajo ALGUNA raíz de escalados, no bajo una carpeta concreta.
     from api.roots import upscaled_roots
     _ups = tuple(str(r) for r in upscaled_roots())

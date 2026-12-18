@@ -95,6 +95,7 @@ watch(() => novels.chapterHtml, async (html) => {
 
 function onKey(e) {
   if (!open.value) return
+  if (e.key !== 'Escape' && e.target?.closest?.('button, input, select, textarea, a, [contenteditable="true"]')) return
   if (e.key === 'Escape') { setOpen.value ? (setOpen.value = false) : tocOpen.value ? (tocOpen.value = false) : novels.closeReader() }
   else if (e.key === 'ArrowRight' && hasNext.value) go(index.value + 1)
   else if (e.key === 'ArrowLeft' && hasPrev.value) go(index.value - 1)
@@ -193,6 +194,9 @@ const textStyle = computed(() => ({
             <article class="nr__text" :style="textStyle" v-html="novels.chapterHtml"></article>
             <div class="nr__end">
               <p class="nr__end-lbl">Fin de {{ novels.reader.chapterName }}</p>
+              <button class="nr__end-cta" :disabled="novels.reader.read || novels.reader.readSaving" @click="novels.markChapterRead()">
+                <Icon name="check" :size="16" /> {{ novels.reader.read ? 'Lectura registrada' : novels.reader.readSaving ? 'Guardando…' : 'Marcar como leído' }}
+              </button>
               <button v-if="hasNext" class="nr__end-cta" @click="go(index + 1)">
                 Siguiente capítulo <Icon name="chevron" :size="16" />
               </button>

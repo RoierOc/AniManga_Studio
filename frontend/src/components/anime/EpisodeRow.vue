@@ -9,6 +9,7 @@ import {
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import EpisodeMediaInfo from './EpisodeMediaInfo.vue'
+import EpisodeHoverPreview from './EpisodeHoverPreview.vue'
 
 const props = defineProps({
   anime: { type: Object, required: true },
@@ -95,7 +96,7 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
 </script>
 
 <template>
-  <div class="eprow" :class="{ 'eprow--watched': ep.watched, 'eprow--dl': downloading, 'eprow--missing': !playable && !downloading, 'eprow--current': current, 'eprow--sel': selectable && sel.has(animeEpisodeKey(ep)) }"
+  <div class="eprow" :data-anime-episode="animeEpisodeKey(ep)" :data-episode-type="ep.ep_type || 'episode'" tabindex="-1" :class="{ 'eprow--watched': ep.watched, 'eprow--dl': downloading, 'eprow--missing': !playable && !downloading, 'eprow--current': current, 'eprow--sel': selectable && sel.has(animeEpisodeKey(ep)) }"
        @mouseenter="onEnter">
     <!-- Casilla de lote: oculta hasta el hover mientras no haya nada marcado, para no meter ruido
          en la lista cuando no estás seleccionando (mismo criterio que las acciones del capítulo). -->
@@ -110,11 +111,11 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
         <div class="eprow__bg" :style="anime.cover ? `background-image:url('${imgProxy(anime.cover, 120)}')` : ''" />
         <img v-if="thumbSrc" class="eprow__img" :class="{ 'is-loaded': wasAnimeThumbLoaded(thumbSrc) }" :src="thumbSrc"
              loading="lazy" decoding="async" @load="onThumbLoad" @error="onThumbError" alt="" />
+        <EpisodeHoverPreview :anime="anime" :ep="ep" :enabled="playable && !downloading && !store.nativePlayer && !store.player" />
         <div class="eprow__num"><span class="eprow__num-k">{{ ep.ep_type === 'special' ? 'SP' : 'EP' }}</span><span class="eprow__num-v">{{ String(ep.num).padStart(2, '0') }}</span></div>
         <!-- resume / download / finished bar -->
         <div v-if="resumePct" class="eprow__bar eprow__bar--resume"><span :style="{ '--progress': resumePct / 100 }" /></div>
         <div v-else-if="downloading" class="eprow__bar eprow__bar--dl"><span :style="{ '--progress': dlPct / 100 }" /></div>
-        <div v-if="playable" class="eprow__play"><Icon name="play" :size="24" /></div>
       </button>
 
       <div class="eprow__body">
@@ -135,6 +136,7 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
         <div v-else-if="downloading" class="eprow__status">↓ Descargando {{ Math.round(dlPct) }}%</div>
         <div v-else-if="!playable" class="eprow__status eprow__status--muted">Sin descargar</div>
         <div v-else-if="resumePct" class="eprow__status eprow__status--resume">Reanudar · {{ Math.round(resumePct) }}%</div>
+        <div v-else class="eprow__status eprow__status--muted">{{ ep.watched ? 'Visto' : 'Disponible' }}</div>
       </div>
 
       <div class="eprow__acts">
@@ -198,6 +200,7 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
 </template>
 
 <style scoped>
+[data-anime-episode]:focus { outline: 2px solid var(--azure); outline-offset: 2px; }
 .eprow { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md); overflow: hidden;
   transition: border-color var(--t-base) var(--ease-silk), box-shadow var(--t-base); }
 .eprow:hover { border-color: var(--line-strong); box-shadow: var(--shadow-sm); }
@@ -233,7 +236,7 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
 .eprow__img.is-loaded { opacity: 1; }
 .eprow__thumb:hover .eprow__img { transform: scale(1.06); }
 /* Episodio visto → portada atenuada (nítida pero apagada), sin blur; al hover recupera vida. */
-.eprow--watched .eprow__img { filter: brightness(.45) saturate(.55); transition: opacity var(--t-slow), transform var(--t-cine) var(--ease-silk), filter var(--t-base) var(--ease-silk); }
+.eprow--watched .eprow__img { filter: brightness(.72) saturate(.8); transition: opacity var(--t-slow), transform var(--t-cine) var(--ease-silk), filter var(--t-base) var(--ease-silk); }
 .eprow--watched .eprow__thumb:hover .eprow__img { filter: brightness(.85) saturate(.9); }
 .eprow--watched .eprow__num-v { opacity: .75; }
 .eprow__num { position: absolute; bottom: 3px; left: var(--s-2); display: flex; flex-direction: column; align-items: flex-start; color: #fff; z-index: 3; pointer-events: none; }
@@ -243,9 +246,6 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
 .eprow__bar span { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; transform: scaleX(var(--progress, 0)); transform-origin: left; transition: transform .5s var(--ease-silk); }
 .eprow__bar--resume span { background: var(--azure-bright); box-shadow: 0 0 8px var(--azure-glow); }
 .eprow__bar--dl span { background: linear-gradient(90deg, var(--cyan), var(--azure)); box-shadow: 0 0 8px var(--azure-glow); }
-.eprow__play { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; color: #fff; opacity: 0; transition: opacity var(--t-base); }
-.eprow__play :deep(svg) { filter: drop-shadow(0 2px 8px rgba(0,0,0,.6)); }
-.eprow__thumb:hover .eprow__play { opacity: 1; }
 
 .eprow__body { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 0.3125rem; }
 .eprow__titrow { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
@@ -295,12 +295,12 @@ function onPlay() { if (playable.value) store.play(props.anime, props.ep) }
 .eprow__info-load .dot:nth-child(2) { animation-delay: .15s; }
 .eprow__info-load .dot:nth-child(3) { animation-delay: .3s; }
 
-.info-enter-active, .info-leave-active { transition: all var(--t-base) var(--ease-silk); overflow: hidden; }
-.info-enter-from, .info-leave-to { opacity: 0; max-height: 0; }
-.info-enter-to, .info-leave-from { max-height: 18.75rem; }
+.info-enter-active, .info-leave-active { transition: opacity var(--t-fast), transform var(--t-fast) var(--ease-silk); }
+.info-enter-from, .info-leave-to { opacity: 0; transform: translateY(-.25rem); }
 
 @media (max-width: 640px) {
   .eprow__thumb { width: 7rem; }
   .eprow__acts { flex-wrap: wrap; justify-content: flex-end; max-width: 40%; }
 }
+@media (prefers-reduced-motion: reduce) { .eprow, .eprow__img, .info-enter-active, .info-leave-active { transition: none; } .eprow__thumb:hover .eprow__img { transform: none; } }
 </style>

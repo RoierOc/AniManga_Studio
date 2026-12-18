@@ -45,3 +45,22 @@ def test_la_cola_vacia_de_verdad_sigue_siendo_200_con_lista_vacia(client, monkey
 
     r = client.get("/api/anime/qbt/list")
     assert r.status_code == 200 and r.get_json() == []
+
+
+def test_file_progress_is_requested_only_for_selected_hashes(client, monkeypatch):
+    class Response:
+        def json(self):
+            return [
+                {'hash': 'batch', 'progress': .75}, {'hash': 'other', 'progress': 1},
+            ]
+    monkeypatch.setattr(an, '_q', lambda *args, **kwargs: Response())
+    calls = []
+
+    def snapshot(info_hash, torrent):
+        calls.append(info_hash)
+        return {}, {0: {'progress': 1, 'priority': 0}, 1: {'progress': .25, 'priority': 1}}
+    monkeypatch.setattr(an, '_qbt_file_snapshot', snapshot)
+    response = client.get('/api/anime/qbt/list?files=batch').get_json()
+    assert calls == ['batch']
+    assert response[0]['file_progress'] == {'1': 25}
+    assert 'file_progress' not in response[1]

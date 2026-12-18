@@ -1,4 +1,6 @@
 <script setup>
+import { tintArtwork } from '@/lib/prismaPalette'
+
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { imgProxy, imgThumb, animeThumb } from '@/lib/img'
 import { animeFormatLabel, animeEpisodeKey } from '@/lib/anime'
@@ -75,17 +77,16 @@ watch(() => props.items.length, async () => { await nextTick(); updateArrows() }
 
     <!-- Poster cards (2:3) -->
     <div v-else ref="row" class="rail__row" @scroll.passive="updateArrows">
-      <button v-for="it in items" :key="it.anime.id || it.anime.al_id" type="button" class="pcard"
+      <button v-for="it in items" :key="it.anime.id || it.anime.al_id" type="button" class="pcard" data-artwork
               :aria-label="`Abrir ${it.anime.title}`" @click="$emit('select', it)">
         <div class="pcard__poster">
           <img v-if="imgThumb(it.anime.cover)" :src="imgThumb(it.anime.cover)" class="blurup" aria-hidden="true" alt="" />
-          <img v-if="it.anime.cover" :src="imgProxy(it.anime.cover, 220)" :alt="it.anime.title" loading="lazy" decoding="async"
-               @load="$event.target.classList.add('is-loaded')" class="pcard__img" />
+          <img v-if="it.anime.cover" :src="imgProxy(it.anime.cover, 320)" :alt="it.anime.title" loading="lazy" decoding="async"
+               @load="$event.target.classList.add('is-loaded'); tintArtwork($event)" class="pcard__img" />
           <div v-else class="pcard__ph">{{ (it.anime.title || '?')[0].toUpperCase() }}</div>
           <div class="pcard__scrim" />
           <span class="pcard__fmt">{{ animeFormatLabel(it.anime.format) }}</span>
           <span v-if="scoreOf(it.anime)" class="pcard__score"><Icon name="heart" :size="10" /> {{ scoreOf(it.anime) }}</span>
-          <div class="pcard__hover"><span class="pcard__btn"><Icon name="play" :size="16" /></span></div>
           <div class="pcard__overlay"><h4 class="pcard__name">{{ it.anime.title }}</h4></div>
         </div>
       </button>
@@ -142,10 +143,6 @@ watch(() => props.items.length, async () => { await nextTick(); updateArrows() }
 .pcard__scrim { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(7,10,18,.25) 0%, transparent 30%, transparent 52%, rgba(5,7,13,.94) 100%); }
 .pcard__fmt { position: absolute; top: var(--s-2); left: var(--s-2); font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 600; padding: 2px 0.375rem; border-radius: var(--r-xs); color: var(--ink); background: rgba(7,10,18,.6); backdrop-filter: blur(6px); }
 .pcard__score { position: absolute; top: var(--s-2); right: var(--s-2); display: inline-flex; align-items: center; gap: 3px; font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700; padding: 2px 0.375rem; border-radius: var(--r-pill); color: var(--gold); background: color-mix(in srgb, var(--gold) 15%, rgba(7,10,18,.7)); }
-.pcard__hover { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; transition: opacity var(--t-base); }
-.pcard:hover .pcard__hover, .pcard:focus-visible .pcard__hover { opacity: 1; }
-.pcard__btn { width: 2.75rem; height: 2.75rem; display: grid; place-items: center; border-radius: 50%; color: #fff; background: var(--azure); box-shadow: var(--glow-azure); transform: scale(.8); transition: transform var(--t-base) var(--ease-snap); }
-.pcard:hover .pcard__btn, .pcard:focus-visible .pcard__btn { transform: scale(1); }
 .pcard__overlay { position: absolute; left: 0; right: 0; bottom: 0; padding: var(--s-3); }
 .pcard__name { font-size: var(--fs-xs); font-weight: 600; line-height: var(--lh-snug); color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.65); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 </style>

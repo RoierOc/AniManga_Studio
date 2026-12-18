@@ -41,7 +41,7 @@ def test_seguido_sin_descargar_no_desaparece():
     out = build_overview([], [{'id': 'uuid-2', 'title': 'Vinland Saga', 'cover': 'c.jpg'}])
     assert out[0]['trackedOnly'] is True
     assert out[0]['chapter_count'] == 0
-    assert out[0]['cover'] == 'c.jpg'
+    assert out[0]['cover'].startswith('/api/library/thumb/Vinland%20Saga?v=')
 
 
 def test_no_duplica_lo_que_ya_esta_en_disco():
@@ -61,3 +61,51 @@ def test_json_roto_no_vacia_la_biblioteca():
 
     assert safe_tracked(boom) == []
     assert len(build_overview([_folder('Amayo')], safe_tracked(boom))) == 1
+
+
+def test_overview_reuses_ids_across_disks_until_identity_changes(tmp_path, monkeypatch):
+    from flask import Flask
+    from api import library, library_overview, manga_identity, mangadex, roots, runtime
+
+    disks = [tmp_path / 'one', tmp_path / 'two']
+    for disk in disks:
+        (disk / 'Series').mkdir(parents=True)
+    identity = disks[1] / 'Series' / '.identity.json'
+    identity.write_text('{"al_id": 42, "private": true}')
+    monkeypatch.setattr(roots, 'roots', lambda: [
+        dict(id=d.name, manga=str(d), upscaled=str(d / '.up')) for d in disks])
+    monkeypatch.setattr(library, '_library_snapshot', library.SnapshotCache(ttl=10))
+    monkeypatch.setattr(library, 'manga_dir', lambda: tmp_path)
+    monkeypatch.setattr(library, '_load_cover_cache', dict)
+    monkeypatch.setattr(library, 'cached_measure', lambda *args: (0, 0, {}))
+    monkeypatch.setattr(library, 'prune', lambda *args: None)
+    monkeypatch.setattr(runtime, 'push_sse_event', lambda *args, **kwargs: None)
+    monkeypatch.setattr(manga_identity, '_identity_path', lambda title: identity)
+    tracked = []
+    monkeypatch.setattr(mangadex, 'load_local_library', lambda: tracked)
+    read = library_overview.read_folder_identity
+    calls = []
+    monkeypatch.setattr(library_overview, 'read_folder_identity',
+                        lambda name, dirs: calls.append(name) or read(name, dirs))
+    app = Flask(__name__)
+    app.register_blueprint(library.library_bp, url_prefix='/api/library')
+    client = app.test_client()
+    assert 'al_id' not in client.get('/api/library').json[0]
+    assert client.get('/api/library/overview').json[0]['al_id'] == 42
+    tracked.append(dict(id='extra', title='Other'))
+    assert len(client.get('/api/library/overview').json) == 2
+    assert calls == ['Series']
+    manga_identity._write_identity('Series', {'al_id': 55})
+    assert client.get('/api/library/overview').json[0]['al_id'] == 55
+    assert calls == ['Series', 'Series']
+
+
+def test_fecha_de_alta_se_conserva_al_descargar_y_desempata_por_insercion():
+    tracked = [{'id': 'a', 'title': 'A', 'added_at': '2026-11-02'},
+               {'id': 'b', 'title': 'B', 'added_at': '2026-11-02'}]
+    rows = build_overview([_folder('B'), _folder('CBZ', source_meta={'imported_at': '2026-12-01'})],
+                          tracked, identities={})
+    by_name = {row['name']: row for row in rows}
+    assert by_name['B']['added_at'] == by_name['A']['added_at'] == '2026-11-02'
+    assert by_name['B']['added_order'] > by_name['A']['added_order']
+    assert by_name['CBZ']['added_at'] == '2026-12-01'

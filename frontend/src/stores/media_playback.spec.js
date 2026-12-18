@@ -285,3 +285,115 @@ describe('liberar espacio no puede cantar victoria si el torrent sigue vivo', ()
     expect(api.del).toHaveBeenCalledWith('/api/media/movie/12/file')
   })
 })
+
+it('aplica la calibración de la pista al abrir y limpia deriva al seleccionar otra', async () => {
+  const store = useAnimeStore()
+  api.post.mockResolvedValue({ ...RESOLVE, sub_tracks: [{ index: 0, lang: 'eng', external: false },
+    { index: 1, lang: 'spa', external: false, timing: { speed: 1.04, delay: 1.6 } }], preferred_sub: 2 })
+  await store.playNative({ id: null, title: 'Cine' }, { num: 1, in_local: true, local_path: '/cine/file.mkv' }, 0, { progressKey: 'movie:1' })
+  expect(store.nativePlayer.subSpeed).toBe(1.04)
+  store.nativePlayer.subTracks[1].index = 3
+  store.setNativeSub(1)
+  expect(store.nativePlayer.sid).toBe(4)
+  expect(store.nativePlayer.subSpeed).toBe(1.04)
+  store.setNativeSub(0)
+  expect(store.nativePlayer.subSpeed).toBe(1)
+  expect(store.nativePlayer.subSync).toBe(0)
+})
+
+it('conserva el visto de cine en la playlist y lo actualiza con el progreso real', () => {
+  const store = useMediaStore(), anime = useAnimeStore()
+  const item = { id: 7, title: 'Serie' }
+  const ep = store._epForPlayer(item, { id: 90, num: 1, season: 1, has_file: true, watched: true, title: 'Piloto' })
+  expect(ep.watched).toBe(true)
+  anime.nativePlayer = { isLive: true, playlist: [ep] }
+  store.notePlayback({ key: ep.progressKey, pos: 500, duration: 1400, ended: false })
+  expect(ep.watched).toBe(false)
+})
+
+describe('continuidad de la sesión nativa', () => {
+  const reports = () => api.post.mock.calls.filter(([path]) => path.endsWith('/progress'))
+
+  it('mantiene pantalla completa entre episodios y la libera al cancelar la cuenta atrás', async () => {
+    const store = useAnimeStore()
+    const episodes = [1, 2, 3, 4].map(num => ({ num, in_local: true }))
+    const anime = { id: 'local', episodes }
+    api.post.mockResolvedValue(RESOLVE)
+    await store.playNative(anime, episodes[0])
+    store.toggleNativeFullscreen()
+    await store.playNative(anime, episodes[1])
+    expect(store.nativeFullscreen).toBe(true)
+    nativeListener({ event: 'time', pos: 1399, duration: 1400 })
+    expect(store.nativeFullscreen).toBe(true)
+    await store.playAutoplay(store.autoplay)
+    expect(store.nativePlayer.ep.num).toBe(3)
+    expect(nativeSend).not.toHaveBeenCalledWith('fullscreen', { on: false })
+    nativeListener({ event: 'time', pos: 1399, duration: 1400 })
+    store.dismissAutoplay()
+    expect(store.nativeFullscreen).toBe(false)
+    expect(nativeSend).toHaveBeenCalledWith('fullscreen', { on: false })
+  })
+
+  it('envía un único cierre definitivo al terminar el episodio', async () => {
+    const store = useAnimeStore()
+    api.post.mockResolvedValue(RESOLVE)
+    await store.playNative({ id: 'local' }, { num: 1, in_local: true })
+    nativeListener({ event: 'time', pos: 1399, duration: 1400 })
+    expect(reports().map(([, data]) => data.ended)).toEqual([true])
+  })
+
+  it('solo modifica la serie local que se reprodujo aunque falten ambos IDs de AniList', async () => {
+    const store = useAnimeStore()
+    store.library = ['uno', 'dos'].map(id => ({ id, episodes: [{ num: 1, in_local: true, resume_pos: 45 }] }))
+    api.post.mockResolvedValue(RESOLVE)
+    const current = store.library[1]
+    await store.playNative(current, current.episodes[0])
+    nativeListener({ event: 'time', pos: 345, duration: 1400 })
+    await store.closeNative()
+    expect(store.library.map(a => a.episodes[0].resume_pos)).toEqual([45, 345])
+  })
+
+  it('el cierre de Cine no modifica ningún episodio de Anime', async () => {
+    const store = useAnimeStore()
+    store.library = [{ id: 'local', episodes: [{ num: 1, resume_pos: 45 }] }]
+    api.post.mockResolvedValue(RESOLVE)
+    await store.playNative({ id: null }, { num: 1, in_local: true }, 0, { progressKey: 'movie:1' })
+    nativeListener({ event: 'time', pos: 345, duration: 1400 })
+    await store.closeNative()
+    expect(store.library[0].episodes[0].resume_pos).toBe(45)
+  })
+
+  it('cerrar antes del primer fotograma conserva el progreso y un error tardío no cierra el siguiente', async () => {
+    const store = useAnimeStore()
+    const first = Promise.withResolvers()
+    store.loadSkip = vi.fn()
+    api.post.mockReturnValueOnce(first.promise).mockResolvedValue(RESOLVE)
+    const ep = { num: 1, in_local: true, resume_pos: 610 }
+    store.library = [{ id: 'local', episodes: [ep] }]
+    const pending = store.playNative(store.library[0], ep)
+    await store.closeNative()
+    await store.playNative(store.library[0], { num: 2, in_local: true })
+    first.reject(new Error('Primer episodio cerrado'))
+    await pending
+    expect(store.nativePlayer?.ep.num).toBe(2)
+    expect(reports()).toHaveLength(0)
+    expect(ep.resume_pos).toBe(610)
+  })
+})
+
+it('una consulta lenta de subtítulos no se solapa ni pisa el siguiente trabajo', async () => {
+  vi.useFakeTimers()
+  const store = useAnimeStore()
+  let finish
+  api.get.mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  try {
+    store._subPoll('ep', 'primero')
+    await vi.advanceTimersByTimeAsync(4500)
+    expect(api.get).toHaveBeenCalledTimes(1)
+    store._subPoll('ep', 'segundo')
+    finish({ status: 'cancelled' })
+    api.get.mockResolvedValueOnce({ status: 'cancelled' })
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(store.subTasks.ep.task_id).toBe('segundo')
+  } finally { vi.useRealTimers() }
+})

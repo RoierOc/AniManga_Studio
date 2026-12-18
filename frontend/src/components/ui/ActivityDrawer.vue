@@ -1,19 +1,25 @@
 <script setup>
-import { computed, onMounted, onUnmounted, watch } from 'vue'
+import ActivityRows from '@/components/ui/ActivityRows.vue'
+import UpscaleProgress from '@/components/manga/UpscaleProgress.vue'
+import ActivityCover from '@/components/ui/ActivityCover.vue'
+import TaskProgress from '@/components/ui/TaskProgress.vue'
+import { useModal } from '@/lib/useModal'
+import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useUiStore } from '@/stores/ui'
 import { useMangaStore } from '@/stores/manga'
+import { useSubBatchStore } from '@/stores/subbatch'
 import { isNative, onMessage, send as nativeSend } from '@/lib/nativeBridge'
 import { readTaskNotificationsEnabled, taskNotificationUpdate } from '@/lib/taskNotifications'
 import Icon from './Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import { etaTarea as eta } from '@/lib/eta'
-import { imgProxy } from '@/lib/img'
 import { retrySse, sseState } from '@/lib/sse'
 
 // Slide-over "glance" panel: everything processing right now, grouped by manga. Reads the
 // same store getters as the in-modal progress and the full Activity view → all in lockstep.
 const ui = useUiStore()
 const store = useMangaStore()
+const subbatch = useSubBatchStore()
 const groups = computed(() => store.processingGroups)
 const connectionDown = computed(() => sseState.value === 'down')
 let seenTasks = new Map()
@@ -21,22 +27,23 @@ let stopTaskWatch
 let stopNativeMessages
 
 const KIND = {
+  anime_move: { icon: 'folder', color: 'var(--azure)', label: 'Traslado' },
   download:  { icon: 'download', color: 'var(--azure)',  label: 'Descarga' },
   upscale:   { icon: 'spark',    color: 'var(--cyan)',   label: '4K' },
   export:    { icon: 'library',  color: 'var(--violet)', label: 'Tomo' },
   translate: { icon: 'globe',    color: 'var(--jade)',   label: 'Traducir' },
+  subtitle_batch: { icon: 'film', color: 'var(--jade)', label: 'Subtítulos' },
   subtitle:  { icon: 'film',     color: 'var(--jade)',   label: 'Subtítulos' },
 }
 const kind = (k) => KIND[k] || KIND.download
-const monogram = (t) => (t || '?').trim().charAt(0).toUpperCase()
 
 function close() { ui.activityOpen = false }
 function viewAll() { ui.activityTab = 'active'; ui.goto('activity') }   // goto() also closes the drawer
 function retryActivity() { retrySse() }
-function onKey(e) { if (e.key === 'Escape' && ui.activityOpen) close() }
+const panel = ref(null)
+useModal(() => ui.activityOpen, close, panel)
 
 onMounted(() => {
-  window.addEventListener('keydown', onKey)
   if (!isNative()) return
 
   stopNativeMessages = onMessage((message) => {
@@ -50,7 +57,6 @@ onMounted(() => {
   }, { immediate: true })
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', onKey)
   stopTaskWatch?.()
   stopNativeMessages?.()
 })
@@ -61,16 +67,16 @@ onUnmounted(() => {
     <Transition name="adr">
       <div v-if="ui.activityOpen" class="adr">
         <div class="adr__scrim" @click="close" />
-        <aside class="adr__panel" role="dialog" aria-label="Actividad">
+        <aside ref="panel" class="adr__panel" aria-modal="true" role="dialog" aria-label="Actividad">
           <header class="adr__head">
             <!-- Sin tareas se queda quieto: una rueda girando sin nada detrás miente. -->
             <Spinner v-if="store.activeCount" :size="14" />
             <span v-else class="adr__idle" />
             <h3 class="adr__title">
-              {{ store.activeCount ? `${store.activeCount} en proceso` : 'Sin tareas activas' }}
+              {{ store.activeCount ? `${store.activeCount} ${store.activeCount === 1 ? "tarea" : "tareas"}` : 'Sin tareas activas' }}
             </h3>
             <button class="adr__link" @click="viewAll">Ver todo <Icon name="chevron" :size="13" /></button>
-            <button class="adr__x" @click="close" data-tip="Cerrar"><Icon name="close" :size="16" /></button>
+            <button class="adr__x" aria-label="Cerrar actividad" @click="close" data-tip="Cerrar"><Icon name="close" :size="16" /></button>
           </header>
 
           <div v-if="connectionDown" class="adr__warn" role="status">
@@ -81,39 +87,39 @@ onUnmounted(() => {
 
           <div class="adr__body">
             <template v-if="groups.length">
-              <article v-for="g in groups" :key="g.mangaId" class="grp">
+              <article v-for="g in groups" :key="g.mangaId" data-artwork class="grp">
                 <div class="grp__head">
-                  <span class="grp__cover">
-                    <span class="grp__mono">{{ monogram(g.title) }}</span>
-                    <img v-if="g.cover" :src="imgProxy(g.cover, 96)" alt="" loading="lazy" decoding="async"
-                         @error="$event.target.classList.add('is-fail')"
-                         @load="$event.target.classList.remove('is-fail')" />
-                  </span>
+                  <ActivityCover class="grp__cover" :group="g" />
                   <span class="grp__title">{{ g.title }}</span>
-                  <span class="grp__pct" :class="{ 'is-err': g.anyError }">{{ g.pct }}%</span>
+                  <span class="grp__pct" :class="{ 'is-err': g.anyError }">{{ g.activeLabel }}</span>
                 </div>
 
-                <div v-for="t in g.tasks" :key="t.id" class="row">
-                  <span class="row__kind" :style="{ color: kind(t.kind).color }">
-                    <Icon :name="kind(t.kind).icon" :size="12" />
-                  </span>
-                  <div class="row__main">
-                    <div class="row__top">
-                      <span class="row__label">{{ t.label }}</span>
-                      <span class="row__pct">{{ t.status === 'error' ? '—' : t.pct + '%' }}</span>
-                      <span v-if="eta(t)" class="row__eta">{{ eta(t) }}</span>
-                    </div>
-                    <div class="row__bar" :class="{ 'is-err': t.status === 'error' }">
-                      <span :style="{ transform: `scaleX(${t.pct / 100})`, background: kind(t.kind).color }" />
-                    </div>
-                    <!-- El paso concreto que el backend ya reporta; sin esto el cajón sólo daba
-                         un porcentaje mudo. -->
-                    <div v-if="t.msg && t.msg !== t.label" class="row__msg">{{ t.msg }}</div>
+                <ActivityRows :tasks="g.tasks" v-slot="{ task: t }">
+                  <div class="row">
+                    <UpscaleProgress v-if="t.kind === 'upscale'" :task="t" />
+                    <template v-else>
+                      <span class="row__kind" :style="{ color: kind(t.kind).color }">
+                        <Icon :name="kind(t.kind).icon" :size="12" />
+                      </span>
+                      <div class="row__main">
+                        <div class="row__top">
+                          <button v-if="t.batchId" class="row__label row__label--link" @click="close(); subbatch.reopen(t.batchId, t.title)">{{ t.label }}</button>
+                          <span v-else class="row__label">{{ t.label }}</span>
+                          <span class="row__pct">{{ t.status === 'error' || t.indeterminate ? '—' : t.pct + '%' }}</span>
+                          <span v-if="eta(t)" class="row__eta">{{ eta(t) }}</span>
+                        </div>
+                        <TaskProgress class="row__bar" :value="t.pct" :indeterminate="t.indeterminate" :state="t.status === 'error' ? 'error' : t.status === 'paused' ? 'paused' : 'active'" :label="t.label" />
+                        <!-- El paso concreto que el backend ya reporta; sin esto el cajón sólo daba
+                             un porcentaje mudo. -->
+                        <div v-if="t.msg && t.msg !== t.label" class="row__msg">{{ t.msg }}</div>
+                      </div>
+                    </template>
+                    <button class="row__act" aria-label="Ver detalle del trabajo" @click="close(); ui.activityTask = t"><Icon name="search" :size="13" /></button>
+                    <button v-if="t.canCancel !== false" class="row__act" data-tip="Cancelar" @click="store.cancelAnyTask(t)">
+                      <Icon name="close" :size="13" />
+                    </button>
                   </div>
-                  <button class="row__act" data-tip="Cancelar" @click="store.cancelAnyTask(t)">
-                    <Icon name="close" :size="13" />
-                  </button>
-                </div>
+                </ActivityRows>
               </article>
             </template>
 
@@ -125,7 +131,7 @@ onUnmounted(() => {
           </div>
 
           <footer v-if="store.historyTasks.length" class="adr__foot">
-            <button class="adr__histlink" @click="ui.activityTab = 'history'; viewAll()">
+            <button class="adr__histlink" @click="ui.activityTab = 'history'; ui.goto('activity')">
               <Icon name="clock" :size="13" /> Ver historial ({{ store.historyTasks.length }})
             </button>
           </footer>
@@ -163,10 +169,6 @@ onUnmounted(() => {
 .grp__cover { width: 1.625rem; height: 1.625rem; border-radius: var(--r-xs); overflow: hidden; flex-shrink: 0; background: var(--surface-3); display: grid; place-items: center; }
 /* Inicial DEBAJO de la portada, no `v-else`: un 404 de /thumb la descubre en vez de dejar
    el icono de imagen rota. */
-.grp__cover > * { grid-area: 1 / 1; }
-.grp__cover img { width: 100%; height: 100%; object-fit: cover; }
-.grp__cover img.is-fail { display: none; }
-.grp__mono { font-size: var(--fs-xs); font-weight: 700; color: var(--ink-faint); }
 .grp__title { flex: 1; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .grp__pct { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); }
 .grp__pct.is-err { color: var(--coral); }
@@ -176,12 +178,12 @@ onUnmounted(() => {
 .row__main { flex: 1; min-width: 0; }
 .row__top { display: flex; justify-content: space-between; gap: var(--s-2); }
 .row__label { font-size: var(--fs-xs); color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row__label--link { text-align: left; color: var(--azure-bright); }
+.row__label--link:hover { text-decoration: underline; }
 .row__pct { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); flex-shrink: 0; }
 .row__eta { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-ghost); flex-shrink: 0; }
 .row__msg { font-size: var(--fs-2xs); color: var(--ink-faint); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row__bar { height: 3px; margin-top: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }
-.row__bar span { display: block; width: 100%; height: 100%; transform-origin: left; transition: transform var(--t-base) var(--ease-silk); }
-.row__bar.is-err span { background: var(--coral) !important; transform: scaleX(1) !important; }
+.row__bar { margin-top: var(--s-1); }
 .row__act { width: 1.5rem; height: 1.5rem; display: grid; place-items: center; border-radius: var(--r-xs); color: var(--ink-faint); border: 1px solid var(--line); flex-shrink: 0; transition: all var(--t-fast); }
 .row__act:hover { color: var(--coral); border-color: color-mix(in srgb, var(--coral) 40%, transparent); }
 

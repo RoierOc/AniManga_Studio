@@ -16,7 +16,10 @@ const READER = [
   { k: ['c'], d: 'Comparar original / 4K' },
   { k: ['a'], d: 'Auto-scroll (modo tira)' },
   { k: ['doble clic'], d: 'Ampliar donde pulsas / restablecer' },
-  { k: ['rueda'], d: 'Zoom (arrastra para mover)' },
+  { k: ['rueda', '↑', '↓'], d: 'Desplazar verticalmente la página' },
+  { k: ['Ctrl', 'rueda'], d: 'Zoom (arrastra para mover)' },
+  { k: ['clic en los extremos'], d: 'Página anterior / siguiente, también con zoom' },
+  { k: ['doble clic derecho', 'H'], d: 'Bloquear / desbloquear la interfaz del lector' },
   { k: ['Esc'], d: 'Cerrar lector' },
 ]
 // El reproductor nativo tenía 10 atajos implementados y CERO documentados: función pagada que
@@ -48,7 +51,7 @@ const LIBRARY = [
 
 <template>
   <Teleport to="body">
-    <Transition name="modal">
+    <Transition name="modal" appear>
       <div v-if="ui.showShortcuts" class="ov" @click.self="ui.showShortcuts = false">
         <div class="sc">
           <button class="sc__x" @click="ui.showShortcuts = false"><Icon name="close" :size="18" /></button>

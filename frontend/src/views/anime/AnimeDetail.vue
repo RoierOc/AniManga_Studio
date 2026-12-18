@@ -1,30 +1,50 @@
 <script setup>
+import { tintArtwork } from '@/lib/prismaPalette'
+
+import { vHeroFrame, styleLogo } from '@/lib/heroFrame'
+import { usePrisma } from '@/lib/usePrisma'
+import { useHeroAccent } from '@/lib/useHeroAccent'
+import { useAmbientVideo } from '@/lib/useAmbientVideo'
+import { modalDepth } from '@/lib/useModal'
+import { specialEpisodeSections } from '@/lib/episodeSections'
+import { contextualRef } from '@/lib/viewMemory'
+import ContentPanel from '@/components/ui/ContentPanel.vue'
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import FranchiseMap from '@/components/anime/FranchiseMap.vue'
+import CreatorExplorer from '@/components/anime/CreatorExplorer.vue'
+import SubtitleAvailability from '@/components/subtitle/SubtitleAvailability.vue'
 import { useAnimeStore } from '@/stores/anime'
 import { useUiStore } from '@/stores/ui'
 import { api } from '@/lib/api'
 import { ANIME_STATUS, animeFormatLabel, animeEpLabel, batchInfo, fmtCountdown, nextUnwatchedEp, animeEpisodeKey } from '@/lib/anime'
-import { imgProxy, imgThumb } from '@/lib/img'
+import { heroImage, imgProxy, imgThumb } from '@/lib/img'
 import { coverRGB, vivid } from '@/lib/coverColor'
 import { formatBytes } from '@/lib/format'
+import { ANIME_EPISODE_PAGE_SIZE, animeEpisodeWindow } from '@/lib/animeEpisodeWindow'
 import { useMultiSelect } from '@/lib/useMultiSelect'
 import CounterpartRow from '@/components/media/CounterpartRow.vue'
 import EpisodeCard from '@/components/anime/EpisodeCard.vue'
 import EpisodeRow from '@/components/anime/EpisodeRow.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import FolderPicker from '@/components/ui/FolderPicker.vue'
+import AnimeRelocationModal from '@/components/anime/AnimeRelocationModal.vue'
+import AnimeNumberingModal from '@/components/anime/AnimeNumberingModal.vue'
 
 import { useSubBatchStore } from '@/stores/subbatch'
+import SubtitleManagerButton from '@/components/subtitle/SubtitleManagerButton.vue'
 import { useAnimeUpscaleStore } from '@/stores/animeUpscale'
 import { generos } from '@/lib/etiquetas'
 
 const store = useAnimeStore()
 const ui = useUiStore()
 const subbatch = useSubBatchStore()
+const showSubtitleAvailability = ref(false)
 const anime = computed(() => store.detail)
+const visibleEpisodeCount = contextualRef(() => `anime:${anime.value?.id || anime.value?.al_id}`, 'episodeCount', ANIME_EPISODE_PAGE_SIZE)
 
 // Una ficha abierta desde AniList conserva el preview al añadirse. Cuando el backfill ya haya
 // resuelto TMDB en la entrada de biblioteca, carga sus stills bajo el mismo id del preview.
@@ -74,19 +94,21 @@ function openSubBatch() {
 
 // Resplandor del póster en su color dominante (solo decorativo, detrás del póster).
 // El hero ya aporta el ambiente de fondo (banner); esto le da identidad al póster.
+const prisma = usePrisma()
 const posterGlow = ref({})
-watch(() => store.detail?.cover, async (cover) => {
+watch(() => prisma.value ? null : store.detail?.cover, async (cover) => {
   posterGlow.value = {}
   if (!cover) return
   // Del micro-thumb de 28 px, no de la portada entera: `coverRGB` reduce a 10×10 para
   // promediar, así que bajar 91 KB para eso era tirar 90. Y es la MISMA url que ya usa el
   // blur-up → sale de la caché del navegador, sin una sola petición extra.
   const rgb = await coverRGB(imgThumb(cover))
-  if (rgb) { const v = vivid(rgb); posterGlow.value = { '--pglow': `0 10px 44px rgba(${v.r}, ${v.g}, ${v.b}, .5)` } }
+  if (rgb && !prisma.value && store.detail?.cover === cover) { const v = vivid(rgb); posterGlow.value = { '--pglow': `0 10px 44px rgba(${v.r}, ${v.g}, ${v.b}, .5)` } }
 }, { immediate: true })
 // Preview = anime no-biblioteca (temporada/recomendación/estrenos). Solo "Agregar" + Torrents.
 const isPreview = computed(() => !!store.previewAnime)
 const inLibrary = computed(() => store.isInLibrary(anime.value))
+const adding = computed(() => !!store.addingAnime[anime.value?.al_id || anime.value?.mal_id || anime.value?.title])
 
 // Crunchyroll-style hero: TMDB backdrop → AniList banner → blurred cover as last resort.
 // banner_detail (set via the picker's "Fondo de esta página" tab) overrides the
@@ -96,21 +118,30 @@ const inLibrary = computed(() => store.isInLibrary(anime.value))
 const heroIdx = ref(0)
 const heroTiers = computed(() => {
   const a = anime.value
-  return a ? [a.banner_detail || a.banner, a.cover_xl, a.cover].filter(Boolean).map(url => imgProxy(url)) : []
+  if (!a) return []
+  const backdrops = [a.banner_detail, a.banner].filter(Boolean).map(heroImage)
+  const posters = [a.cover_xl, a.cover].filter(Boolean).map(url => imgProxy(url, 480))
+  return [...new Set([...backdrops, ...posters])]
 })
 const heroImg = computed(() => heroTiers.value[heroIdx.value] || '')
-const hasBanner = computed(() => heroIdx.value <= 1 && !!((anime.value?.banner_detail || anime.value?.banner) || anime.value?.cover_xl))
+const onBannerLoad = useHeroAccent(heroImg, null, true)
+const hasBanner = computed(() => !!heroImg.value &&
+  [anime.value?.banner_detail, anime.value?.banner].some(url => url && heroImage(url) === heroImg.value))
 function onHeroError() { if (heroIdx.value < heroTiers.value.length - 1) heroIdx.value++ }
 
 // Falls back to the text title when no logo is cached, or the cached logo URL fails to load.
 const logoFailed = ref(false)
 const hasLogo = computed(() => !!anime.value?.logo && !logoFailed.value)
 const posterFailed = ref(false)
-watch(() => anime.value?.id, () => { heroIdx.value = 0; logoFailed.value = false; posterFailed.value = false; tab.value = 'eps' })
+watch(() => anime.value?.id, () => {
+  heroIdx.value = 0
+  logoFailed.value = false
+  posterFailed.value = false
+})
 watch(() => anime.value?.cover_rev, () => { heroIdx.value = 0; posterFailed.value = false })
 
 // Pestañas estilo Crunchyroll bajo el hero
-const tab = ref('eps')
+const tab = contextualRef(() => `anime:${anime.value?.id || anime.value?.al_id}`, 'tab', 'eps')
 
 // openDetail() always pushes one history entry, so back consumes it and runs the
 // guarded restore. Fall back to a direct close if there's no app history.
@@ -132,7 +163,27 @@ const placeholders = computed(() => {
   return Array.from({ length: t }, (_, i) => ({ num: i + 1, ep_type: 'episode', in_local: false, in_qbt: false, watched: false }))
 })
 const mainEps = computed(() => realEps.value.length ? realEps.value : placeholders.value)
+const episodeWindow = computed(() => animeEpisodeWindow(mainEps.value, visibleEpisodeCount.value))
 const specials = computed(() => (anime.value?.episodes || []).filter(e => e.ep_type === 'special'))
+const specialSections = computed(() => specialEpisodeSections(specials.value))
+function showMoreEpisodes() { visibleEpisodeCount.value = episodeWindow.value.nextCount }
+
+watch(() => ui.taskTarget, async (target) => {
+  if (target?.view !== 'anime' || target.id !== anime.value?.id) return
+  ui.taskTarget = null
+  tab.value = 'eps'
+  const matches = target.episodeKey
+    ? [...mainEps.value, ...specials.value].filter(ep => animeEpisodeKey(ep) === String(target.episodeKey)
+      && (!target.epType || ep.ep_type === target.epType))
+    : realEps.value.filter(ep => Number(ep.num) === Number(target.episode))
+  const ep = matches.length === 1 ? matches[0] : null
+  if (!ep) { ui.toast('No se pudo localizar el episodio en la ficha.', 'info'); return }
+  visibleEpisodeCount.value = Math.max(visibleEpisodeCount.value, mainEps.value.indexOf(ep) + 1)
+  await nextTick()
+  const row = document.querySelector(`[data-anime-episode="${CSS.escape(animeEpisodeKey(ep))}"][data-episode-type="${CSS.escape(ep.ep_type || 'episode')}"]`)
+  row?.scrollIntoView({ block: 'center' })
+  row?.focus({ preventScroll: true })
+}, { immediate: true, flush: 'post' })
 
 /* ── Selección por lote de episodios ────────────────────────────────────────────────────────
  * Liberar espacio de 6 episodios ya vistos eran 6 gestos idénticos. El mecanismo (shift+clic y
@@ -149,6 +200,7 @@ const selectedBytes = computed(() => selectedEps.value.reduce((n, e) => n + (e.s
 watch(() => anime.value?.id, () => epSel.clear())
 
 async function deleteSelectedEps() {
+  const target = anime.value
   const eps = selectedEps.value
   if (!eps.length) return
   const ok = await ui.confirm({
@@ -156,9 +208,9 @@ async function deleteSelectedEps() {
     body: `Se eliminan los archivos del disco${selectedBytes.value ? ` (${formatBytes(selectedBytes.value)})` : ''}.\nLa serie sigue en tu biblioteca; podrás volver a descargarlos.`,
     confirmLabel: 'Borrar archivos', danger: true,
   })
-  if (!ok) return
-  await store.deleteEpisodes(anime.value, eps)
-  epSel.clear()
+  if (!ok || target.id !== anime.value?.id) return
+  await store.deleteEpisodes(target, eps)
+  if (target.id === anime.value?.id) epSel.clear()
 }
 
 const total = computed(() => anime.value?.total_episodes || 0)
@@ -188,9 +240,15 @@ const resumePct = computed(() => {
   return Math.min(100, e.resume_pos / e.duration * 100)
 })
 
-// Vista de episodios: cuadrícula (actual) ⇄ lista. Persiste la preferencia.
-const epView = ref(localStorage.getItem('anime-epview') || 'grid')
-function setEpView(v) { epView.value = v; localStorage.setItem('anime-epview', v) }
+// Prisma tiene preferencia propia para que el diseño clásico conserve la suya.
+const classicView = ref(localStorage.getItem('anime-epview') || 'grid')
+const prismaView = ref(localStorage.getItem('prisma-epview') === 'list' ? 'list' : 'grid')
+const epView = computed(() => prisma.value ? prismaView.value : classicView.value)
+function setEpView(v) {
+  const target = prisma.value ? prismaView : classicView
+  target.value = v
+  localStorage.setItem(prisma.value ? 'prisma-epview' : 'anime-epview', v)
+}
 const isCurrent = (ep) => !!resumeEp.value && animeEpisodeKey(ep) === animeEpisodeKey(resumeEp.value) && ep.ep_type !== 'special'
 
 const countdown = computed(() => {
@@ -201,13 +259,18 @@ const countdown = computed(() => {
 })
 
 const alId = computed(() => anime.value?.al_id)
-const recs = computed(() => store.recs[alId.value] || [])
+const recs = computed(() => store.visibleRecs(alId.value))
 const tags = computed(() => store.tags[alId.value] || [])
 // Umbrales del explorador de tags. Saltos de 10 desde 70: por debajo el tag deja de discriminar
 // (AniList ya descarta lo que baja de 60) y por encima de 90 apenas quedan obras.
 const TAG_RANKS = [0, 70, 80, 90]
 const stacks = computed(() => store.stacks[alId.value] || [])
-const franchise = computed(() => store.franchise[alId.value] || [])
+const franchise = computed(() => (store.franchise[alId.value] || []).map(item => {
+  const owned = store.library.find(entry => entry.al_id === item.al_id)
+  return { ...item, in_library: owned ? true : item.in_library,
+    seen: owned ? (owned.episodes || []).filter(episode => episode.num > 0 && episode.ep_type !== 'special' && episode.watched).length : undefined }
+}))
+const franchiseMode = contextualRef(() => `anime:${anime.value?.id || anime.value?.al_id}`, 'franchise', 'map')
 const malUrl = computed(() => store.malUrls[alId.value])
 
 const FMT_LABEL = { TV: 'TV', TV_SHORT: 'TV', MOVIE: 'Película', OVA: 'OVA', ONA: 'ONA', SPECIAL: 'Especial', MUSIC: 'Música' }
@@ -225,13 +288,15 @@ const synopsis = computed(() => store.fullSyn[alId.value] || anime.value?.synops
 /* ── Preview mudo del hero (estilo Netflix, clip local generado por el backend) ── */
 const previewUrl = ref('')
 const previewOn = ref(false)       // el vídeo ya reproduce → fade-in sobre el arte
-const previewRef = ref(null)
-let previewTimer = null
+const previewRef = ref(null), previewViewport = ref(null)
+const previewAllowed = useAmbientVideo(previewRef, previewViewport, () => !modalDepth.value && !store.player && !store.nativePlayer)
+let previewTimer = null, previewAttempted = false
 function schedulePreview() {
   clearTimeout(previewTimer)
   previewUrl.value = ''
   previewOn.value = false
-  if (isPreview.value) return      // sin episodios descargados no hay clip
+  previewAttempted = false
+  if (!previewAllowed.value || isPreview.value) return      // sin episodios descargados no hay clip
   if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
   previewTimer = setTimeout(loadHeroPreview, 2500)
 }
@@ -239,7 +304,8 @@ async function loadHeroPreview() {
   const a = anime.value
   const e = (a?.episodes || []).find(x => x.num > 0 && x.ep_type !== 'special'
     && (x.in_local || (x.in_qbt && x.progress >= 100)))
-  if (!a || !e) return
+  if (!previewAllowed.value || !a || !e) return
+  previewAttempted = true
   const base = e.in_local
     ? { anime_id: a.id, episode: e.num, local_path: e.local_path,
         info_hash: e.info_hash || '', relative_path: e.relative_path || '' }
@@ -249,12 +315,9 @@ async function loadHeroPreview() {
     if (d?.url && anime.value?.id === a.id) previewUrl.value = d.url
   } catch (_) {}
 }
-// pausar el clip mientras el player está abierto (misma vista debajo)
-watch(() => store.player, (open) => {
-  const v = previewRef.value
-  if (!v) return
-  if (open) v.pause()
-  else v.play().catch(() => {})
+watch(previewAllowed, active => {
+  clearTimeout(previewTimer)
+  if (active && !previewUrl.value && !previewAttempted && !isPreview.value) previewTimer = setTimeout(loadHeroPreview, 2500)
 })
 onMounted(schedulePreview)
 // Estado del horneado Anime4K: se pide una vez al abrir la ficha; el store sondea solo si hay algo.
@@ -275,7 +338,31 @@ function pickStatus(k) { store.setStatus(anime.value, k); statusOpen.value = fal
 const mgmtOpen = ref(false)
 const mgmtRef = ref(null)
 const localFolderPicker = ref(false)
-function mgmt(fn) { mgmtOpen.value = false; fn() }
+const numberingOpen = ref(false)
+const relocationOpen = ref(false)
+const mgmtPosition = ref({ x: 0, y: 0 })
+const mgmtAnchor = ref(null)
+function toggleManagement(event) {
+  const r = event.currentTarget.getBoundingClientRect()
+  mgmtAnchor.value = event.currentTarget; mgmtPosition.value = { x: r.left, y: r.bottom }; mgmtOpen.value = !mgmtOpen.value
+}
+const maintenanceItems = computed(() => {
+  const a = anime.value
+  if (!a) return []
+  return [
+    { section: 'Fuentes' },
+    ...(a.al_id ? [{ label: 'Añadir carpeta local', icon: 'folder', action: () => { localFolderPicker.value = true } }] : []),
+    { label: 'Enlazar torrent de qBittorrent', icon: 'download', action: () => store.openLinkTorrent() },
+    { section: 'Organización y aspecto' },
+    { label: 'Cambiar portada o fondo', icon: 'library', action: () => store.openCoverPicker(a) },
+    { label: 'Restablecer portadas', icon: 'refresh', action: () => store.resetAnimeCovers(a) },
+    { label: 'Corregir numeración de episodios', icon: 'refresh', action: () => { numberingOpen.value = true } },
+    { section: 'Archivos y biblioteca' },
+    { label: 'Mover a otro disco…', icon: 'folder', action: () => { relocationOpen.value = true } },
+    { label: `Borrar episodios${diskSize.value ? ` · ${formatBytes(diskSize.value)}` : ''}`, icon: 'trash', danger: true, action: () => store.clearEpisodes(a) },
+    { label: 'Eliminar de Mi Anime', icon: 'close', danger: true, action: () => store.removeFromLibrary(a.id) },
+  ]
+})
 function onDocClick(e) {
   if (statusRef.value && !statusRef.value.contains(e.target)) statusOpen.value = false
   if (mgmtRef.value && !mgmtRef.value.contains(e.target)) mgmtOpen.value = false
@@ -296,41 +383,49 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 
 <template>
   <div v-if="anime" class="detail">
-    <!-- La ficha entera va acotada a `--content-max`, hero incluido. Se probó a sangre (que el
-         hero llegara al borde como el de Biblioteca) y se descartó: aquí el hero convive con el
-         botón "Volver" y con la rejilla de episodios, y al salirse del ancho dejaba de estar
-         alineado con ellos. En Biblioteca no pasa porque el hero es lo primero de la vista. -->
-    <button class="detail__back" @click="goBack">
+    <button v-if="!prisma" class="detail__back" @click="goBack">
       <Icon name="chevron" :size="16" :style="{ transform: 'rotate(180deg)' }" /> Volver
     </button>
 
     <!-- Crunchyroll-style hero: wide HD art + logo, episodes follow below -->
-    <header class="dhero" :class="{ 'is-cover': !hasBanner }">
+    <header ref="previewViewport" class="dhero" :class="{ 'is-cover': !hasBanner }">
       <div class="dhero__bg">
         <div class="dhero__img" :style="heroImg ? { backgroundImage: `url('${heroImg}')` } : {}" />
         <!-- invisible probe: detects a broken/blocked URL and advances to the next tier -->
-        <img v-if="heroImg" :key="heroImg" :src="heroImg" alt="" class="dhero__probe" @error="onHeroError" />
+        <img v-hero-frame.probe v-if="heroImg" :key="heroImg" :src="heroImg" alt="" class="dhero__probe" @load="onBannerLoad" @error="onHeroError" />
         <!-- preview mudo en loop sobre el arte (fade-in cuando ya reproduce) -->
         <video v-if="previewUrl" ref="previewRef" class="dhero__video" :class="{ 'is-on': previewOn }"
-               :src="previewUrl" autoplay muted loop playsinline
+               :src="previewUrl" muted loop playsinline
                @playing="previewOn = true" @error="previewUrl = ''" />
         <div class="dhero__shade" />
       </div>
 
       <div class="dhero__inner stagger">
-        <img v-if="anime.cover && !posterFailed" class="dhero__poster" :src="imgProxy(anime.cover, 260)" :alt="anime.title"
+        <img v-if="!prisma && anime.cover && !posterFailed" class="dhero__poster" :src="imgProxy(anime.cover, 260)" :alt="anime.title"
              :style="[{ '--i': 0 }, posterGlow]" @error="posterFailed = true" />
 
         <div class="dhero__col" style="--i:1">
-          <span class="dhero__fmt">{{ animeFormatLabel(anime.format) }}</span>
-          <img v-if="hasLogo" class="dhero__logo" :src="imgProxy(anime.logo)" :alt="anime.title" @error="logoFailed = true" />
+          <button v-if="prisma" class="detail__back" @click="goBack">
+            <Icon name="chevron" :size="16" style="transform: rotate(180deg)" /> Volver
+          </button>
+          <span v-else class="dhero__fmt">{{ animeFormatLabel(anime.format) }}</span>
+          <img v-if="hasLogo" class="dhero__logo" @load="styleLogo" :src="imgProxy(anime.logo)" :alt="anime.title" @error="logoFailed = true" />
           <h1 v-else class="dhero__title">{{ anime.title }}</h1>
 
+          <template v-if="prisma">
+            <div class="pr-meta">
+              <span v-if="anime.year">{{ anime.year }}</span>
+              <span>{{ animeFormatLabel(anime.format) || 'Anime' }}</span>
+              <span v-if="total">{{ total }} {{ total === 1 ? 'episodio' : 'episodios' }}</span>
+              <span v-for="genre in generos(anime.genres, 2)" :key="genre">{{ genre }}</span>
+            </div>
+          </template>
           <div class="dhero__stats">
             <span class="dhero__count">
               <strong>{{ vistos }}</strong> / {{ total || '?' }} vistos
               <span class="dhero__sub">· {{ done }} descargados</span>
-              <span v-if="diskSize" class="dhero__disk"><Icon name="folder" :size="12" /> {{ formatBytes(diskSize) }}</span>
+              <span v-if="diskSize || anime.storage_disks?.length" class="dhero__disk"><Icon name="folder" :size="12" /> {{ anime.storage_disks?.join(' y ') }}<template v-if="diskSize">{{ anime.storage_disks?.length ? ' · ' : '' }}{{ formatBytes(diskSize) }}</template></span>
+              <span v-if="anime.download_disks?.length" class="dhero__disk">Destino de descarga: {{ anime.download_disks.join(' y ') }}</span>
             </span>
             <div class="dhero__bar" :data-tip="`${vistos} vistos · ${done} descargados de ${total || '?'}`">
               <span class="dhero__bar-down" :style="{ '--bar-scale': pct / 100 }" />
@@ -347,7 +442,7 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
           </div>
 
           <div class="dhero__row">
-            <div class="dstatus" ref="statusRef">
+            <div v-if="!isPreview" class="dstatus" ref="statusRef">
               <button class="dstatus__btn" :class="{ 'is-open': statusOpen }" @click.stop="statusOpen = !statusOpen"
                       aria-haspopup="listbox" :aria-expanded="statusOpen">
                 <span class="dstatus__dot" :style="{ background: curStatus?.color || 'var(--ink-ghost)' }" />
@@ -379,13 +474,13 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
           <div class="dhero__mgmt">
             <!-- Preview (no en biblioteca): agregar + torrents -->
             <template v-if="isPreview">
-              <button v-if="!inLibrary" class="mbtn mbtn--accent" @click="store.addToLibrary(anime)" data-tip="Añadir a Mi Anime">
-                <Icon name="plus" :size="14" /> Agregar a Mi Anime
+              <button v-if="!inLibrary" class="mbtn mbtn--accent" :disabled="adding" :aria-busy="adding" @click="store.addToLibrary(anime)" data-tip="Añadir a Mi Anime">
+                <Icon name="plus" :size="14" /> {{ adding ? 'Añadiendo…' : 'Agregar a Mi Anime' }}
               </button>
               <button v-else class="mbtn mbtn--in" disabled><Icon name="check" :size="14" /> En Mi Anime</button>
               <button v-if="anime.al_id" class="mbtn" @click="store.openTorrents(anime)" data-tip="Buscar torrents">+ Torrents</button>
             </template>
-            <!-- Biblioteca: reproducir manda; buscar torrents es lo segundo; el resto, bajo «⋯» -->
+            <!-- Biblioteca: reproducir primero; las acciones secundarias quedan agrupadas. -->
             <template v-else>
               <button v-if="resumeEp" class="mbtn mbtn--play" @click="store.play(anime, resumeEp)">
                 <Icon name="play" :size="16" />
@@ -393,35 +488,17 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
               </button>
               <button v-if="anime.al_id" class="mbtn" :class="{ 'mbtn--accent': !resumeEp }"
                       @click="store.openTorrents(anime)" data-tip="Buscar torrents">+ Torrents</button>
-              <div class="dmgmt" ref="mgmtRef">
+
+            </template>
+            <div v-if="anime.al_id || !isPreview" class="dhero__secondary">
+              <button v-if="anime.al_id" class="mbtn mbtn--similar" :disabled="store.similarityLoading" @click="store.findSimilar(anime)"><Icon name="search" :size="14" /> {{ store.similarityLoading ? 'Preparando…' : 'Encontrar similares' }}</button>
+              <div v-if="!isPreview" class="dmgmt" ref="mgmtRef">
                 <button class="mbtn mbtn--icon" :class="{ 'is-open': mgmtOpen }" data-tip="Mantenimiento"
                         aria-haspopup="menu" :aria-expanded="mgmtOpen" aria-label="Mantenimiento"
-                        @click.stop="mgmtOpen = !mgmtOpen">⋯</button>
-                <Transition name="dstatus-pop">
-                  <ul v-if="mgmtOpen" class="dmgmt__menu" role="menu">
-                    <li v-if="anime.al_id" role="menuitem" @click="mgmt(() => localFolderPicker = true)">
-                      <Icon name="folder" :size="14" /> Añadir carpeta local
-                    </li>
-                    <li role="menuitem" @click="mgmt(() => store.openCoverPicker(anime))">
-                      <Icon name="library" :size="14" /> Cambiar portada o fondo
-                    </li>
-                    <li role="menuitem" @click="mgmt(() => store.resetAnimeCovers(anime))">
-                      <Icon name="refresh" :size="14" /> Restablecer portadas
-                    </li>
-                    <li role="menuitem" @click="mgmt(() => store.openLinkTorrent())">
-                      <Icon name="download" :size="14" /> Enlazar torrent de qBittorrent
-                    </li>
-                    <li role="menuitem" @click="mgmt(() => store.clearEpisodes(anime))">
-                      <Icon name="folder" :size="14" /> Borrar episodios
-                      <em v-if="diskSize">{{ formatBytes(diskSize) }}</em>
-                    </li>
-                    <li role="menuitem" class="is-danger" @click="mgmt(() => store.removeFromLibrary(anime.id))">
-                      <Icon name="close" :size="14" /> Eliminar de Mi Anime
-                    </li>
-                  </ul>
-                </Transition>
+                        @click.stop="toggleManagement">⋯</button>
+                <ContextMenu v-model:open="mgmtOpen" :x="mgmtPosition.x" :y="mgmtPosition.y" :anchor="mgmtAnchor" aria-label="Mantenimiento del anime" :items="maintenanceItems" />
               </div>
-            </template>
+            </div>
           </div>
         </div>
       </div>
@@ -432,60 +509,63 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
     <div v-if="store.linkTorrent.show" class="linkpanel">
       <div class="linkpanel__head">
         <span>Enlazar torrent a "{{ anime.title }}"</span>
-        <button @click="store.linkTorrent.show = false"><Icon name="close" :size="14" /></button>
+        <button aria-label="Cerrar enlace" @click="store.linkTorrent.show = false"><Icon name="close" :size="14" /></button>
       </div>
       <input class="linkpanel__sub" v-model="store.linkTorrent.subpath" placeholder="Subcarpeta (batch multi-temporada)…" />
       <div v-if="store.linkTorrent.loading" class="center-sm"><Spinner :size="16" /></div>
+      <ErrorState v-else-if="store.linkTorrent.error" title="No se pudieron consultar los torrents" :detail="store.linkTorrent.error" @retry="store.openLinkTorrent()" />
       <div v-else-if="!store.linkTorrent.list.length" class="linkpanel__empty">No hay torrents activos en qBittorrent</div>
       <div v-else class="linkpanel__list">
-        <button v-for="t in store.linkTorrent.list" :key="t.hash" class="linkitem" @click="store.linkExistingTorrent(anime, t)">
+        <button v-for="t in store.linkTorrent.list" :key="t.hash" class="linkitem" :disabled="store.linkTorrent.saving" @click="store.linkExistingTorrent(anime, t)">
           <span class="linkitem__name">{{ t.name }}</span>
           <span class="linkitem__meta">{{ t.state }} · {{ Math.round(t.progress) }}%</span>
         </button>
       </div>
     </div>
 
-    <!-- Pestañas bajo el hero (estilo Crunchyroll) -->
-    <nav class="dtabs">
-      <button v-for="t in TABS" :key="t.key" class="dtab" :class="{ 'is-on': tab === t.key }" @click="tab = t.key">
-        {{ t.label }}<span v-if="t.badge" class="dtab__badge">{{ t.badge }}</span>
-      </button>
-    </nav>
-
-    <template v-if="tab === 'eps'">
-    <!-- Aquí había una tarjeta «Continuar viendo» que pedía la MISMA acción que el botón del
-         hero (medido: 273 px más arriba, mismo episodio) y mostraba la MISMA información que la
-         propia rejilla, donde el episodio en curso ya sale con su miniatura, su «Reanudar · N %»
-         y su barra estilo YouTube (`EpisodeCard`). La acción se queda donde no hay que bajar a
-         buscarla —el hero— y el contexto donde ya vivía: la rejilla. -->
-    <div class="eptoolbar">
-      <span class="eptoolbar__lbl">{{ mainEps.length }} episodios</span>
-      <button class="eptoolbar__batch" data-tip="Buscar o traducir subtítulos en español de varios episodios"
-              @click="openSubBatch">
-        <Icon name="globe" :size="15" /> Subtítulos ES (lote)
-      </button>
-      <div class="epseg">
-        <button :class="{ 'is-on': epView === 'grid' }" data-tip="Cuadrícula" @click="setEpView('grid')"><Icon name="library" :size="15" /></button>
-        <button :class="{ 'is-on': epView === 'list' }" data-tip="Lista" @click="setEpView('list')"><Icon name="menu" :size="15" /></button>
+    <div class="detail__navigation">
+      <nav class="dtabs">
+        <button v-for="t in TABS" :key="t.key" class="dtab" :class="{ 'is-on': tab === t.key }" @click="tab = t.key">
+          {{ t.label }}<span v-if="prisma && t.key === 'eps'" class="pr-count">{{ mainEps.length }}</span><span v-if="t.badge" class="dtab__badge">{{ t.badge }}</span>
+        </button>
+      </nav>
+      <div v-if="tab === 'eps'" class="eptoolbar">
+        <span v-if="!prisma" class="eptoolbar__lbl">{{ mainEps.length }} episodios</span>
+        <SubtitleManagerButton class="eptoolbar__subtitles" :title="anime.title" availability
+          @open="[...mainEps, ...specials].some(e => e.in_local || e.info_hash) ? openSubBatch() : (showSubtitleAvailability = true)"
+          @availability="showSubtitleAvailability = true" />
+        <div class="epseg" role="group" aria-label="Vista de episodios">
+          <button :class="{ 'is-on': epView === 'grid' }" :aria-pressed="epView === 'grid'" aria-label="Cuadrícula" data-tip="Cuadrícula" @click="setEpView('grid')"><Icon name="library" :size="15" /></button>
+          <button :class="{ 'is-on': epView === 'list' }" :aria-pressed="epView === 'list'" aria-label="Lista" data-tip="Lista" @click="setEpView('list')"><Icon name="menu" :size="15" /></button>
+        </div>
       </div>
     </div>
 
+    <SubtitleAvailability v-if="showSubtitleAvailability" :anime="anime" :downloaded="[...mainEps, ...specials].some(e => e.in_local || e.info_hash)" @close="showSubtitleAvailability = false" @manage="showSubtitleAvailability = false; openSubBatch()" />
+    <ContentPanel :view-key="tab">
+    <template v-if="tab === 'eps'">
     <div v-if="epView === 'list'" class="eplist">
-      <EpisodeRow v-for="ep in mainEps" :key="animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :current="isCurrent(ep)" :sel="epSel" />
+      <EpisodeRow v-for="ep in episodeWindow.episodes" :key="animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :current="isCurrent(ep)" :sel="epSel" />
     </div>
     <div v-else class="epgrid">
-      <EpisodeCard v-for="ep in mainEps" :key="animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" />
+      <EpisodeCard v-for="ep in episodeWindow.episodes" :key="animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :current="isCurrent(ep)" />
+    </div>
+    <div v-if="episodeWindow.hasMore" class="epmore">
+      <span>Mostrando {{ episodeWindow.episodes.length }} de {{ mainEps.length }}</span>
+      <button class="eptoolbar__batch" @click="showMoreEpisodes">
+        Mostrar {{ Math.min(ANIME_EPISODE_PAGE_SIZE, mainEps.length - episodeWindow.episodes.length) }} más
+      </button>
     </div>
 
-    <template v-if="specials.length">
-      <div class="epgrid__sep"><Icon name="spark" :size="14" /> Especiales / Extras</div>
+    <section v-for="section in specialSections" :key="section.label" :aria-label="section.label">
+      <h3 class="epgrid__sep">{{ section.label }}<small>{{ section.items.length }} {{ section.items.length === 1 ? 'entrega' : 'entregas' }}</small></h3>
       <div v-if="epView === 'list'" class="eplist">
-        <EpisodeRow v-for="ep in specials" :key="'sp-' + animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :sel="epSel" />
+        <EpisodeRow v-for="ep in section.items" :key="'sp-' + animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :sel="epSel" />
       </div>
       <div v-else class="epgrid">
-        <EpisodeCard v-for="ep in specials" :key="'sp-' + animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" />
+        <EpisodeCard v-for="ep in section.items" :key="'sp-' + animeEpisodeKey(ep)" :anime="anime" :ep="ep" :batch="batch" :current="isCurrent(ep)" />
       </div>
-    </template>
+    </section>
     <!-- Barra de lote: sólo existe mientras hay algo marcado. Flotante para que no empuje la
          lista al aparecer y siga alcanzable con la lista desplazada. -->
     <Transition name="epbatch">
@@ -542,6 +622,7 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
           </div>
         </aside>
       </section>
+      <CreatorExplorer v-if="alId" :al-id="alId" />
     </template>
 
     <!-- Pestaña Relacionados: la obra original + orden de franquicia + recomendaciones + listas MAL -->
@@ -552,7 +633,9 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 
       <section v-if="franchise.length > 1" class="disc" style="margin-top: 0">
         <h3 class="disc__title">Orden de la franquicia <small class="disc__sub">por estreno</small></h3>
-        <ol class="fran">
+        <div class="fran__modes" aria-label="Vista de franquicia"><button type="button" :aria-pressed="franchiseMode === 'map'" @click="franchiseMode = 'map'">Mapa</button><button type="button" :aria-pressed="franchiseMode === 'list'" @click="franchiseMode = 'list'">Lista</button></div>
+        <FranchiseMap v-if="franchiseMode === 'map'" :items="franchise" :links="store.franchiseLinks[alId] || []" @open="store.openFranchiseItem" />
+        <ol v-else class="fran">
           <li v-for="(f, i) in franchise" :key="f.al_id">
             <button type="button" class="fran__row" :class="{ 'is-cur': f.is_current, 'is-own': f.in_library }"
                     :aria-label="`Abrir ${f.title}`" @click="store.openFranchiseItem(f)">
@@ -582,11 +665,11 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 
       <section v-if="recs.length" class="disc" :style="stacks.length ? {} : { marginTop: 0 }">
         <h3 class="disc__title">Recomendaciones</h3>
-        <div class="recgrid">
-          <button v-for="r in recs" :key="r.al_id" type="button" class="rec"
+        <div class="recgrid recgrid--suggestions">
+          <button data-artwork v-for="r in recs" :key="r.al_id" type="button" class="rec"
                   :aria-label="`Abrir ${r.title}`" @click="store.openRec(r)">
             <div class="rec__poster">
-              <img v-if="r.cover" :src="imgProxy(r.cover)" :alt="r.title" loading="lazy" decoding="async" />
+              <img v-if="r.cover" @load="tintArtwork" :src="imgProxy(r.cover, 480)" :alt="r.title" loading="lazy" decoding="async" />
               <div class="rec__scrim" />
               <span v-if="r.score" class="rec__score">★ {{ (r.score / 10).toFixed(1) }}</span>
               <span v-if="store.isInLibrary(r)" class="rec__in"><Icon name="check" :size="10" /></span>
@@ -597,6 +680,8 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
       </section>
       <p v-if="!recs.length && !stacks.length && franchise.length <= 1" class="dinfo__none">Sin relacionados todavía.</p>
     </template>
+
+    </ContentPanel>
 
     <!-- Stack browse overlay -->
 
@@ -693,6 +778,8 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
     <FolderPicker v-model:open="localFolderPicker"
                   :title="`Añadir carpeta local a ${anime.title}`"
                   @pick="p => store.attachLocalFolder(anime, p.path || p.win)" />
+    <AnimeRelocationModal v-if="relocationOpen" v-model:open="relocationOpen" :anime="anime" />
+    <AnimeNumberingModal v-if="numberingOpen" v-model:open="numberingOpen" :anime="anime" />
   </div>
 </template>
 
@@ -845,6 +932,7 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 
 .eptoolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); margin: 0 0 var(--s-4); }
 .eptoolbar__lbl { font-family: var(--font-display); font-size: var(--fs-lg); font-weight: 600; color: var(--ink); }
+.eptoolbar__subtitles { margin-left: auto; }
 .eptoolbar__batch { margin-left: auto; display: inline-flex; align-items: center; gap: var(--s-2);
   padding: var(--s-2) var(--s-4); border-radius: var(--r-pill); font-size: var(--fs-sm); font-weight: 600;
   color: var(--ink-soft); background: var(--surface); border: 1px solid var(--line); cursor: pointer; transition: all var(--t-fast); }
@@ -856,11 +944,14 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 
 .eplist { display: flex; flex-direction: column; gap: var(--s-2); }
 .epgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: var(--s-5); }
+.epmore { display: flex; align-items: center; justify-content: center; gap: var(--s-3); margin-top: var(--s-5); color: var(--ink-faint); font-size: var(--fs-xs); }
+.epmore .eptoolbar__batch { margin-left: 0; }
 .epgrid__sep { display: flex; align-items: center; gap: var(--s-2); margin: var(--s-7) 0 var(--s-4); color: var(--ink-soft); font-family: var(--font-display); font-weight: 600; }
-.epgrid__sep :deep(svg) { color: var(--gold); }
+.epgrid__sep::after { content: ''; height: 1px; background: var(--line); flex: 1; margin-left: var(--s-2); }
+.epgrid__sep small { font-family: var(--font-body); font-size: var(--fs-xs); font-weight: 400; color: var(--ink-soft); }
 
 /* management */
-.dhero__mgmt { display: flex; gap: var(--s-2); flex-wrap: wrap; }
+.dhero__mgmt { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
 .mbtn { padding: 0.375rem 0.75rem; border-radius: var(--r-sm); font-size: var(--fs-xs); color: var(--ink);
   background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.16); backdrop-filter: blur(8px); transition: all var(--t-fast); }
 .mbtn:hover { color: #fff; border-color: rgba(255,255,255,.32); background: rgba(255,255,255,.18); }
@@ -878,19 +969,12 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
   font-size: var(--fs-sm); font-weight: 650; color: #0a0d15; background: #fff; border-color: transparent;
   box-shadow: 0 6px 20px rgba(0,0,0,.35); }
 .mbtn--play:hover { color: #0a0d15; background: #fff; border-color: transparent; transform: translateY(-1px); }
+.dhero__secondary { display: flex; align-items: center; gap: var(--s-2); }
+.mbtn--similar { display: inline-flex; align-items: center; gap: var(--s-2); }
 .mbtn--icon { font-size: var(--fs-md); line-height: 1; padding: 0.375rem 0.625rem; letter-spacing: .06em; }
 .mbtn--icon.is-open { background: rgba(255,255,255,.22); color: #fff; }
 
 .dmgmt { position: relative; }
-.dmgmt__menu { position: absolute; z-index: 20; bottom: calc(100% + var(--s-1)); left: 0; min-width: 17.5rem; white-space: nowrap;
-  list-style: none; margin: 0; padding: var(--s-1); border-radius: var(--r-md);
-  background: rgba(12,16,26,.97); border: 1px solid var(--line-2); backdrop-filter: blur(14px); box-shadow: var(--shadow-xl); }
-.dmgmt__menu li { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-2) var(--s-3);
-  border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--ink); cursor: pointer; transition: background var(--t-fast), color var(--t-fast); }
-.dmgmt__menu li:hover { background: rgba(255,255,255,.08); }
-.dmgmt__menu li.is-danger { color: var(--coral); }
-.dmgmt__menu li.is-danger:hover { background: color-mix(in srgb, var(--coral) 14%, transparent); }
-.dmgmt__menu em { margin-left: auto; font-style: normal; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--cyan); }
 
 .linkpanel { margin: 0 0 var(--s-6); padding: var(--s-4); border: 1px solid var(--line-2); border-radius: var(--r-md); background: var(--surface); }
 .linkpanel__head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: var(--s-3); }
@@ -910,9 +994,12 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 .disc__sub { font-family: var(--font-body); font-size: var(--fs-xs); font-weight: 400; color: var(--ink-faint); margin-left: var(--s-2); }
 
 /* orden de franquicia: timeline vertical de entregas */
+.fran__modes { display: flex; gap: var(--s-2); margin-bottom: var(--s-3); }
+.fran__modes button { padding: var(--s-2) var(--s-3); border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--ink-soft); font-size: var(--fs-sm); }
+.fran__modes button[aria-pressed="true"] { color: var(--azure-bright); border-color: var(--azure); background: var(--azure-haze); }
 .fran { list-style: none; display: flex; flex-direction: column; gap: var(--s-2); }
 .fran__row {
-  display: flex; width: 100%; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3);
+  display: flex; width: 100%; align-items: center; gap: var(--s-4); padding: var(--s-3);
   color: inherit; font: inherit; text-align: left; background: transparent;
   border: 1px solid var(--line); border-radius: var(--r-md); cursor: pointer;
   transition: border-color var(--t-fast), background var(--t-fast);
@@ -921,8 +1008,8 @@ const activeTab = computed(() => store.coverPicker?.tabs[store.coverPicker.tab])
 .fran__row:hover { border-color: var(--azure); background: color-mix(in srgb, var(--azure) 7%, transparent); }
 .fran__row.is-cur { cursor: default; border-color: var(--azure); background: color-mix(in srgb, var(--azure) 12%, transparent); }
 .fran__n { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--ink-faint); width: 1.4rem; text-align: center; flex: none; }
-.fran__cover { width: 2.6rem; height: 3.7rem; object-fit: cover; border-radius: var(--r-sm); flex: none; background: var(--surface-2); }
-.fran__meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.fran__cover { width: 4.5rem; height: 6.75rem; object-fit: cover; border-radius: var(--r-sm); flex: none; background: var(--surface-2); }
+.fran__meta { display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; flex: 1; }
 .fran__t { font-size: var(--fs-sm); font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fran__sub { display: flex; align-items: center; gap: var(--s-2); font-size: var(--fs-xs); color: var(--ink-soft); }
 .fran__sub em { font-style: normal; font-family: var(--font-mono); color: var(--ink-faint); }

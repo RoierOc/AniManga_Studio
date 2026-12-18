@@ -293,3 +293,41 @@ ul, ol { list-style: none; }
 .subnav__n { font-family: var(--font-mono); font-size: var(--fs-2xs); padding: 1px 6px;
   border-radius: var(--r-pill); background: var(--azure); color: #fff; }
 @media (max-width: 640px) { .subnav { padding: var(--s-3) var(--s-4); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .mcard__img, .sc__img { transition: none !important; }
+}
+
+/* Prisma conserva los colores semánticos de estado y progreso. */
+:root[data-theme="prisma"] .sidebar .nav__item.is-active {
+  background: var(--prisma-haze);
+}
+:root[data-theme="prisma"] .sidebar .nav__item.is-active .nav__icon,
+:root[data-theme="prisma"] .hero :is(.hero__over, .hero__eyebrow) {
+  color: var(--prisma-accent);
+}
+:root[data-theme="prisma"] .sidebar .nav__rail,
+:root[data-theme="prisma"] .hero :is(.hero__tick, .hero__over .pip),
+:root[data-theme="prisma"] .hero .hero__dots button.is-on {
+  background: var(--prisma-accent);
+  box-shadow: 0 0 1rem var(--prisma-halo);
+}
+:root[data-theme="prisma"] .hero :is(.hbtn--play, .btn--play) {
+  background: var(--prisma-accent);
+  color: var(--ink-on-accent);
+  border-radius: var(--r-md);
+  box-shadow: 0 .4rem 2rem var(--prisma-halo);
+}
+:root[data-theme="prisma"] .hero :is(.hbtn--play, .btn--play):hover {
+  background: white;
+}
+:root[data-theme="prisma"] :is(.hero, .sidebar) button:focus-visible {
+  outline: .125rem solid var(--prisma-accent);
+  outline-offset: .2rem;
+  box-shadow: 0 0 0 .25rem var(--void);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme="prisma"] .hero :is(.hbtn--play, .btn--play) {
+    transition: background-color .32s, box-shadow .32s, transform .16s;
+  }
+}

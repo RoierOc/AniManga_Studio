@@ -1,4 +1,8 @@
 <script setup>
+import ActivityRows from '@/components/ui/ActivityRows.vue'
+import UpscaleProgress from '@/components/manga/UpscaleProgress.vue'
+import ActivityCover from '@/components/ui/ActivityCover.vue'
+import TaskProgress from '@/components/ui/TaskProgress.vue'
 import { rememberedRef } from '@/lib/viewMemory'
 import { computed, ref } from 'vue'
 import { useUiStore } from '@/stores/ui'
@@ -6,7 +10,6 @@ import { useMangaStore } from '@/stores/manga'
 import Icon from '@/components/ui/Icon.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
-import { imgProxy } from '@/lib/img'
 import { retrySse, sseState } from '@/lib/sse'
 import { relativeTime } from '@/lib/format'
 import { etaTarea as eta } from '@/lib/eta'
@@ -19,14 +22,15 @@ const store = useMangaStore()
 const subbatch = useSubBatchStore()
 
 const KIND = {
+  anime_move: { icon: 'folder', color: 'var(--azure)', label: 'Traslado' },
   download:  { icon: 'download', color: 'var(--azure)',  label: 'Descarga' },
   upscale:   { icon: 'spark',    color: 'var(--cyan)',   label: '4K' },
   export:    { icon: 'library',  color: 'var(--violet)', label: 'Tomo' },
   translate: { icon: 'globe',    color: 'var(--jade)',   label: 'Traducir' },
+  subtitle_batch: { icon: 'film', color: 'var(--jade)', label: 'Subtítulos' },
   subtitle:  { icon: 'film',     color: 'var(--jade)',   label: 'Subtítulos' },
 }
 const kind = (k) => KIND[k] || KIND.download
-const monogram = (t) => (t || '?').trim().charAt(0).toUpperCase()
 
 const STATUS_LABEL = { done: 'Completado', error: 'Error', cancelled: 'Cancelado', running: 'En curso', queued: 'En cola' }
 
@@ -55,22 +59,23 @@ function retryActivity() { retrySse() }
 
 <template>
   <div class="act">
+    <h1>Actividad</h1>
     <p v-if="activityConnectionDown" class="act__warn">
       <Icon name="alert" :size="14" /> Actividad está desconectada; los datos visibles pueden estar desactualizados.
     </p>
     <div class="act__bar">
-      <div class="act__tabs">
-        <button :class="{ on: tab === 'active' }" @click="tab = 'active'">
-          En proceso <span class="act__n">{{ store.processingGroups.length }}</span>
+      <div class="act__tabs" role="group" aria-label="Estado de las tareas">
+        <button :aria-pressed="tab === 'active'" :class="{ on: tab === 'active' }" @click="tab = 'active'">
+          En proceso <span class="act__n">{{ store.activeCount }}</span>
         </button>
-        <button :class="{ on: tab === 'history' }" @click="tab = 'history'">
+        <button :aria-pressed="tab === 'history'" :class="{ on: tab === 'history' }" @click="tab = 'history'">
           Historial <span class="act__n">{{ store.historyTasks.length }}</span>
         </button>
       </div>
       <div class="act__tools">
         <label class="act__search">
           <Icon name="search" :size="15" />
-          <input v-model="q" type="text" placeholder="Filtrar por título…" />
+          <input v-model="q" type="search" aria-label="Filtrar tareas por título" placeholder="Filtrar por título…" />
         </label>
         <button v-if="tab === 'history' && store.historyTasks.length" class="act__clear" @click="store.clearActivityHistory()">
           <Icon name="close" :size="13" /> Vaciar
@@ -81,40 +86,39 @@ function retryActivity() { retrySse() }
     <!-- En proceso -->
     <template v-if="tab === 'active'">
       <div v-if="activeGroups.length" class="act__grid">
-        <article v-for="g in activeGroups" :key="g.mangaId" class="card">
+        <article v-for="g in activeGroups" :key="g.mangaId" data-artwork class="card">
           <header class="card__head" @click="openManga(g)">
-            <span class="card__cover">
-              <span class="card__mono">{{ monogram(g.title) }}</span>
-              <img v-if="g.cover" :src="imgProxy(g.cover, 96)" alt="" loading="lazy" decoding="async"
-                   @error="$event.target.classList.add('is-fail')"
-                   @load="$event.target.classList.remove('is-fail')" />
-            </span>
+            <ActivityCover class="card__cover" :group="g" />
             <span class="card__title">{{ g.title }}</span>
-            <span class="card__pct" :class="{ 'is-err': g.anyError }">{{ g.pct }}%</span>
+            <span class="card__pct" :class="{ 'is-err': g.anyError }">{{ g.activeLabel }}</span>
           </header>
-          <div v-for="t in g.tasks" :key="t.id" class="row">
-            <span class="row__kind" :style="{ color: kind(t.kind).color }"><Icon :name="kind(t.kind).icon" :size="13" /></span>
-            <span class="row__klabel">{{ kind(t.kind).label }}</span>
-            <span class="row__text">
-              <!-- Un lote de subtítulos tiene su propia vista detallada (episodio a episodio) y
-                   antes no había forma de volver a ella: cerrar el modal la dejaba inaccesible
-                   durante los ~40 min que dura. -->
-              <button v-if="t.batchId" class="row__label row__label--link"
-                      data-tip="Ver el lote episodio a episodio"
-                      @click="subbatch.reopen(t.batchId, t.title)">{{ t.label }}</button>
-              <span v-else class="row__label">{{ t.label }}</span>
-              <!-- El backend YA cuenta en qué paso va («Cargando el modelo en VRAM…»,
-                   «240/350 líneas…», «Añadiendo track español al MKV…»). Ese texto viajaba en
-                   cada tarea y no se pintaba en ninguna parte: sólo se veía un número mudo. -->
-              <span v-if="t.msg && t.msg !== t.label" class="row__msg">{{ t.msg }}</span>
-            </span>
-            <div class="row__bar" :class="{ 'is-err': t.status === 'error' }">
-              <span :style="{ width: t.pct + '%', background: kind(t.kind).color }" />
+          <ActivityRows :tasks="g.tasks" v-slot="{ task: t }">
+            <div class="row">
+              <UpscaleProgress v-if="t.kind === 'upscale'" :task="t" />
+              <template v-else>
+                <span class="row__kind" :style="{ color: kind(t.kind).color }"><Icon :name="kind(t.kind).icon" :size="13" /></span>
+                <span class="row__klabel">{{ kind(t.kind).label }}</span>
+                <span class="row__text">
+                  <!-- Un lote de subtítulos tiene su propia vista detallada (episodio a episodio) y
+                       antes no había forma de volver a ella: cerrar el modal la dejaba inaccesible
+                       durante los ~40 min que dura. -->
+                  <button v-if="t.batchId" class="row__label row__label--link"
+                          data-tip="Ver el lote episodio a episodio"
+                          @click="subbatch.reopen(t.batchId, t.title)">{{ t.label }}</button>
+                  <button v-else class="row__label row__label--link" @click="ui.activityTask=t">{{ t.label }}</button>
+                  <!-- El backend YA cuenta en qué paso va («Cargando el modelo en VRAM…»,
+                       «240/350 líneas…», «Añadiendo track español al MKV…»). Ese texto viajaba en
+                       cada tarea y no se pintaba en ninguna parte: sólo se veía un número mudo. -->
+                  <span v-if="t.msg && t.msg !== t.label" class="row__msg">{{ t.msg }}</span>
+                </span>
+                <TaskProgress class="row__bar" :value="t.pct" :indeterminate="t.indeterminate" :state="t.status === 'error' ? 'error' : t.status === 'paused' ? 'paused' : 'active'" :label="t.label" />
+                <span class="row__pct">{{ t.status === 'error' || t.indeterminate ? '—' : t.pct + '%' }}</span>
+                <span class="row__eta">{{ eta(t) }}</span>
+              </template>
+              <button class="row__act" aria-label="Ver detalle del trabajo" @click="ui.activityTask=t"><Icon name="search" :size="13" /></button>
+              <button v-if="t.canCancel !== false" class="row__act" data-tip="Cancelar" @click="store.cancelAnyTask(t)"><Icon name="close" :size="13" /></button>
             </div>
-            <span class="row__pct">{{ t.status === 'error' ? '—' : t.pct + '%' }}</span>
-            <span class="row__eta">{{ eta(t) }}</span>
-            <button class="row__act" data-tip="Cancelar" @click="store.cancelAnyTask(t)"><Icon name="close" :size="13" /></button>
-          </div>
+          </ActivityRows>
         </article>
       </div>
       <ErrorState v-else-if="activeConnectionError" title="No se pudo conectar con Actividad."
@@ -127,20 +131,16 @@ function retryActivity() { retrySse() }
     <!-- Historial -->
     <template v-else>
       <div v-if="historyGroups.length" class="act__grid">
-        <article v-for="g in historyGroups" :key="g.mangaId" class="card">
+        <article v-for="g in historyGroups" :key="g.mangaId" data-artwork class="card">
           <header class="card__head" @click="openManga(g)">
-            <span class="card__cover">
-              <span class="card__mono">{{ monogram(g.title) }}</span>
-              <img v-if="g.cover" :src="imgProxy(g.cover, 96)" alt="" loading="lazy" decoding="async"
-                   @error="$event.target.classList.add('is-fail')"
-                   @load="$event.target.classList.remove('is-fail')" />
-            </span>
+            <ActivityCover class="card__cover" :group="g" />
             <span class="card__title">{{ g.title }}</span>
           </header>
           <div v-for="t in g.tasks" :key="t.id" class="row">
             <span class="row__kind" :style="{ color: kind(t.kind).color }"><Icon :name="kind(t.kind).icon" :size="13" /></span>
             <span class="row__klabel">{{ kind(t.kind).label }}</span>
-            <span class="row__label">{{ t.label }}</span>
+            <button class="row__act" aria-label="Ver detalle del trabajo" @click="ui.activityTask=t"><Icon name="search" :size="13" /></button>
+            <button class="row__label row__label--link" @click="ui.activityTask=t">{{ t.label }}</button>
             <span class="pill" :class="'pill--' + t.status">{{ STATUS_LABEL[t.status] || t.status }}</span>
             <span class="row__ts">{{ relativeTime(Math.floor(t.ts / 1000)) }}</span>
             <button v-if="t.kind === 'export' && t.file" class="row__act row__act--dl" data-tip="Descargar tomo" @click="store.downloadExportFile(t.id)"><Icon name="download" :size="13" /></button>
@@ -178,10 +178,6 @@ function retryActivity() { retrySse() }
 .card__cover { width: 2.125rem; height: 2.125rem; border-radius: var(--r-sm); overflow: hidden; flex-shrink: 0; background: var(--surface-3); display: grid; place-items: center; }
 /* Inicial DEBAJO de la portada, no `v-else`: así un 404 de /thumb (manga sin carpeta local)
    descubre la inicial en vez de dejar el icono de imagen rota. */
-.card__cover > * { grid-area: 1 / 1; }
-.card__cover img { width: 100%; height: 100%; object-fit: cover; }
-.card__cover img.is-fail { display: none; }
-.card__mono { font-size: var(--fs-sm); font-weight: 700; color: var(--ink-faint); }
 .card__title { flex: 1; font-size: var(--fs-md); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card__head:hover .card__title { color: var(--azure-bright); }
 .card__pct { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--ink-faint); }
@@ -197,9 +193,7 @@ function retryActivity() { retrySse() }
 .row__label--link { text-align: left; color: var(--azure-bright); }
 .row__label--link:hover { text-decoration: underline; }
 .row__msg { font-size: var(--fs-2xs); color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row__bar { width: 8rem; height: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; flex-shrink: 0; }
-.row__bar span { display: block; height: 100%; transition: width var(--t-base) var(--ease-silk); }
-.row__bar.is-err span { background: var(--coral) !important; width: 100% !important; }
+.row__bar { width: 8rem; flex-shrink: 0; }
 .row__pct { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); width: 2.5rem; text-align: right; flex-shrink: 0; }
 .row__ts { font-size: var(--fs-2xs); color: var(--ink-ghost); flex-shrink: 0; }
 .row__eta { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-ghost); width: 4.5rem; text-align: right; flex-shrink: 0; }

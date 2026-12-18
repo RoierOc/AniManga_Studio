@@ -86,7 +86,7 @@ useModal(() => !!d.value, () => novels.closeDetail(), modalEl)
 
 <template>
   <Teleport to="body">
-    <Transition name="ovf">
+    <Transition name="ovf" appear>
       <div v-if="d" class="ov" @click.self="novels.closeDetail()">
         <div class="modal" ref="modalEl" :class="{ 'modal--art': !!coverArt }" :style="coverStyle">
           <button class="modal__x" @click="novels.closeDetail()" aria-label="Cerrar"><Icon name="close" :size="18" /></button>

@@ -3,7 +3,7 @@
 transplant_core — trasplante de texto ES sobre arte EN, capítulo completo.
 
 Port directo y FIEL del spike validado en
-`/Manga_Upscaler_project/transplant_spike/run_chapter.py`. La lógica de visión
+`/opt/animanga/transplant_spike/run_chapter.py`. La lógica de visión
 (homografía por similaridad, globos precisos con Hungarian+ECC+IoU de forma +
 asimetría de clase, texto libre con guardas, alineación dHash+DTW, fallback a
 página ES completa) se conserva INTACTA. Aquí sólo cambia el envoltorio:

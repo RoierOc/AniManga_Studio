@@ -5,6 +5,7 @@
  * completa se pide bajo demanda. Ver [[project_manga_hub_discovery]]. */
 import { defineStore } from 'pinia'
 import { api } from '@/lib/api'
+import { useMangaStore } from './manga'
 import { useUiStore } from '@/stores/ui'
 
 export const TYPE_FILTERS = [
@@ -159,24 +160,29 @@ export const useDiscoveryStore = defineStore('discovery', {
     // ── Biblioteca ──
     async loadLibrary() {
       try {
+        const before = this.libraryTitles
         const lib = await api.get('/api/mangadex/local_library') || []
+        if (before !== this.libraryTitles) return
         this.libraryTitles = lib.map(m => (m.title || '').toLowerCase().trim()).filter(Boolean)
       } catch (_) { /* no bloquea el descubrimiento */ }
     },
-    async addToLibrary(work) {
+    async addToLibrary(work, trackedId = work?.title) {
       if (!work || this.inLibrary(work) || this._adding[work.id]) return
       const ui = useUiStore()
       this._adding = { ...this._adding, [work.id]: true }
       try {
-        await api.post('/api/mangadex/local_library/add', {
+        const result = await api.post('/api/mangadex/local_library/add', {
           manga: {
-            id: work.title, title: work.title, cover: work.cover || null,
+            id: trackedId, title: work.title, cover: work.cover || null,
             al_id: (work.ids && work.ids.anilist) || null, kind: 'tracked',
           },
         })
+        if (!result.success) throw new Error('Alta sin confirmar')
         const key = (work.title || '').toLowerCase().trim()
-        if (key && !this.libraryTitles.includes(key)) this.libraryTitles.push(key)
+        if (key && !this.libraryTitles.includes(key)) this.libraryTitles = [...this.libraryTitles, key]
+        useMangaStore().libraryDirty++
         ui.toast('Añadido a tu biblioteca', 'ok')
+        return trackedId
       } catch (_) {
         ui.toast('No se pudo añadir a la biblioteca', 'error')
       } finally {

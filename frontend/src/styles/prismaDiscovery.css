@@ -1,0 +1,101 @@
+:root[data-theme="prisma"] {
+  :is(.studio .search,.studio .season,.calendar,.studio .hist) {
+    --azure: var(--prisma-accent);
+    --azure-bright: var(--prisma-light);
+    --azure-haze: var(--prisma-haze);
+    --azure-glow: var(--prisma-halo);
+    --ink-faint: #afb9ca;
+    max-width: none; padding-inline: 5vw;
+    h1 { font: 650 clamp(1.8rem,3vw,3rem)/1.1 var(--font-display); letter-spacing: -.035em; }
+  }
+  .studio :is(.search,.season) .sc__add:not(.is-in) { color: #080d18; background: var(--tone); }
+  .studio :is(.search,.season) .sc__add:not(.is-in):hover { background: white; }
+  .studio .search {
+    .search__head {
+      isolation: isolate; position: relative; padding: clamp(1.7rem,4vh,3rem) 5vw;
+      margin: 0 -5vw; overflow: hidden;
+      background: radial-gradient(ellipse at top left,var(--prisma-haze),transparent 72%);
+    }
+    .search__art {
+      position: absolute; z-index: -1; inset: 0 0 0 auto; width: 70%; height: 100%;
+      object-fit: cover; object-position: 60% 32%;
+      mask-image: linear-gradient(90deg,transparent,#000 64%),linear-gradient(transparent,#000 22% 65%,transparent);
+      mask-composite: intersect;
+      &.portrait { width: 34%; object-fit: contain; }
+    }
+    .bigbox {
+      max-width: min(42rem,100%); padding: .55rem .55rem .55rem 1.25rem;
+      background: #080d18ed; border: .0625rem solid color-mix(in srgb,var(--tone) 32%, transparent);
+      color: var(--tone); box-sizing: border-box;
+    }
+    .bigbox input { min-width: 0; font-size: var(--fs-md); }
+    .bigbox:focus-within { border-color: var(--tone); box-shadow: 0 0 0 .22rem var(--wash-art); }
+    .bigbox__go { color: #080d18; background: var(--tone); border-radius: var(--r-md); }
+    .bigbox__go:hover { background: white; }
+    .recent li { border-radius: var(--r-pill); }
+    .hint { padding: var(--s-2) 0; align-items: start; color: var(--ink-soft); }
+    @media (min-width: 42rem) {
+      .grid .sc:only-child {
+        grid-column: 1 / -1; display: grid; grid-template-columns: clamp(11rem,17vw,16rem) minmax(0,1fr);
+        max-width: 57rem; border-radius: var(--r-lg);
+        background: linear-gradient(100deg,var(--wash-art) 32%,transparent);
+        .sc__info { background: none; align-self: center; padding: 1rem 3vw; }
+        .sc__title { font: 650 clamp(1.6rem,2.6vw,3rem)/1.1 var(--font-display); text-wrap: balance; -webkit-line-clamp: 4; }
+        .sc__meta,.sc__genres { font-size: var(--fs-sm); margin-top: .7rem; }
+        .sc__genres { color: var(--ink-soft); white-space: normal; }
+        .sc__overlay { opacity: 1; transform: none; pointer-events: auto; background: linear-gradient(transparent 62%,#040816bf); }
+      }
+    }
+    .search__count { color: var(--ink-soft); font-size: var(--fs-sm); margin-bottom: var(--s-4); }
+  }
+  .season {
+    .discovery-banner { min-height: clamp(11rem,24vh,18rem); }
+    .genres { gap: var(--s-2); }
+    .gchip { border-radius: var(--r-pill); padding: .43rem .84rem; }
+    .gchip.is-active,.segm .is-active { background: var(--prisma-haze); color: var(--prisma-light); border-color: var(--prisma-halo); }
+    .navbtn { border-radius: 50%; }
+    .season__controls { max-width: 100%; }
+  }
+  .calendar {
+    .calendar__day { border-radius: var(--r-md); background: #0c121e; }
+    .calendar__day.has-activity { background: linear-gradient(135deg,var(--prisma-haze),var(--surface)); }
+    .calendar__day:is(:hover,:focus-visible) { border-color: var(--prisma-accent); }
+    .calendar__day.is-selected { border-color: var(--prisma-accent); box-shadow: inset 0 0 0 .07rem var(--prisma-accent); }
+    .is-selected .calendar__number { color: var(--prisma-light); font-weight: 700; }
+    .calendar__covers { gap: 0; }
+    .calendar__cover + .calendar__cover { margin-left: -.35rem; box-shadow: -.15rem 0 .35rem #0007; }
+    .calendar__detail { border: 0; padding: var(--s-4); background: linear-gradient(var(--prisma-haze),transparent 23rem); border-radius: var(--r-lg); }
+    .calendar__work-head:hover strong { color: var(--tone); }
+    .calendar__poster { width: 3.55rem; height: 5.1rem; box-shadow: 0 .4rem 1.2rem var(--wash-art); }
+    .calendar__work li { border-left: .13rem solid var(--tone); padding-inline-start: .7rem; margin-bottom: .35rem; }
+    .calendar__work small { color: var(--tone); }
+    @media (min-width: 66rem) {
+      .calendar__detail { align-self: start; position: sticky; top: calc(var(--topbar-h) + var(--titlebar-h) + 4rem); }
+    }
+  }
+  .hist {
+    .hist__head { flex-wrap: wrap; gap: var(--s-2); }
+    .hist__head > div { margin-right: auto; }
+    .hday__lbl { color: var(--prisma-light); letter-spacing: .035em; }
+    .hrow:not(.hrow--skel) { background: linear-gradient(100deg,var(--wash-art),transparent 72%),var(--surface); transition: border-color var(--t-fast); }
+    .hrow:is(:hover,:focus-visible) { border-color: var(--tone); }
+    .hrow__time { color: var(--tone); }
+    .hrow__cover { width: 3.1rem; }
+  }
+  .alib__foryou {
+    padding-block: var(--s-5); border-top: .0625rem solid var(--prisma-halo);
+    .rail__title { font-size: clamp(1.5rem,2vw,2rem); }
+    .rail__row { padding-top: .5rem; }
+    .pcard { flex-basis: clamp(10rem,13vw,15rem); }
+  }
+  .detail .recgrid--suggestions { grid-template-columns: repeat(auto-fill,minmax(min(10.5rem,100%),1fr)); }
+  :is(.alib__foryou,.recgrid--suggestions) {
+    :is(.pcard__poster,.rec__poster) { border-radius: var(--r-lg); }
+    :is(.pcard,.rec):is(:hover,:focus-visible) :is(.pcard__poster,.rec__poster) {
+      border-color: var(--tone); box-shadow: 0 .35rem 1rem var(--wash-art);
+    }
+    :is(.pcard__name,.rec__t) { font-size: var(--fs-sm); line-height: 1.3; text-wrap: balance; }
+    :is(.pcard__scrim,.rec__scrim) { background: linear-gradient(transparent 38%,color-mix(in srgb,var(--art-base,#071020) 95%,transparent) 98%); }
+    .rec__ov { padding: var(--s-3); }
+  }
+}

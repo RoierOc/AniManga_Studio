@@ -50,6 +50,22 @@ def test_la_misma_obra_en_dos_discos_es_UNA(discos):
     assert len(titulos['Obra']) == 2          # …viviendo en dos sitios
 
 
+def test_los_diarios_de_migracion_no_son_manga(discos):
+    (discos['c'] / '_anime_moves').mkdir()
+    pagina(discos['c'], 'Obra', 'ch0001_001.jpg')
+    assert list(R.series_titles()) == ['Obra']
+
+
+def test_el_punto_final_forma_parte_del_nombre_de_la_obra(discos):
+    title = 'Momose Akira no Hatsukoi Hatan-chuu.'
+    original = pagina(discos['d'], title, 'ch0001_001.jpg')
+    escalada = pagina(discos['du'], title, 'ch0001_001.jpg')
+    assert R.series_dirs(title) == [original.parent]
+    assert R.series_up_dirs(title) == [escalada.parent]
+    assert R.series_dir(title) == original.parent
+    assert R.series_pages(title)['ch0001_001.jpg'] == original
+
+
 def test_las_paginas_se_funden_entre_discos(discos):
     pagina(discos['c'], 'Obra', 'ch0001_001.jpg')
     pagina(discos['c'], 'Obra', 'ch0001_002.jpg')

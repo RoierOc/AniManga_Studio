@@ -25,7 +25,7 @@ assert '/uploads/<path:filename>' in {str(r) for r in app.app.url_map.iter_rules
 '''
     result = subprocess.run(
         [sys.executable, '-c', script], cwd=tmp_path,
-        env={**os.environ, 'PYTHONPATH': str(source), 'SUWAYOMI_EAGER': '0'},
+        env={**os.environ, 'PYTHONPATH': str(source), 'SUWAYOMI_EAGER': '0', 'ANIME_LIBRARY_PREWARM': '1'},
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr

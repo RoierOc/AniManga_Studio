@@ -1,6 +1,9 @@
 <script setup>
+import { usePrisma } from '@/lib/usePrisma'
+import { tintArtwork } from '@/lib/prismaPalette'
+import TaskProgress from '@/components/ui/TaskProgress.vue'
 import { rememberedRef } from '@/lib/viewMemory'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { useUiStore } from '@/stores/ui'
 import { formatBytes, formatSpeed, formatEta, qbtStateLabel } from '@/lib/format'
@@ -15,9 +18,18 @@ import FolderPicker from '@/components/ui/FolderPicker.vue'
 import MediaQueue from '@/components/media/MediaQueue.vue'
 import { useGridKeyboard } from '@/lib/useGridKeyboard'
 import { groupAnimeDownloads } from '@/lib/animeDownloads'
+import QbtBandwidth from '@/components/anime/QbtBandwidth.vue'
 
+const prisma = usePrisma()
 const store = useAnimeStore()
 const ui = useUiStore()
+const priorityPending = ref(new Set())
+async function prioritize(torrent) {
+  if (priorityPending.value.has(torrent.hash)) return
+  priorityPending.value.add(torrent.hash)
+  try { await store.qbtAction('priority', torrent.hash) }
+  finally { priorityPending.value.delete(torrent.hash) }
+}
 
 // Los dos botones de quitar están juntos y solo este BORRA el vídeo: confirmación obligatoria.
 async function removeWithFiles(t) {
@@ -30,19 +42,39 @@ const pathInput = ref('')
 const browsing = ref(false)
 watch(() => store.dlSettings.download_path, (v) => { pathInput.value = v || '' }, { immediate: true })
 
+const checked = ref(false)
+watch(() => checked.value && store.qbt.connected, (connected, _, onCleanup) => {
+  if (!connected) return
+  onCleanup(() => store.stopQbtPolling())
+  store.startQbtPolling()
+})
 onMounted(async () => {
   store.loadDlSettings()
   // Los pósters salen de cruzar el release con TU biblioteca, y esta vista se puede abrir sin
   // haber pasado por «Mi Anime» — sin esto, la mayoría de filas quedaban sin portada.
   if (!store.library.length) store.loadLibrary(true)
   await store.checkQbt()
-  await store.startQbtPolling()
+  checked.value = true
 })
-onUnmounted(() => store.stopQbtPolling())
 
 const isDone = (t) => t.progress >= 100
 // qBittorrent reports paused as 'pausedDL/UP' (v4) or 'stoppedDL/UP' (v5).
 const isPaused = (t) => /^(paused|stopped)/.test(t.state || '')
+const globalBusy = ref(false)
+const globalGroups = computed(() => [
+  { id: 'downloads', label: 'Descargas', pauseLabel: 'Pausar todas las descargas', resumeLabel: 'Reanudar todas las descargas', done: false },
+  { id: 'seeding', label: 'Sembrado', pauseLabel: 'Pausar todo el sembrado', resumeLabel: 'Reanudar todo el sembrado', done: true },
+].map(group => {
+  const torrents = store.qbtTorrents.filter(t => isDone(t) === group.done)
+  return { ...group, active: torrents.filter(t => !isPaused(t)), paused: torrents.filter(isPaused) }
+}))
+async function globalAction(action, torrents) {
+  if (globalBusy.value || store.qbtLoading || store.qbtError || !torrents.length) return
+  globalBusy.value = true
+  // Hashes explícitos: una petición para todo el grupo, nunca «all» ni la lista filtrada.
+  try { await store.qbtAction(action, [...new Set(torrents.map(t => t.hash))].join('|')) }
+  finally { globalBusy.value = false }
+}
 
 /* La vista mostraba los 87 torrents de golpe y MEDIDO ninguno estaba descargando (83 detenidos
    sembrando + 4 en cola de subida): la pantalla cuyo trabajo es «qué se está bajando ahora» era
@@ -95,13 +127,17 @@ function toggleGroup(key) {
 }
 const { selected: selectedHashes, count: selectedCount, clear: clearSelection, onKey: onGridKey, onSelect: onGridSelect } =
   useGridKeyboard(() => groups.value.filter(g => expanded.value.has(g.key)).flatMap(g => g.rows.map(({ t }) => t.hash)))
-const selectedRows = computed(() => visibles.value.filter(({ t }) => selectedHashes.has(String(t.hash))))
+const selectedRows = computed(() => visibles.value.filter(({ t }) => selectedHashes.value.has(String(t.hash))))
 const selectedActive = computed(() => selectedRows.value.filter(({ t }) => !isDone(t) && !isPaused(t)))
 const selectedPaused = computed(() => selectedRows.value.filter(({ t }) => !isDone(t) && isPaused(t)))
 
 async function batchQbtAction(action, rows) {
-  const result = await store.qbtActionBatch(action, rows.map(({ t }) => t.hash))
-  if (result?.successful) clearSelection()
+  if (globalBusy.value) return
+  globalBusy.value = true
+  try {
+    const result = await store.qbtActionBatch(action, rows.map(({ t }) => t.hash))
+    if (result?.successful) clearSelection()
+  } finally { globalBusy.value = false }
 }
 
 function selectTorrent(hash, e) { return onGridSelect(hash, e) }
@@ -125,6 +161,19 @@ const ajustes = ref(false)
          tiene titular: el contenido empieza arriba. Lo que sí aporta (el estado de qBittorrent) se
          queda. -->
     <header class="dl__head stagger">
+      <div v-if="store.qbt.connected && store.qbtTorrents.length" class="dl__global" :aria-busy="globalBusy">
+        <div v-for="group in globalGroups" :key="group.id" class="dl__global-group" role="group" :aria-label="group.label">
+          <span>{{ group.label }}</span>
+          <button class="dl__selection-action" :aria-label="group.pauseLabel" :data-tip="group.pauseLabel + ' (sin aplicar filtros)'"
+                  :disabled="globalBusy || store.qbtLoading || !!store.qbtError || !group.active.length" @click="globalAction('pause', group.active)">
+            <Icon name="pause" :size="13" /> Pausar {{ group.active.length }}
+          </button>
+          <button v-if="group.paused.length" class="dl__selection-action" :aria-label="group.resumeLabel" :data-tip="group.resumeLabel + ' (sin aplicar filtros)'"
+                  :disabled="globalBusy || store.qbtLoading || !!store.qbtError" @click="globalAction('resume', group.paused)">
+            <Icon name="play" :size="13" /> Reanudar {{ group.paused.length }}
+          </button>
+        </div>
+      </div>
       <div class="dl__conn" style="--i:0" :class="{ 'is-on': store.qbt.connected }">
         <span class="dl__conn-dot" />
         {{ store.qbt.connected ? `qBittorrent ${store.qbt.version}` : 'Desconectado' }}
@@ -144,6 +193,7 @@ const ajustes = ref(false)
     </div>
 
     <template v-else>
+      <QbtBandwidth />
       <!-- Ajustes de carpeta: es configuración, no contenido. Ocupaba el sitio de honor cada vez
            que entrabas a mirar una descarga; ahora se despliega cuando la buscas. -->
       <section v-if="ajustes" class="loc">
@@ -170,10 +220,10 @@ const ajustes = ref(false)
            importando. Se dibuja sola cuando hay algo; si no usas Cine, no existe. -->
       <MediaQueue />
 
-      <ContentToolbar v-if="store.qbtTorrents.length" :filters="filtros" v-model:filter="filtro"
+      <ContentToolbar :filters="filtros" v-model:filter="filtro"
                       v-model:search="busca" search-placeholder="Buscar en la cola…">
         <template #extra>
-          <button class="ti" :class="{ 'is-on': ajustes }" data-tip="Carpeta de descargas"
+          <button class="ti" :class="{ 'is-on': ajustes }" aria-label="Carpeta de descargas" data-tip="Carpeta de descargas"
                   @click="ajustes = !ajustes"><Icon name="folder" :size="14" /></button>
         </template>
       </ContentToolbar>
@@ -197,11 +247,11 @@ const ajustes = ref(false)
         <div v-if="selectedCount" class="dl__selection" aria-live="polite">
           <span>{{ selectedCount }} marcada(s)</span>
           <button v-if="selectedActive.length" type="button" class="dl__selection-action"
-                  @click="batchQbtAction('pause', selectedActive)">
+                  :disabled="globalBusy" @click="batchQbtAction('pause', selectedActive)">
             Pausar {{ selectedActive.length }}
           </button>
           <button v-if="selectedPaused.length" type="button" class="dl__selection-action"
-                  @click="batchQbtAction('resume', selectedPaused)">
+                  :disabled="globalBusy" @click="batchQbtAction('resume', selectedPaused)">
             Reanudar {{ selectedPaused.length }}
           </button>
           <button type="button" data-tip="Quitar marcas" @click="clearSelection">Limpiar</button>
@@ -209,12 +259,20 @@ const ajustes = ref(false)
         <p v-if="cayendoASembrando" class="dl__nota">
           No hay nada descargando ahora — estos son tus {{ cuenta.sembrando }} torrents terminados.
         </p>
-        <section v-for="g in groups" :key="g.key" class="dl__group" role="group" :aria-label="g.title">
+        <section v-for="g in groups" :key="g.key" class="dl__group" data-artwork role="group" :aria-label="g.title">
           <button class="dl__group-head" type="button" :aria-expanded="expanded.has(g.key)" @click="toggleGroup(g.key)">
+            <img v-if="prisma && g.rows[0].anime?.banner" class="dl__panorama" alt="" loading="lazy"
+                 :src="imgProxy(g.rows[0].anime.banner, 900)" @load="tintArtwork" @error="$event.target.hidden = true" />
             <img v-if="g.cover" :src="imgProxy(g.cover, 96)" alt="" loading="lazy" decoding="async" />
-            <span class="dl__group-title">{{ g.title }}<small v-if="g.season != null"> · T{{ g.season }}</small></span>
-            <span>{{ g.rows.length }} torrent(s) · {{ g.active }} pendiente(s)</span>
-            <span v-if="g.speed">↓ {{ formatSpeed(g.speed) }}</span>
+            <span class="dl__group-title">{{ g.title }}<small v-if="g.season != null"> · T{{ g.season }}</small>
+              <small class="dl__group-summary">{{ g.rows.length === 1 ? detalle(g.rows[0].r) : `${g.rows.length} torrents` }} · {{ g.active ? `${g.active} pendientes` : 'Completado' }}</small>
+            </span>
+            <span v-if="g.progress != null" class="dl__group-progress">
+              <span>{{ g.progress }}% · {{ formatBytes(g.downloaded) }} / {{ formatBytes(g.size) }}</span>
+              <TaskProgress :value="g.progress" :label="`Progreso de ${g.title}`" />
+            </span>
+            <span v-if="g.speed">↓ {{ formatSpeed(g.speed) }}
+              <small v-if="prisma && g.size && g.active" class="dl__group-summary">≈ {{ formatEta(Math.ceil((g.size - g.downloaded) / g.speed)) }}</small></span>
             <Icon :name="expanded.has(g.key) ? 'collapse' : 'expand'" :size="16" />
           </button>
         <div v-if="expanded.has(g.key)" role="listbox" :aria-label="'Torrents de ' + g.title" :aria-multiselectable="true">
@@ -231,9 +289,10 @@ const ajustes = ref(false)
           <div class="trow__main">
             <div class="trow__name" :data-tip="t.name">{{ r.title }}</div>
             <div v-if="detalle(r)" class="trow__meta">{{ detalle(r) }}</div>
-            <div class="trow__bar"><span :style="{ transform: `scaleX(${Math.max(0, Math.min(100, t.progress)) / 100})` }" /></div>
+            <TaskProgress class="trow__bar" :value="t.progress" :state="isDone(t) ? 'done' : isPaused(t) ? 'paused' : /error|missingFiles/i.test(t.state) ? 'error' : 'active'" :label="`Progreso de ${r.title}`" />
             <div class="trow__stats">
               <span class="trow__state" :class="{ 'is-dl': !isDone(t) }">{{ qbtStateLabel(t.state) }}</span>
+              <span v-if="!isDone(t) && t.priority > 0" class="muted">Cola {{ t.priority }}</span>
               <span v-if="!isDone(t)">{{ Math.round(t.progress) }}%</span>
               <span class="muted">{{ formatBytes(t.size) }}</span>
               <span v-if="!isDone(t)" class="trow__speed">↓ {{ formatSpeed(t.dlspeed) }}</span>
@@ -242,6 +301,10 @@ const ajustes = ref(false)
             </div>
           </div>
           <div class="trow__actions" @click.stop>
+            <button v-if="!isDone(t)" class="ti" :class="{ 'is-on': t.priority === 1 }"
+                    :disabled="t.priority === 1 || priorityPending.has(t.hash)" aria-label="Descargar este primero"
+                    :data-tip="t.priority === 1 ? 'Primero en la cola' : 'Descargar este primero'"
+                    @click="prioritize(t)"><Icon name="star" :size="14" /></button>
             <button class="ti" :class="{ 'is-on': isPaused(t) }" :data-tip="isPaused(t) ? 'Reanudar' : 'Pausar'"
                     @click="store.qbtAction(isPaused(t) ? 'resume' : 'pause', t.hash)">
               <Icon :name="isPaused(t) ? 'play' : 'pause'" :size="14" />
@@ -272,6 +335,8 @@ const ajustes = ref(false)
 .dl__group-head:hover { background: var(--surface); }
 .dl__group-head:focus-visible { outline: 2px solid var(--azure); outline-offset: -2px; }
 .dl__group-head img { width: 2.5rem; height: 3.5rem; object-fit: cover; border-radius: var(--r-xs); }
+.dl__group-summary { display: block; margin-top: var(--s-1); color: var(--ink-soft); font-size: var(--fs-xs); font-weight: 400; }
+.dl__group-progress { display: grid; gap: var(--s-2); min-width: 10rem; font-variant-numeric: tabular-nums; }
 .dl__group-title { flex: 1; min-width: 10rem; color: var(--ink); font-size: var(--fs-sm); font-weight: 600; }
 
 /* download location */
@@ -291,9 +356,13 @@ const ajustes = ref(false)
 .loc__cur code { font-family: var(--font-mono); color: var(--ink-soft); }
 
 /* folder picker */
-/* `flex-end`, no `space-between`: al quitar el titular quedó un solo hijo y `space-between` lo
-   mandaba al margen izquierdo, donde no pega con nada. El estado de qBittorrent va a la derecha. */
+/* Acciones globales a la izquierda; el estado de qBittorrent conserva su sitio a la derecha. */
 .dl__head { display: flex; align-items: flex-end; justify-content: flex-end; flex-wrap: wrap; gap: var(--s-4); padding: var(--s-5) 0 var(--s-3); }
+.dl__global { display: flex; flex-wrap: wrap; gap: var(--s-4); margin-right: auto; }
+.dl__global-group { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2); color: var(--ink-soft); font-size: var(--fs-xs); }
+.dl__global-group button { display: inline-flex; align-items: center; gap: var(--s-1); min-height: 2rem; }
+.dl__global-group button:disabled { opacity: .5; cursor: not-allowed; }
+.dl__global-group button:focus-visible { outline: 2px solid var(--azure-bright); outline-offset: 2px; }
 .eyebrow { display: flex; align-items: center; gap: var(--s-2); font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: var(--tracking-caps); color: var(--azure); margin-bottom: var(--s-2); }
 .tick { width: 0.875rem; height: 1px; background: var(--azure); box-shadow: 0 0 8px var(--azure-glow); }
 
@@ -332,10 +401,6 @@ const ajustes = ref(false)
 .trow__main { flex: 1; min-width: 0; }
 .trow__meta { font-size: var(--fs-xs); color: var(--ink-faint); margin-bottom: 0.375rem; }
 .trow__name { font-size: var(--fs-sm); font-weight: 600; margin-bottom: 0.125rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.trow__bar { height: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }
-.trow__bar span { display: block; width: 100%; height: 100%; transform-origin: left; background: linear-gradient(90deg, var(--cyan), var(--azure)); transition: transform var(--t-base) var(--ease-silk); }
-.trow--done .trow__bar span { background: var(--jade); }
-@media (prefers-reduced-motion: reduce) { .trow__bar span { transition: none; } }
 .trow__stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); margin-top: 0.375rem; font-size: var(--fs-xs); color: var(--ink-soft); font-family: var(--font-mono); }
 .trow__stats .muted { color: var(--ink-faint); }
 .trow__state { color: var(--ink-faint); }

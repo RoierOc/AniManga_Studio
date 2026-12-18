@@ -34,8 +34,8 @@ reemplazarlo. No necesitas CUDA para todas las funciones de biblioteca o lectura
 ## Preparar el checkout
 
 ```bash
-git clone https://github.com/RoierOc/animanga-studio.git
-cd animanga-studio
+git clone https://github.com/RoierOc/AniManga_Studio.git
+cd AniManga_Studio
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip

@@ -95,3 +95,13 @@ describe('TagPicker · confirmar lo que se está escribiendo', () => {
     expect(guardado()).toEqual(['finde'])
   })
 })
+
+it('cancelar después de quitar una etiqueta descarta el borrador', async () => {
+  const { w, tags } = await abrir(['releer', 'finde'])
+  await w.get('.tgp__chip button').trigger('click')
+  expect(w.findAll('.tgp__chip')).toHaveLength(1)
+  await w.findAll('button').find(b => b.text() === 'Cancelar').trigger('click')
+  expect(tags.manga.X).toEqual(['releer', 'finde'])
+  expect(post).not.toHaveBeenCalled()
+  w.unmount()
+})

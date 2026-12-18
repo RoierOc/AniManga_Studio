@@ -1,4 +1,8 @@
 <script setup>
+import HeroArrows from '@/components/media/HeroArrows.vue'
+import { useAmbientMotion } from '@/lib/useAmbientMotion'
+import { vHeroFrame, styleLogo } from '@/lib/heroFrame'
+import { useHeroAccent } from '@/lib/useHeroAccent'
 /* Hero cinematográfico ÚNICO de la app (carrusel + Ken Burns + aura de color).
  *
  * Durante meses hubo DOS: éste y `components/anime/HeroBanner.vue` (365 líneas), con el mismo
@@ -13,17 +17,21 @@
  * `meta` acepta strings o `{ text, chip?, lead? }`; las acciones son `{label, icon, primary?, run}`.
  */
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { imgProxy } from '@/lib/img'
+import { heroImage, imgProxy } from '@/lib/img'
+import { useAnimeStore } from '@/stores/anime'
 import Icon from '@/components/ui/Icon.vue'
 
 const props = defineProps({
+  highlighted: Object,
   items: { type: Array, default: () => [] },
+  aura: Boolean,
   bleed: { type: Boolean, default: false },
 })
-const emit = defineEmits(['tint'])
+const emit = defineEmits(['tint', 'release', 'featured', 'artLoaded'])
 
 const active = ref(0)
-const c = computed(() => props.items[active.value] || null)
+const c = computed(() => props.highlighted || props.items[active.value] || null)
+watch(() => c.value?.id, id => emit('featured', id), { immediate: true })
 
 // Cascada de arte: si la capa ancha falla (URL rota o bloqueada), se pasa a la siguiente en vez
 // de dejar el hero en blanco. `is-cover` difumina y escala el póster vertical para llenar el marco.
@@ -42,12 +50,16 @@ const bgIdx = ref(0)
  * `artUrl` es UNA función para que la precarga pida exactamente la misma url que luego se pinta:
  * sin eso, precargar calentaba una entrada de caché que el render no usaba nunca. */
 const BLUR_W = 480
-function artUrl(u, tier) { return tier === 0 ? imgProxy(u) : imgProxy(u, BLUR_W) }
+function artUrl(u, tier) { return tier === 0 ? heroImage(u) : imgProxy(u, BLUR_W) }
 const tiers = computed(() => [c.value?.art, ...[].concat(c.value?.artFallback || [])]
-  .filter(Boolean).map(artUrl))
+  .map(artUrl).filter(Boolean))
 const bgUrl = computed(() => tiers.value[bgIdx.value] || '')
 const isWide = computed(() => bgIdx.value === 0 && !!c.value?.art)
-function onBgError() { if (bgIdx.value < tiers.value.length - 1) bgIdx.value++ }
+function onBgError(event) {
+  if (event.target.getAttribute("src") !== bgUrl.value) return
+  if (bgIdx.value < tiers.value.length - 1) bgIdx.value++
+  else emit("tint", "rgb(77, 141, 255)")
+}
 
 // Title treatment (el logo PNG de TMDB, estilo Crunchyroll). Si no hay o la URL falla → título.
 const logoFailed = ref(false)
@@ -57,7 +69,8 @@ const logoFailed = ref(false)
    conservando la transparencia (WebP con alfa; en JPEG el rótulo saldría sobre un cuadro negro). */
 const logoUrl = computed(() => (c.value?.logo ? imgProxy(c.value.logo, 720) : ''))
 const hasLogo = computed(() => !!logoUrl.value && !logoFailed.value)
-watch(() => c.value?.id, () => { bgIdx.value = 0; logoFailed.value = false })
+watch([() => c.value?.id, () => c.value?.art], () => { bgIdx.value = 0 })
+watch([() => c.value?.id, logoUrl], () => { logoFailed.value = false })
 
 // `meta` admite string o `{text, chip, lead}`: el primero va destacado y `chip` se pinta como
 // pastilla (la de «Emitido hace 2 h» del anime).
@@ -73,55 +86,55 @@ function splitNum(text) {
   return m ? { num: m[1], rest: m[3] } : { num: '', rest: String(text ?? '') }
 }
 
-// Color dominante del fondo → el home lo usa como aura sutil detrás de los rieles.
-// imgProxy sirve TMDB/TVDB desde /api/img (mismo origen), así que el canvas es legible.
-function sampleTint(url) {
-  if (!url) return
-  const img = new Image()
-  img.onload = () => {
-    try {
-      const cv = document.createElement('canvas'); cv.width = cv.height = 10
-      const ctx = cv.getContext('2d', { willReadFrequently: true })
-      ctx.drawImage(img, 0, 0, 10, 10)
-      const d = ctx.getImageData(0, 0, 10, 10).data
-      let r = 0, g = 0, b = 0, n = 0
-      for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; n++ }
-      emit('tint', `rgb(${r / n | 0}, ${g / n | 0}, ${b / n | 0})`)
-    } catch { emit('tint', 'rgb(77, 141, 255)') }
-  }
-  img.onerror = () => emit('tint', 'rgb(77, 141, 255)')
-  img.src = url
-}
-watch(bgUrl, sampleTint, { immediate: true })
+const onArtLoad = useHeroAccent(bgUrl, tint => emit('tint', tint), props.aura)
 
-function goTo(i) { const n = props.items.length; if (n) active.value = ((i % n) + n) % n }
+function stepHero(step) {
+  const index = props.items.findIndex(item => item.id === c.value?.id)
+  goTo((index < 0 ? active.value : index) + step)
+}
+function goTo(i) { if (props.highlighted) emit('release'); const n = props.items.length; if (n) active.value = ((i % n) + n) % n }
 
 // Precargar los vecinos: sin esto el carrusel parpadea en blanco al pasar de diapositiva.
-function preload(i) {
+const anime = useAnimeStore()
+const heroEl = ref(null)
+const motionAllowed = useAmbientMotion(heroEl, () => !anime.nativePlayer && !anime.player)
+const rotating = computed(() => motionAllowed.value && props.items.length > 1)
+
+function neighborUrls(i) {
   const n = props.items.length
-  if (!n) return
   const it = props.items[((i % n) + n) % n]
   const capas = [it?.art, ...[].concat(it?.artFallback || [])].filter(Boolean)
   const urls = capas.length ? [artUrl(capas[0], capas[0] === it?.art ? 0 : 1)] : []
   if (it?.logo) urls.push(it.logo)   // el render lo pinta crudo: precargar otra url no sirve de nada
-  for (const u of urls) { const im = new Image(); im.src = u }
+  return urls
 }
-watch([() => props.items, active], () => {
+let warmed = new Set()
+watch([() => props.items, active, rotating], () => {
   if (active.value >= props.items.length) active.value = 0
-  preload(active.value + 1); preload(active.value - 1)
+  if (!rotating.value) return
+  const urls = new Set([...neighborUrls(active.value + 1), ...neighborUrls(active.value - 1)])
+  for (const u of urls) {
+    if (warmed.has(u)) continue
+    const im = new Image()
+    im.src = u
+  }
+  warmed = urls
 }, { immediate: true })
 
 let timer = null
-function startTimer() { clearInterval(timer); if (props.items.length > 1) timer = setInterval(() => goTo(active.value + 1), 8000) }
-watch(() => props.items.length, () => {
-  if (active.value >= props.items.length) active.value = 0
-  startTimer()
-}, { immediate: true })
+watch([rotating, () => props.items.length], () => {
+  clearInterval(timer)
+  if (!rotating.value) return
+  timer = setInterval(() => {
+    if (props.aura && document.querySelector('.alib :is(.hero,.pr-resume):is(:hover,:focus-within)')) return
+    goTo(active.value + 1)
+  }, 8000)
+}, { immediate: true, flush: 'sync' })
 onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
-  <section v-if="items.length" class="hero" :class="{ 'is-cover': !isWide, 'is-bleed': bleed }">
+  <section v-if="c" ref="heroEl" class="hero" :class="{ 'is-paused': !motionAllowed, 'is-cover': !isWide, 'is-bleed': bleed }">
     <div class="hero__bg">
       <!-- SIN `mode="out-in"`: con él la diapositiva vieja se desvanece ENTERA antes de que entre la
            nueva, así que entre las dos se ve el fondo — un parpadeo oscuro cada 8 s. Superpuestas
@@ -130,7 +143,7 @@ onUnmounted(() => clearInterval(timer))
         <div v-if="c" :key="String(c.id) + bgUrl" class="hero__img">
           <div class="hero__kb" :style="{ backgroundImage: `url('${bgUrl}')` }" />
           <!-- sonda invisible: detecta una URL rota y avanza de capa -->
-          <img v-if="bgUrl" :src="bgUrl" alt="" class="hero__probe" @error="onBgError" />
+          <img v-hero-frame.probe v-if="bgUrl" :src="bgUrl" alt="" class="hero__probe" @load="onArtLoad($event); emit('artLoaded', c.id, $event.target)" @error="onBgError" />
         </div>
       </Transition>
       <div class="hero__shade" />
@@ -141,7 +154,8 @@ onUnmounted(() => clearInterval(timer))
 
     <div class="hero__inner">
       <Transition name="hero-content" mode="out-in" :duration="380">
-        <div v-if="c" :key="c.id" class="hero__body">
+        <!-- En Anime el arte cambia por fundido, pero las acciones deben seguir disponibles. -->
+        <div v-if="c" :key="aura ? 'aura' : c.id" class="hero__body">
           <p v-if="c.overline" class="hero__eyebrow"><span class="hero__tick" /> {{ c.overline }}</p>
           <!-- El título es donde uno pincha por instinto, así que abre la ficha — el mismo gesto
                que la Portada. `titleAction` es OPCIONAL a propósito: sin ella se pinta un `div`
@@ -149,7 +163,7 @@ onUnmounted(() => clearInterval(timer))
           <component :is="c.titleAction ? 'button' : 'div'" class="hero__name"
                      :data-tip="c.titleAction ? `Ver ${c.title}` : null"
                      @click="c.titleAction && c.titleAction()">
-            <img v-if="hasLogo" class="hero__logo" :src="logoUrl" :alt="c.title" @error="logoFailed = true" />
+            <img v-if="hasLogo" :key="logoUrl" class="hero__logo" @load="styleLogo" :src="logoUrl" :alt="c.title" @error="logoFailed = true" />
             <h1 v-else class="hero__title">{{ c.title }}</h1>
           </component>
 
@@ -178,12 +192,7 @@ onUnmounted(() => clearInterval(timer))
       </Transition>
     </div>
 
-    <button v-if="items.length > 1" class="hero__arr hero__arr--l" @click="goTo(active - 1)" aria-label="Anterior">
-      <Icon name="chevron" :size="22" :style="{ transform: 'rotate(180deg)' }" />
-    </button>
-    <button v-if="items.length > 1" class="hero__arr hero__arr--r" @click="goTo(active + 1)" aria-label="Siguiente">
-      <Icon name="chevron" :size="22" />
-    </button>
+    <HeroArrows v-if="items.length > 1" @step="stepHero" />
     <div v-if="items.length > 1" class="hero__dots">
       <button v-for="(_, i) in items" :key="i" :class="{ 'is-on': i === active }" @click="goTo(i)"
               :aria-label="`Ir al destacado ${i + 1}`" />
@@ -248,14 +257,15 @@ El desvanecido de ARRIBA es una curva, no una rampa recta, y ocupa el 20 % en ve
    éste tiene su propia capa de composición (`will-change`+`animation`), y Chrome no aplica el
    radio del padre a las capas compuestas → la imagen escalada se salía por las esquinas. Que la
    capa que CONTIENE al elemento animado herede el radio y recorte ella misma. */
-.hero__bg { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
+.hero__bg { content-visibility: auto; position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
 .hero__img { position: absolute; inset: 0; }
 /* El Ken Burns vive en esta capa interior, NUNCA en el elemento de la <Transition>: una animación
    infinita ahí hace que Vue espere un animationend que no llega y el fundido se queda en 0. */
 .hero__kb { position: absolute; inset: 0; background-size: cover; background-position: center 22%;
   animation: kenburns 26s ease-in-out infinite alternate; will-change: transform; }
-.hero.is-cover .hero__kb { filter: blur(28px) saturate(1.15) brightness(.85); transform: scale(1.18); animation: none; }
-@keyframes kenburns { from { transform: scale(1.04) translate3d(0,0,0); } to { transform: scale(1.13) translate3d(-1.5%,-1.5%,0); } }
+.hero.is-paused .hero__kb { animation-play-state: paused; will-change: auto; }
+.hero.is-cover .hero__kb { will-change: auto; filter: blur(28px) saturate(1.15) brightness(.85); transform: scale(1.18); animation: none; }
+@keyframes kenburns { from { transform: scale(1) translate3d(0,0,0); } to { transform: scale(1.035) translate3d(-.5%,-.5%,0); } }
 @media (prefers-reduced-motion: reduce) { .hero__kb { animation: none; } }
 .hero__probe { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .hero__shade { position: absolute; inset: 0;
@@ -321,13 +331,6 @@ button.hero__name:active { transform: translateY(0) scale(.99); }
 .hbtn--play { background: #fff; color: #0b0f1a; border-color: transparent; box-shadow: var(--shadow-md); }
 .hbtn--play:hover { background: #fff; color: #0b0f1a; box-shadow: var(--glow-azure); }
 
-.hero__arr { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
-  width: 2.6rem; height: 2.6rem; display: grid; place-items: center; border-radius: 50%;
-  background: rgba(7,10,18,.55); border: 1px solid rgba(255,255,255,.14); color: #fff;
-  backdrop-filter: blur(6px); cursor: pointer; opacity: 0; transition: opacity var(--t-base); }
-.hero:hover .hero__arr { opacity: 1; }
-.hero__arr--l { left: var(--s-4); }
-.hero__arr--r { right: var(--s-4); }
 .hero__dots { position: absolute; bottom: var(--s-4); right: var(--s-6); z-index: 2; display: flex; gap: 0.375rem; }
 .hero__dots button { width: 0.4375rem; height: 0.4375rem; border-radius: 50%; border: 0; cursor: pointer;
   background: rgba(255,255,255,.28); transition: all var(--t-fast); }
@@ -344,7 +347,6 @@ button.hero__name:active { transform: translateY(0) scale(.99); }
 @media (max-width: 640px) {
   .hero { height: clamp(23.75rem, 72vw, 30rem); border-radius: var(--r-lg); }
   .hero__inner { padding: var(--s-5) var(--s-4); }
-  .hero__arr { display: none; }
   .hero__logo { max-width: 64%; max-height: 6rem; }
 }
 </style>

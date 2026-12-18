@@ -23,6 +23,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request, send_from_directory
 
 from api.runtime import DATA_ROOT
+from api.anime_file_usage import acquire_usage, release_usage
 
 stream_bp = Blueprint('stream', __name__)
 
@@ -153,6 +154,7 @@ def _kill_current():
     _current['sid'] = None
     _current['sess'] = None
     _current['seek_ctx'] = None
+    release_usage(_current.pop('_usage_token', ''))
 
 
 def _keyframe_at(video, t):
@@ -326,9 +328,18 @@ def stream_open():
 
     with _lock:
         _kill_current()
+        try:
+            token = acquire_usage('stream', [Path(video)])
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
         _current.update({'sid': sid, 'sess': sess, 'seek_ctx': ctx, 'gen': 0})
-        sess.mkdir(parents=True, exist_ok=True)
-        proc, err = _launch_hls(attempts, out_dir)
+        _current['_usage_token'] = token
+        try:
+            sess.mkdir(parents=True, exist_ok=True)
+            proc, err = _launch_hls(attempts, out_dir)
+        except Exception:
+            _kill_current()
+            raise
     if not proc:
         with _lock:
             _kill_current()

@@ -9,6 +9,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 import api.anime as anime
+import pytest
+
+
+@pytest.fixture
+def individual_verificado(monkeypatch):
+    monkeypatch.setattr(anime, '_episode_torrent_choices', lambda entry, episode: [{
+        'info_hash': 'ABC', 'title': 'X - 04', 'episode': episode,
+        'magnet': 'm', 'torrent_url': '',
+    }])
 
 
 def _app():
@@ -79,7 +88,7 @@ def test_serie_que_no_esta_en_la_biblioteca_es_404(monkeypatch):
     assert _app().post('/api/anime/episode_download/99/1', json={'magnet': 'x'}).status_code == 404
 
 
-def test_el_destino_lo_pone_el_servidor_no_el_cliente(monkeypatch):
+def test_el_destino_lo_pone_el_servidor_no_el_cliente(monkeypatch, individual_verificado):
     lib = {'42': {'title': 'X', 'episodes': {}}}
     monkeypatch.setattr(anime, '_lib_read', lambda: lib)
     monkeypatch.setattr(anime, '_lib_write', lambda d: None)
@@ -93,7 +102,7 @@ def test_el_destino_lo_pone_el_servidor_no_el_cliente(monkeypatch):
     monkeypatch.setattr(anime, '_qbt_add_link', falso_add)
 
     r = _app().post('/api/anime/episode_download/42/4', json={
-        'magnet': 'magnet:?xt=1', 'save_path': '/etc', 'savepath': '/etc',
+        'magnet': 'm', 'save_path': '/etc', 'savepath': '/etc',
         'torrent_title': 'X - 04', 'info_hash': 'ABC',
     })
 
@@ -102,7 +111,7 @@ def test_el_destino_lo_pone_el_servidor_no_el_cliente(monkeypatch):
     assert '/etc' not in visto['save_dir']
 
 
-def test_el_episodio_queda_apuntado_en_la_biblioteca(monkeypatch):
+def test_el_episodio_queda_apuntado_en_la_biblioteca(monkeypatch, individual_verificado):
     lib = {'42': {'title': 'X'}}
     escrito = {}
     monkeypatch.setattr(anime, '_lib_read', lambda: lib)
@@ -118,7 +127,7 @@ def test_el_episodio_queda_apuntado_en_la_biblioteca(monkeypatch):
     assert ep['title'] == 'X - 04'
 
 
-def test_si_qbittorrent_no_lo_acepta_no_se_apunta_nada(monkeypatch):
+def test_si_qbittorrent_no_lo_acepta_no_se_apunta_nada(monkeypatch, individual_verificado):
     # Apuntar el episodio de una descarga que no arrancó deja la ficha diciendo que viene algo
     # que no viene, y eso no se cae solo: se queda ahí para siempre.
     lib = {'42': {'title': 'X', 'episodes': {}}}

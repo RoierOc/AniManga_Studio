@@ -14,6 +14,16 @@ export function formatSpeed(bps) {
   return (bps / 1048576).toFixed(1) + ' MB/s'
 }
 
+export function remainingPlayback(duration, position) {
+  if (!(position > 0 && duration > position)) return ''
+  const minutes = Math.ceil((duration - position) / 60)
+  const hours = Math.floor(minutes / 60)
+  const remainder = minutes % 60
+  return hours
+    ? `${hours} h${remainder ? ` ${remainder} min` : ''} restantes`
+    : `${minutes} min restantes`
+}
+
 export function formatEta(secs) {
   if (!secs || secs >= 8640000) return '∞'
   if (secs < 60) return secs + 's'

@@ -127,7 +127,7 @@ def test_worker_traduce_con_ia_si_no_hay_premade(monkeypatch):
                   premade=[])
     captured = {}
 
-    def fake_translate(child_id, path, sub_index, codec, n, src, external_sub_info=None):
+    def fake_translate(child_id, path, sub_index, codec, n, src, external_sub_info=None, translation_settings=None):
         captured.update(sub_index=sub_index, src=src)
         sb._tasks[child_id] = {"status": "done"}
     monkeypatch.setattr(sb, "_do_translate", fake_translate)
@@ -187,9 +187,8 @@ def test_borrar_sidecars_no_toca_el_video_ni_otros_episodios(tmp_path):
 
 # ── Fuente elegida a mano por episodio ────────────────────────────────────────
 
-def test_la_eleccion_manual_manda_sobre_la_politica(monkeypatch):
-    """Con política 'solo_ia' pero fuente premade elegida a mano, se usa la elegida: el usuario ya
-    miró las opciones de ESE episodio y decidió."""
+def test_la_eleccion_manual_manda_en_modo_buscar_o_traducir(monkeypatch):
+    """El modo mixto conserva la fuente manual elegida por el usuario."""
     _worker_patch(monkeypatch, [{"language": "eng", "title": "", "sub_index": 0, "codec": "ass"}])
     monkeypatch.setattr(sb, "_ext_download_sub", lambda info, td: "/tmp/s.srt")
     monkeypatch.setattr(sb, "_sync_sub_to_reference", lambda s, m, td: s)
@@ -197,7 +196,7 @@ def test_la_eleccion_manual_manda_sobre_la_politica(monkeypatch):
     monkeypatch.setattr(sb, "_do_translate", lambda *a, **k: pytest.fail("no debió tocar la IA"))
 
     item = {"episode": 8, "choice": {"kind": "premade", "info": {"source": "subdivx"}}}
-    r = sb._process_episode(_BATCH, item, "solo_ia", "spa", force=False)
+    r = sb._process_episode(_BATCH, item, "buscar_o_traducir", "spa", force=False)
     assert r["status"] == "done" and r["method"] == "premade" and "subdivx" in r["message"]
 
 
@@ -219,7 +218,7 @@ def test_la_pista_elegida_se_traduce_POR_SU_sub_index(monkeypatch):
                                 {"language": "eng", "title": "", "sub_index": 3, "codec": "srt"}])
     cap = {}
 
-    def fake(child_id, path, sub_index, codec, n, src, external_sub_info=None):
+    def fake(child_id, path, sub_index, codec, n, src, external_sub_info=None, translation_settings=None):
         cap.update(sub_index=sub_index, codec=codec, src=src)
         sb._tasks[child_id] = {"status": "done"}
     monkeypatch.setattr(sb, "_do_translate", fake)
@@ -285,3 +284,73 @@ def test_sin_fichero_de_estado_no_pasa_nada(tmp_path, monkeypatch):
     sb._batches.clear()
     sb.load_batches()
     assert sb._batches == {}
+
+
+@pytest.mark.parametrize('hard, label', [(False, 'after_episode'), (True, 'now')])
+def test_cancel_public_state_matches_requested_stop(monkeypatch, hard, label):
+    from flask import Flask
+    from api import subtitle as sub
+    monkeypatch.setattr(sb, '_batches', {'job': {'batch_id': 'job', 'status': 'running'}})
+    monkeypatch.setattr(sb, '_batch_cancel', {})
+    monkeypatch.setattr(sb, '_tasks', {'child': {'batch_id': 'job', 'status': 'translating'}})
+    monkeypatch.setattr(sub, '_cancel_flags', {})
+    monkeypatch.setattr(sb, '_save_batches', lambda: None)
+    app = Flask(__name__); app.register_blueprint(sb.subbatch_bp, url_prefix='/batch')
+    response = app.test_client().post('/batch/job/cancel', json={'hard': hard})
+    assert response.status_code == 200 and sb._batch_cancel['job'] is True
+    assert sb._batches['job']['cancel_requested'] == label
+    assert bool(sub._cancel_flags.get('child')) is hard
+
+
+def test_stop_after_current_marks_remaining_episodes_stopped(monkeypatch):
+    batch = {'batch_id': 'job', 'status': 'running', 'policy': 'solo_ia', 'target_lang': 'spa', 'force': False,
+             'done': 0, '_items': [{'episode': 1}, {'episode': 2}],
+             'items': [{'episode': 1, 'status': 'pending'}, {'episode': 2, 'status': 'pending'}]}
+    monkeypatch.setattr(sb, '_batches', {'job': batch})
+    monkeypatch.setattr(sb, '_batch_cancel', {'job': False})
+    monkeypatch.setattr(sb, '_save_batches', lambda: None)
+    def process(*args):
+        sb._batch_cancel['job'] = True
+        return {'status': 'done'}
+    monkeypatch.setattr(sb, '_process_episode', process)
+    sb._run_batch('job')
+    assert batch['status'] == 'cancelled' and batch['items'][1]['status'] == 'cancelled'
+
+
+@pytest.mark.parametrize('kind', ['premade', 'external'])
+def test_solo_ia_rejects_web_choices_without_download_or_translation(monkeypatch, kind):
+    _worker_patch(monkeypatch, [{'language': 'eng', 'sub_index': 3, 'codec': 'ass'}])
+    def forbidden(*args, **kwargs):
+        pytest.fail('Solo IA must not search, download or silently choose another track')
+    for name in ('_ext_find_spanish_subs', '_ext_download_sub', '_do_translate'):
+        monkeypatch.setattr(sb, name, forbidden)
+    result = sb._process_episode(_BATCH, {'episode': 1, 'choice': {'kind': kind}}, 'solo_ia', 'spa', False)
+    assert result['status'] == 'error'
+
+
+def test_solo_ia_uses_manual_track_instead_of_first(monkeypatch):
+    _worker_patch(monkeypatch, [{'language': 'eng', 'sub_index': i, 'codec': 'ass'} for i in (0, 3)])
+    monkeypatch.setattr(sb, '_ext_find_spanish_subs', lambda *a, **k: pytest.fail('web search'))
+    calls = []
+    monkeypatch.setattr(sb, '_translate_with', lambda *args: calls.append(args) or {'status': 'done'})
+    assert sb._process_episode(_BATCH, {'episode': 1, 'choice': {'kind': 'track', 'sub_index': 3}},
+                               'solo_ia', 'spa', False)['status'] == 'done'
+    assert calls[0][4] == 3
+
+
+def test_batch_preserves_all_selected_states_and_continues_after_validation_error(monkeypatch):
+    items = [{'episode': n, 'episode_key': str(n)} for n in (2, 3, 4, 5)]
+    batch = {'batch_id': 'fixture', 'status': 'running', 'policy': 'solo_ia', 'target_lang': 'spa',
+             'force': False, 'done': 0, 'total': 4, '_items': items,
+             'items': [{**i, 'status': 'pending'} for i in items]}
+    monkeypatch.setattr(sb, '_batches', {'fixture': batch})
+    monkeypatch.setattr(sb, '_batch_cancel', {})
+    saved = []
+    monkeypatch.setattr(sb, '_save_batches', lambda: saved.append([i['status'] for i in batch['items']]))
+    def process(current, item, *args):
+        return {'status': 'error', 'message': 'alineación'} if item['episode'] == 4 else {'status': 'done'}
+    monkeypatch.setattr(sb, '_process_episode', process)
+    sb._run_batch('fixture')
+    assert [i['episode'] for i in batch['items']] == [2, 3, 4, 5]
+    assert [i['status'] for i in batch['items']] == ['done', 'done', 'error', 'done']
+    assert batch['done'] == 4 and len(saved) == 5

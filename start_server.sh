@@ -63,6 +63,11 @@ if [[ -f "$SCRIPT_DIR/.env" ]]; then
     set +a
 fi
 
+# El render experimental vive en el checkout local y escucha únicamente en loopback.
+if [[ -f "$SCRIPT_DIR/data/stream-lab/iniciar.sh" ]]; then
+    bash "$SCRIPT_DIR/data/stream-lab/iniciar.sh" "$PYTHON_BIN" 9>&- >/tmp/animanga-ficha-server.log 2>&1 &
+fi
+
 # ── Preflight: warn (don't fail) about missing external tools ────────────────
 # Each one only breaks a specific feature, not the whole app — see docs/INSTALL.md.
 _missing=()
@@ -76,23 +81,6 @@ command -v pnpm >/dev/null 2>&1 || [[ -f "$SCRIPT_DIR/frontend/dist/index.html" 
 if [[ ${#_missing[@]} -gt 0 ]]; then
     echo "[start] Aviso: faltan herramientas — algunas funciones no andarán hasta instalarlas (ver docs/INSTALL.md):" >&2
     printf '  - %s\n' "${_missing[@]}" >&2
-fi
-# ─────────────────────────────────────────────────────────────────────────────
-
-# ── WSL2 network setup ────────────────────────────────────────────────────────
-if grep -qi "microsoft" /proc/version 2>/dev/null; then
-    WSL2_IP=$(ip addr show 2>/dev/null | grep -oP 'inet \K172\.\d+\.\d+\.\d+' | head -1)
-    WIN_IP=$(  /mnt/c/Windows/System32/ipconfig.exe 2>/dev/null \
-               | grep -oP '192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+' | head -1 || true)
-
-    # Check if WSL2 mirrored networking is active (WSL IP == Windows LAN IP)
-    MIRRORED=false
-    if [[ -n "$WIN_IP" && "$WSL2_IP" == "$WIN_IP" ]]; then
-        MIRRORED=true
-    fi
-
-    # (portproxy eliminado: Flask escucha solo en 127.0.0.1 — no hay nada que reenviar
-    #  al exterior. Para acceso desde el móvil el usuario activa acceso LAN en Ajustes.)
 fi
 # ─────────────────────────────────────────────────────────────────────────────
 

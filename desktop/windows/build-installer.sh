@@ -26,7 +26,7 @@ fail() { printf '\033[1;31m[build-installer]\033[0m %s\n' "$*" >&2; exit 1; }
 say "Sync del shell nativo → $WIN_BUILD_DIR"
 mkdir -p "$WIN_BUILD_DIR/src"
 cp "$NATIVE_SRC"/Cargo.toml "$NATIVE_SRC"/build.rs "$NATIVE_SRC"/animanga.ico "$WIN_BUILD_DIR"/
-cp "$NATIVE_SRC"/src/*.rs "$WIN_BUILD_DIR/src/"
+cp "$NATIVE_SRC"/src/*.{rs,html,svg} "$WIN_BUILD_DIR/src/"
 
 say "cargo build --release (shell nativo)…"
 # cmd.exe no admite cwd UNC (el repo vive en WSL); entrar al dir /mnt/c del build
@@ -44,6 +44,7 @@ STAGING="$WIN_BUILD_DIR/installer-staging"
 rm -rf "$STAGING"; mkdir -p "$STAGING/out"
 cp "$EXE"                    "$STAGING/animanga.exe"
 cp "$DLL"                    "$STAGING/libmpv-2.dll"
+cp -R "$NATIVE_SRC/shaders"   "$STAGING/shaders"
 cp "$NATIVE_SRC/animanga.ico" "$STAGING/animanga.ico"
 printf '{"distro":"%s","linuxPath":"%s"}\n' "$DISTRO" "$LINUX_PATH" > "$STAGING/config.json"
 say "config.json baked (fallback): distro=$DISTRO linuxPath=$LINUX_PATH"

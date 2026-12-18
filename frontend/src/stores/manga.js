@@ -1,22 +1,29 @@
+import { taskOutcome } from '@/lib/taskOutcome'
 import { defineStore } from 'pinia'
 import { api } from '@/lib/api'
-import { onStatus } from '@/lib/sse'
+import { onStatus, onSSE } from '@/lib/sse'
 import { useUiStore } from './ui'
+import { useMangaUpscaleProfileStore } from './mangaUpscaleProfile'
 import { useVersionsStore } from './versions'
 import { useRootsStore } from './roots'
 import { taskId, pageUrl, pageUrlOriginal, pageUrlUpscaled } from '@/lib/manga'
 import { vtGo, marcarTarjeta } from '@/lib/vt'
 import { effectiveReaderPrefs, readReaderPrefs, saveReaderPrefs } from '@/lib/readerPrefs'
+import { buildVolumeExportPlan, mergeVolumeEvidence } from '@/lib/volumeExport'
+import { recommendationsOutsideLibrary } from '@/lib/recommendations'
 
 let statusBound = false
 let _progressTimer = 0   // agrupa las subidas del progreso de lectura
 let previewTimer = null
+let previewRequest = 0
 let upDoneSeen = new Set()   // upscale ids already refreshed-for (bounded, pruned each SSE tick)
 // Activity center bookkeeping (module-level so it survives store re-creation in HMR):
 let firstStatusSeen = false  // primed on the first SSE snapshot so we never replay OLD terminal toasts
 let tpTermSeen = new Set()   // transplant task ids whose terminal side-effects (toasts/refresh) already fired
 let exportTermSeen = new Set() // export ids whose completion auto-download already fired (bounded, pruned each tick)
 const chainWriteQueue = new Map() // serializa POST/DELETE por obra para no resucitar una cadena
+const recommendationLibraryFlights = new WeakMap()
+const nextChapterFlights = new WeakMap()
 
 // Preferred MangaDex chapter language (Spanish-first, then English), or the first
 // available — so a freshly opened manga shows one clean language, not all at once.
@@ -86,15 +93,29 @@ function _mapStatus(raw) {
 // One backend task entry → unified shape, or null to hide it.
 function normalizeTask(kind, id, v, actual = null) {
   if (!v || typeof v !== 'object') return null
-  const status = _mapStatus(v.status)
+  const status = kind === 'upscale' && v.waiting && v.status === 'upscaling' ? 'queued' : _mapStatus(v.status)
   const _ts = v.ended_at || v._ts   // epoch seconds; ended_at is stamped once on terminal
-  const base = { id, kind, status, ts: _ts ? _ts * 1000 : Date.now(), error: v.error || '', msg: v.message || '' }
+  const base = { id, kind, status, ts: _ts ? _ts * 1000 : Date.now(), error: v.error || '', msg: v.message || '', outcome: taskOutcome(kind, status, v), reviewId: v.review_id || '' }
+  if (kind === 'anime_move') {
+    const labels = { queued: 'Traslado en cola', copying: 'Copiando archivos', verifying: 'Verificando copias',
+      moving_torrent: 'Trasladando con qBittorrent', publishing: 'Registrando ubicaciones', cleaning: 'Retirando originales',
+      restoring: 'Restaurando qBittorrent', done: 'Traslado completado', cancelled: 'Traslado cancelado',
+      error: 'Error de traslado', cleanup_pending: 'Limpieza pendiente', recovery_required: 'Revisión necesaria' }
+    const outcome = ['cleanup_pending', 'recovery_required'].includes(v.state) ? 'error' : _mapStatus(v.state)
+    return { ...base, status: outcome, mangaId: `anime:${v.title}`, title: v.title, isAnime: true,
+      label: labels[v.state] || 'Trasladando anime', msg: v.error || v.destination,
+      pct: outcome === 'done' ? 100 : _pct(v.copied_bytes, v.bytes),
+      indeterminate: v.state === 'moving_torrent',
+      canCancel: v.can_cancel !== false && ['queued', 'copying', 'verifying'].includes(v.state) && !v.cancel_requested }
+  }
   if (kind === 'download')
     return { ...base, mangaId: v.title || '', title: v.title || '', chapter: v.chapter,
       pct: _pct(v.progress, v.total), label: v.chapter != null ? `Cap. ${v.chapter}` : 'Descarga' }
   if (kind === 'upscale')
     return { ...base, mangaId: v.title || '', title: v.title || '', chapter: v.chapter,
-      pct: _pct(v.progress ?? v.current, v.total), label: v.chapter != null ? `Cap. ${v.chapter}` : 'Escalar todo' }
+      pages: v.progress ?? v.current ?? 0, total: v.total, color: !!v.color,
+      pct: _pct(v.progress ?? v.current, v.total),
+      label: v.chapter != null && v.chapter !== 'todo' ? `Cap. ${v.chapter}` : 'Escalar todo' }
   if (kind === 'export')
     return { ...base, mangaId: v.title || v.volume_name || '', title: v.title || v.volume_name || '',
       pct: status === 'done' ? 100 : _pct(v.progress, v.total), label: v.volume_name || 'Tomo',
@@ -142,7 +163,7 @@ function normalizeTask(kind, id, v, actual = null) {
     if (v.batch_id) return null
     const title = v.title || 'Anime'
     return { ...base, mangaId: `anime:${title}`, title, isAnime: true,
-      episode: v.episode, pct: status === 'done' ? 100 : Math.min(100, Math.round(v.progress || 0)),
+      animeId: v.anime_id, episodeKey: v.episode_key, episode: v.episode, pct: status === 'done' ? 100 : Math.min(100, Math.round(v.progress || 0)),
       label: v.episode != null ? `Ep. ${v.episode} · subtítulos` : 'Subtítulos' }
   }
   if (kind === 'anime_upscale') {
@@ -170,9 +191,10 @@ function normalizeTask(kind, id, v, actual = null) {
     const title = v.title || 'Subtítulos'
     const total = v.total || 0
     const done = v.done || 0
-    const frac = actual && actual.status !== 'done' ? Math.min(100, actual.progress || 0) / 100 : 0
+    const frac = actual && actual.status !== 'done' ? Math.min(100, actual.progress || 0) / 100 : Math.min(100, v.current_progress || 0) / 100
     return { ...base, mangaId: `anime:${title}`, title, isAnime: true, batchId: id,
-      msg: (actual && actual.message) || base.msg,
+      canCancel: status === 'running' && !v.cancel_requested,
+      msg: (actual && actual.message) || v.current_message || base.msg,
       pct: total ? Math.min(100, Math.round((done + frac) / total * 100)) : 0,
       label: v.current_episode != null
         ? `Subtítulos en español · ${done}/${total} · ep. ${v.current_episode}`
@@ -197,6 +219,12 @@ function groupByManga(tasks, coverCache) {
   for (const g of map.values()) {
     g.pct = Math.round(g.tasks.reduce((a, t) => a + (t.pct || 0), 0) / g.tasks.length)
     g.anyError = g.tasks.some(t => t.status === 'error')
+    const running = g.tasks.filter(t => t.status === 'running')
+    if (running.length && running.length < g.tasks.length) {
+      g.tasks.sort((a, b) => Number(a.status === 'queued') - Number(b.status === 'queued'))
+    }
+    g.activeLabel = running.length > 1 ? `${running.length} en curso`
+      : running.length ? (running[0].indeterminate ? 'En curso' : `${running[0].pct}%`) : 'En cola'
     g.anyActive = g.tasks.some(t => t.status === 'running' || t.status === 'queued')
   }
   return [...map.values()]
@@ -265,6 +293,7 @@ export const useMangaStore = defineStore('manga', {
 
     // Recomendados (AniList): por el manga abierto + "Para ti" (de la biblioteca).
     recs: [], recsLoading: false, recsFor: '',
+    recommendationLibrary: null, recommendationLibraryMode: null,
     /* Ficha de la obra (sinopsis, autor, géneros…). `/api/library` sólo devuelve CONTADORES,
        así que un manga descargado no contaba nada de sí mismo mientras uno de Descubrir sí.
        `null` = aún no pedida · `{error}` = falló (que no es lo mismo que «no hay ficha»). */
@@ -303,12 +332,15 @@ export const useMangaStore = defineStore('manga', {
 
     // live task status (from SSE aggregated payload)
     downloads: {},
+    storageDisks: [],
+    sourceChaptersRequest: 0,
     upscale: {},
     exports: {},
     transplant: {},           // { taskId: {status, phase, chapterDone, chapterTotal, ...} } — traducción + descarga de versión
     subtitles: {},            // { taskId: {status, progress, title, episode, ...} } — traducción de subs de anime (modelo)
     subtitleBatches: {},      // { batchId: {status, done, total, title, ...} } — lote de subtítulos (agregado)
     animeUpscale: {},         // { id: {status, progress, title, file, quality, eta} } — horneado Anime4K
+    animeMoves: {},           // Uses the same SSE snapshot as the relocation modal.
 
     // Centro de Actividad: historial DERIVADO del mismo snapshot (rebanada terminal). No se
     // graba en el cliente — activas e historial son la misma fuente de verdad y sobreviven F5.
@@ -375,6 +407,7 @@ export const useMangaStore = defineStore('manga', {
     colorPages: [],             // [{chapter, filename, url, label}]
     colorLoading: false,
     excludedPages: [],          // filenames excluded from export
+    exportPreviewStatus: 'idle',
     exportPreview: { pages: 0, est_mb: 0, upscaled_pages: 0, original_pages: 0 },  // live tomo size/page estimate
     offlineCovers: null,        // { running, done, total } | null
 
@@ -387,6 +420,7 @@ export const useMangaStore = defineStore('manga', {
       id: null, mdManga: null, approx: false,
       search: '', results: [], searching: false,
       volumes: [], volumesLoading: false,
+      evidenceStatus: 'idle', evidenceError: '', evidenceSource: null,
       covers: [], coversLoading: false, coversHidden: 0,
       selectedCover: null, coverLoadingId: null, coverB64: '', coverUrl: '',
     },
@@ -406,6 +440,10 @@ export const useMangaStore = defineStore('manga', {
     // upscale model + mode
     models: {},                 // { key: label }
     modelsColor: {},            // { key: bool } — qué modelos son a color (APISR)
+    modelsAvailable: {},
+    modelsPreviews: {},
+    modelsError: '',
+    modelChanging: false,
     activeModel: 'eula',
     colorDone: {},              // { chapterNorm: true } — capítulos ya escalados a color (marcador en disco)
     // Selector de páginas a color. mode 'single' = un capítulo (pages[]); mode 'all' = todo el
@@ -420,6 +458,31 @@ export const useMangaStore = defineStore('manga', {
   }),
 
   getters: {
+    // Indexar la cadena una vez por cambio de fase, incluso con cientos de capítulos.
+    chapterSteps() {
+      const job = this.chainJobs[this.current?.id]
+      const result = Object.create(null)
+      if (!job) return result
+      const translations = new Set(job.translatable || [])
+      for (const ch of job.chapters) {
+        const translate = job.translate && translations.has(ch)
+        const steps = [{ k: 'dl', label: 'Descargar' }]
+        if (translate) steps.push({ k: 'es', label: 'Traducir' })
+        if (job.upscale) steps.push({ k: '4k', label: 'Escalar 4K' })
+        const pending = job.stage !== 'translating' && job.waiting.has(ch)
+        const at = pending ? 'dl' : translate ? 'es' : '4k'
+        result[ch] = { steps, at, index: steps.findIndex(step => step.k === at) }
+      }
+      return result
+    },
+    visibleRecs() {
+      return this.recommendationLibraryMode === !!useUiStore().hiddenModeActive && this.recommendationLibrary
+        ? recommendationsOutsideLibrary(this.recs, this.recommendationLibrary) : []
+    },
+    visibleForYou() {
+      return this.recommendationLibraryMode === !!useUiStore().hiddenModeActive && this.recommendationLibrary
+        ? recommendationsOutsideLibrary(this.forYou, this.recommendationLibrary) : []
+    },
     /* ¿Hay CON QUÉ traducir? Traducir exige las dos fuentes elegidas (arte y español).
      * `willTranslate` es la ÚNICA verdad de «esta tanda va a traducir»: el chip ES, el texto del
      * botón y `armChain` la comparten. Antes cada uno la calculaba por su cuenta y `armChain` se
@@ -670,6 +733,9 @@ export const useMangaStore = defineStore('manga', {
         if (s.cancelledIds.includes(id)) continue
         const t = normalizeTask('anime_upscale', id, v); if (t) out.push(t)
       }
+      for (const [id, v] of Object.entries(s.animeMoves)) {
+        const t = normalizeTask('anime_move', id, v); if (t) out.push(t)
+      }
       // El episodio en curso de cada lote, para que la tarjeta del lote pueda contar su avance.
       const enCurso = {}
       for (const v of Object.values(s.subtitles)) {
@@ -709,6 +775,7 @@ export const useMangaStore = defineStore('manga', {
       // Reconcilia el progreso de lectura con su copia durable, y no dejes la última página
       // leída sólo en memoria: al ocultar la pestaña o cerrar, se vacía lo pendiente.
       this._hydrateProgress()
+      onSSE('manga_progress_changed', () => this._refreshProgress())
       document.addEventListener('visibilitychange', () => { if (document.hidden) this._flushProgress() })
       window.addEventListener('beforeunload', () => this._flushProgress())
       // La variante con traducción necesita conservar su intención aunque se recargue la UI.
@@ -725,6 +792,7 @@ export const useMangaStore = defineStore('manga', {
         this.subtitles = data.subtitles || {}
         this.subtitleBatches = data.subtitle_batches || {}
         this.animeUpscale = data.anime_upscale || {}
+        this.animeMoves = data.anime_moves || {}
         // Escalado a color completado → marca el capítulo como "color hecho" (oculta el botón,
         // como el 4K). El marcador en disco (loadColorStatus) es la verdad persistente.
         for (const v of Object.values(this.upscale)) {
@@ -905,24 +973,6 @@ export const useMangaStore = defineStore('manga', {
       this._persistChainJob(job)
     },
 
-    // Fases de un capítulo dentro de la cadena, para pintarlas. Devuelve null si no está en
-    // ninguna cadena. `at` = la fase en curso; los pasos que ya pasaron van 'done'.
-    // Existe porque el usuario no podía ver QUÉ le faltaba a un capítulo: lanzabas
-    // descargar+traducir+escalar y sólo veías la descarga, sin saber si lo demás vendría o no.
-    chainStepsFor(chapter) {
-      const j = this.chainJobs[this.current?.id]
-      const ch = String(chapter)
-      if (!j || !j.chapters.includes(ch)) return null
-      const willTranslate = j.translate && (j.translatable || []).includes(ch)
-      const steps = [{ k: 'dl', label: 'Descargar' }]
-      if (willTranslate) steps.push({ k: 'es', label: 'Traducir' })
-      if (j.upscale) steps.push({ k: '4k', label: 'Escalar 4K' })
-      let at = 'dl'
-      if (j.stage === 'translating') at = willTranslate ? 'es' : '4k'
-      else if (!j.waiting.has(ch)) at = willTranslate ? 'es' : '4k'
-      return { steps, at }
-    },
-
     // Recorre TODAS las cadenas vivas: dos mangas pueden estar encadenando a la vez.
     _reconcileChain() {
       for (const j of Object.values(this.chainJobs)) this._reconcileChainJob(j)
@@ -1059,7 +1109,7 @@ export const useMangaStore = defineStore('manga', {
         this.tp.running = false
         this.tpLoadChapters()
         api.get(`/api/library/${encodeURIComponent(this.current.id)}`)
-          .then(d => { this.chapters = d.chapters || []; this.upscaled = d.upscaled || {}; this.current.transplant_meta = d.transplant_meta || null })
+          .then(d => { this.chapters = d.chapters || []; this.upscaled = d.upscaled || {}; this.storageDisks = d.storage_disks || []; this.current.transplant_meta = d.transplant_meta || null })
           .catch(() => {})
       }
     },
@@ -1073,7 +1123,7 @@ export const useMangaStore = defineStore('manga', {
       if (this.current?.id === st.title) {
         this.ver.dl = null
         api.get(`/api/library/${encodeURIComponent(this.current.id)}`)
-          .then(d => { this.chapters = d.chapters || []; this.upscaled = d.upscaled || {} }).catch(() => {})
+          .then(d => { this.chapters = d.chapters || []; this.upscaled = d.upscaled || {}; this.storageDisks = d.storage_disks || [] }).catch(() => {})
       }
     },
     // Detecta exportaciones recién completadas en el snapshot SSE y dispara su descarga UNA vez.
@@ -1140,13 +1190,17 @@ export const useMangaStore = defineStore('manga', {
          congelaría el fotograma durante segundos, porque `startViewTransition` pausa el render
          hasta que su callback termina. */
       marcarTarjeta(manga?.id || manga?.name)   // para señalarla al volver a la rejilla
-      await vtGo(() => this._openSync(manga, opts))
+      let current
+      await vtGo(() => { this._openSync(manga, opts); current = this.current })
+      if (!current || this.current !== current) return
       try {
         // Load local chapters if downloaded (skip for tracked-but-not-downloaded entries)
         if (!manga.mdOnly && !manga.trackedOnly) {
-          const d = await api.get(`/api/library/${encodeURIComponent(this.current.id)}`)
+          const d = await api.get(`/api/library/${encodeURIComponent(current.id)}`)
+          if (this.current !== current) return
           this.chapters = d.chapters || []
           this.upscaled = d.upscaled || {}
+          this.storageDisks = d.storage_disks || []
           if (d.source_meta) this.current.source_meta = d.source_meta
           this.current.transplant_meta = d.transplant_meta || null
         }
@@ -1164,6 +1218,7 @@ export const useMangaStore = defineStore('manga', {
           this.mdChaptersLoading = true
           api.get(`/api/mangadex/chapters/${this.mdId}`)
             .then(chs => {
+              if (this.current !== current) return
               this.mdChapters = chs || []
               // Default to one preferred language so the list isn't a confusing mix of
               // every language at once (the user can switch via the dropdown).
@@ -1171,24 +1226,38 @@ export const useMangaStore = defineStore('manga', {
               this.mdLang = preferredLang(langs)
             })
             .catch(() => {})
-            .finally(() => { this.mdChaptersLoading = false; if (!manga.trackedOnly) this.scheduleMdUpdates() })
+            .finally(() => {
+              if (this.current !== current) return
+              this.mdChaptersLoading = false
+              if (!manga.trackedOnly) this.scheduleMdUpdates()
+            })
         }
-      } catch (_) { useUiStore().toast('No se pudieron cargar los capítulos', 'error') }
-      finally {
-        this.modalLoading = false
-        // If a translation/version-download is already running for this manga, rebind the
-        // modal's contextual progress immediately (don't wait for the next 500ms SSE tick).
-        this._reconcileTransplant()
-        // Rebuild chapter download tracking so mid-download re-opens show the progress ring
-        // instead of the partial pages.
-        this._reconcileDownloads()
-        // Una cadena con traducción que terminó de descargar sin la pestaña abierta queda lista
-        // aquí, después de reconstruir las fuentes confirmadas del manga.
-        this._reconcileChain()
+      } catch (_) {
+        if (this.current === current) useUiStore().toast('No se pudieron cargar los capítulos', 'error')
+      } finally {
+        if (this.current === current) {
+          this.modalLoading = false
+          // If a translation/version-download is already running for this manga, rebind the
+          // modal's contextual progress immediately (don't wait for the next 500ms SSE tick).
+          this._reconcileTransplant()
+          // Rebuild chapter download tracking so mid-download re-opens show the progress ring
+          // instead of the partial pages.
+          this._reconcileDownloads()
+          // Una cadena con traducción que terminó de descargar sin la pestaña abierta queda lista
+          // aquí, después de reconstruir las fuentes confirmadas del manga.
+          this._reconcileChain()
+        }
       }
     },
 
     _openSync(manga, opts = {}) {
+      this.storageDisks = []
+      this.health = {}
+      this.colorDone = {}
+      this.workInfoFor = null
+      this.recsFor = null
+      this.mdChaptersLoading = false
+      this.sourceLoading = false
       this.current = {
         id: manga.id || manga.name, name: manga.name, cover: manga.cover, source_meta: manga.source_meta,
         mdOnly: !!manga.mdOnly, trackedOnly: !!manga.trackedOnly,
@@ -1198,6 +1267,7 @@ export const useMangaStore = defineStore('manga', {
         al_id: manga.al_id || null,
         trackedId: manga.trackedId || manga.mdId || null, status: manga.status || '',
       }
+      useMangaUpscaleProfileStore().load(this.current.id, useUiStore().hiddenModeActive)
       if (this.current.cover) this.coverCache[this.current.id] = this.current.cover
       this.chapters = []
       this.sourceChapters = []
@@ -1226,7 +1296,11 @@ export const useMangaStore = defineStore('manga', {
     // modal y al fijar/quitar una versión principal, para que Capítulos refleje al instante la
     // fuente desde la que se descargará.
     _loadSourceChapters() {
+      const current = this.current
       const src = this.effectiveSource
+      const requestId = ++this.sourceChaptersRequest
+      const applies = () => this.current === current && this.sourceChaptersRequest === requestId
+      this.sourceLoading = false
       this.sourceChapters = []
       if (!src) return
       // Versión MangaDex fijada: cargar SUS capítulos en mdChapters (el merge los enruta por la
@@ -1236,17 +1310,17 @@ export const useMangaStore = defineStore('manga', {
         this.mdChaptersLoading = true
         api.get(`/api/mangadex/chapters/${uuid}`)
           .then(chs => {
+            if (!applies()) return
             this.mdChapters = chs || []
             const langs = [...new Set(this.mdChapters.map(c => c.language).filter(Boolean))]
             this.mdLang = (lang && langs.includes(lang)) ? lang : preferredLang(langs)
           })
           .catch(() => {})
-          .finally(() => { this.mdChaptersLoading = false; this.scheduleMdUpdates() })
+          .finally(() => { if (applies()) { this.mdChaptersLoading = false; this.scheduleMdUpdates() } })
         return
       }
       this.sourceLoading = true
       const srcMangaId = src.mangaId
-      const mangaKey = this.current?.id
       const applyChapters = (chs) => {
         this.sourceChapters = (chs || []).map(ch => ({
           ...ch,
@@ -1272,23 +1346,24 @@ export const useMangaStore = defineStore('manga', {
       if (srcUrl) q.set('url', srcUrl)
       api.get(`/api/sources/manga/${srcMangaId}/chapters?${q.toString()}`)
         .then(res => {
+          if (!applies()) return
           applyChapters(res?.chapters)
           // Si el backend re-resolvió a un id nuevo, actualiza source_meta para que lecturas/
           // descargas (effectiveSource deriva de source_meta.mangaId) usen ya el id correcto.
-          if (res?.resolvedId && this.current?.id === mangaKey && this.current?.source_meta) {
+          if (res?.resolvedId && this.current?.source_meta) {
             this.current.source_meta = { ...this.current.source_meta, mangaId: res.resolvedId }
           }
           if (res?.stale) {
             setTimeout(() => {
-              if (this.current?.id !== mangaKey || this.effectiveSource?.mangaId !== srcMangaId) return
+              if (!applies() || this.effectiveSource?.mangaId !== srcMangaId) return
               api.get(`/api/sources/manga/${srcMangaId}/chapters?meta=1`)
-                .then(r2 => { if (this.current?.id === mangaKey) applyChapters(r2?.chapters) })
+                .then(r2 => { if (applies()) applyChapters(r2?.chapters) })
                 .catch(() => {})
             }, 6000)
           }
         })
         .catch(() => {})
-        .finally(() => { this.sourceLoading = false })
+        .finally(() => { if (applies()) this.sourceLoading = false })
     },
     close() { this._stopTpPolls(); this.current = null },
 
@@ -1755,16 +1830,24 @@ export const useMangaStore = defineStore('manga', {
       } catch (_) { manga.status = prev; useUiStore().toast('No se pudo cambiar el estado', 'error') }
     },
     async _refreshUpscaled() {
+      const current = this.current
+      if (!current) return
       try {
-        const d = await api.get(`/api/library/${encodeURIComponent(this.current.id)}`)
+        const d = await api.get(`/api/library/${encodeURIComponent(current.id)}`)
+        if (this.current !== current) return
         this.upscaled = d.upscaled || {}
+        this.storageDisks = d.storage_disks || []
       } catch (_) {}
     },
     async _refreshChapters() {
+      const current = this.current
+      if (!current) return
       try {
-        const d = await api.get(`/api/library/${encodeURIComponent(this.current.id)}`)
+        const d = await api.get(`/api/library/${encodeURIComponent(current.id)}`)
+        if (this.current !== current) return
         this.chapters = d.chapters || []
         this.upscaled = d.upscaled || {}
+        this.storageDisks = d.storage_disks || []
         if (d.source_meta) this.current.source_meta = d.source_meta
       } catch (_) {}
     },
@@ -1809,24 +1892,66 @@ export const useMangaStore = defineStore('manga', {
       if (this.workInfoFor === key) return
       this.workInfoFor = key
       this.workInfo = null
-      try { this.workInfo = await api.get(`/api/anilist/manga/${alId}${mdId ? `?md=${mdId}` : ''}`) }
-      catch (e) { this.workInfo = { error: e?.body?.error || e?.message || 'No se pudo cargar la ficha' } }
+      const current = this.current
+      try {
+        const result = await api.get(`/api/anilist/manga/${alId}${mdId ? `?md=${mdId}` : ''}`)
+        if (this.current === current && this.workInfoFor === key) this.workInfo = result
+      } catch (e) {
+        if (this.current === current && this.workInfoFor === key) {
+          this.workInfo = { error: e?.body?.error || e?.message || 'No se pudo cargar la ficha' }
+        }
+      }
     },
 
+    async loadRecommendationLibrary() {
+      const mode = !!useUiStore().hiddenModeActive
+      const active = recommendationLibraryFlights.get(this)
+      if (active?.mode === mode) return active.promise
+      const flight = { mode, promise: null }
+      flight.promise = (async () => {
+        try {
+          const rows = await api.get('/api/library/overview')
+          if (!Array.isArray(rows)) throw new Error('No se pudo comprobar la biblioteca')
+          if (recommendationLibraryFlights.get(this) === flight && mode === !!useUiStore().hiddenModeActive) {
+            this.recommendationLibrary = rows
+            this.recommendationLibraryMode = mode
+          }
+          return rows
+        } catch (error) {
+          if (recommendationLibraryFlights.get(this) === flight && mode === !!useUiStore().hiddenModeActive) this.recommendationLibrary = null
+          throw error
+        } finally {
+          if (recommendationLibraryFlights.get(this) === flight) recommendationLibraryFlights.delete(this)
+        }
+      })()
+      recommendationLibraryFlights.set(this, flight)
+      return flight.promise
+    },
     async loadRecs(title) {
       const t = (title || '').trim()
       if (!t) { this.recs = []; return }
-      if (this.recsFor === t && (this.recs.length || this.recsLoading)) return
+      if (this.recsFor === t && (this.recs.length || this.recsLoading)) {
+        await this.loadRecommendationLibrary().catch(() => {})
+        return
+      }
       this.recsFor = t; this.recs = []; this.recsLoading = true
-      try { this.recs = await api.get(`/api/anilist/manga/recommendations?title=${encodeURIComponent(t)}`) || [] }
-      catch (_) { this.recs = [] }
-      finally { this.recsLoading = false }
+      const current = this.current
+      const applies = () => this.current === current && this.recsFor === t
+      try {
+        const [, recs] = await Promise.all([this.loadRecommendationLibrary(), api.get(`/api/anilist/manga/recommendations?title=${encodeURIComponent(t)}`)])
+        if (applies()) this.recs = recs || []
+      }
+      catch (_) { if (applies()) this.recs = [] }
+      finally { if (applies()) this.recsLoading = false }
     },
     // "Para ti": agrega recomendaciones de tu biblioteca (backend cacheado 24h).
     async loadForYou(force = false) {
-      if (this.forYouLoaded && !force && this.forYou.length) return
       this.forYouLoading = true
-      try { this.forYou = await api.get('/api/anilist/manga/for_you') || [] }
+      try {
+        await this.loadRecommendationLibrary()
+        if (this.forYouLoaded && !force && this.forYou.length) return
+        this.forYou = await api.get('/api/anilist/manga/for_you') || []
+      }
       catch (_) { this.forYou = [] }
       finally { this.forYouLoading = false; this.forYouLoaded = true }
     },
@@ -1862,21 +1987,31 @@ export const useMangaStore = defineStore('manga', {
       })
     },
     async loadModels() {
-      try { const d = await api.get('/api/upscale/models'); this.models = d.models || {}; this.modelsColor = d.color || {}; this.activeModel = d.active || 'eula' } catch (_) {}
+      this.modelsError = ''
+      try { const d = await api.get('/api/upscale/models'); this.models = d.models || {}; this.modelsColor = d.color || {}; this.modelsAvailable = d.available || {}; this.modelsPreviews = d.previews || {}; this.activeModel = d.active || 'eula' }
+      catch (error) { this.modelsError = error?.message || 'No se pudo cargar el catálogo de modelos' }
     },
     async setModel(key) {
+      if (this.modelChanging) return false
+      this.modelChanging = true
       try {
         const d = await api.post('/api/upscale/set_model', { model: key })
-        if (d.status === 'ok') { this.activeModel = key; useUiStore().toast(`Modelo: ${d.label}`, 'ok') }
+        if (d.status === 'ok') { this.activeModel = key; useUiStore().toast(`Modelo: ${d.label}`, 'ok'); return true }
         else useUiStore().toast(d.message || 'Error al cambiar modelo', 'error')
-      } catch (_) { useUiStore().toast('Error al cambiar modelo', 'error') }
+      } catch (error) {
+        let message = error?.message || 'Error al cambiar modelo'
+        try { message = JSON.parse(error?.body || '{}').message || message } catch {}
+        useUiStore().toast(message, 'error')
+      }
+      finally { this.modelChanging = false }
+      return false
     },
     setEco(v) { this.eco = v; localStorage.setItem('upscale-eco', v ? '1' : '0'); api.post('/api/upscale/mode', { eco: v }).catch(() => {}) },
     async repairChapter(chapter) {
       const chKey = String(chapter)
       this.upTasks[chKey] = taskId(this.current.id, chKey, 'upscale')
       try {
-        await api.post('/api/upscale/repair_chapter', { title: this.current.id, chapter })
+        await api.post('/api/upscale/repair_chapter', { title: this.current.id, chapter, eco: this.eco })
         useUiStore().toast(`Reparando cap. ${chapter}`, 'info')
       } catch (_) { useUiStore().toast('No se pudo reparar', 'error'); delete this.upTasks[chKey] }
     },
@@ -1899,13 +2034,36 @@ export const useMangaStore = defineStore('manga', {
       for (const [ch, t] of Object.entries(this.upTasks)) if (t === id) delete this.upTasks[ch]
       for (const [ch, t] of Object.entries(this.dlTasks)) if (t === id) delete this.dlTasks[ch]
     },
-    async deleteChapter(chapter) {
-      try {
-        await api.post('/api/download/delete_chapter', { title: this.current.id, chapter })
-        this.chapters = this.chapters.filter(c => c.chapter !== chapter)
-        delete this.upscaled[chapter]
-        this._forgetChapterProgress(this.current.id, chapter)
-      } catch (_) { useUiStore().toast('No se pudo borrar el capítulo', 'error') }
+    async deleteChapter(chapter) { return this.deleteChapters([chapter]) },
+    async deleteChapters(chapters) {
+      const title = this.current?.id
+      if (!title) return [...chapters]
+      const failed = []
+      for (const chapter of [...new Set(chapters.map(String))]) {
+        try {
+          await api.post('/api/download/delete_chapter', { title, chapter })
+          if (this.current?.id === title) {
+            this.chapters = this.chapters.filter(c => String(c.chapter) !== chapter)
+            delete this.upscaled[chapter]
+          }
+          this._forgetChapterProgress(title, chapter)
+        } catch (_) { failed.push(chapter) }
+      }
+      if (failed.length) useUiStore().toast(`No se pudieron borrar ${failed.length} capítulos. Se mantienen seleccionados para revisar.`, 'error')
+      return failed
+    },
+    setChaptersRead(chapters, read) {
+      const title = this.current?.id
+      if (!title || !chapters.length) return
+      const entry = this._progressEntry(title)
+      entry.read ||= {}
+      for (const chapter of chapters) {
+        if (read) entry.read[String(chapter)] = true
+        else delete entry.read[String(chapter)]
+      }
+      entry.ts = Date.now()
+      this._persistProgress()
+      if (!read) this._forgetRemote({ chapters: { [title]: chapters.map(String) } })
     },
     // Al borrar un capítulo: quitar su marca de leído y, si era el "último leído" del
     // rail "Continuar leyendo", soltar la entrada (sin ts no aparece) para no ofrecer
@@ -1932,13 +2090,6 @@ export const useMangaStore = defineStore('manga', {
       // Optimistic: close the modal and hide it from the grid, with a 6s undo window
       // before the (irreversible) file deletion actually runs — no confirm dialog needed.
       this.close(); ui.replaceNav()
-      // Olvida el progreso de lectura (localStorage) para que NO siga en "Continuar leyendo"
-      // ni deje reanudar un manga eliminado. Se hace ya (no en el timeout) porque el borrado
-      // es lo que el usuario pidió; si deshace, no recupera la posición exacta (aceptable).
-      if (this.progress[title]) {
-        delete this.progress[title]; this._persistProgress()
-        this._forgetRemote({ titles: [title] })
-      }
       if (!this.pendingDelete.includes(title)) this.pendingDelete = [...this.pendingDelete, title]
       this.libraryDirty++
       let undone = false
@@ -1948,12 +2099,14 @@ export const useMangaStore = defineStore('manga', {
       })
       setTimeout(async () => {
         if (undone) return
-        let ok = false
-        // delete_manga ahora borra carpeta Y purga local_library.json (por trackedId o título)
-        try { await api.del('/api/download/delete_manga', { body: { title, trackedId } }); ok = true } catch (_) {}
-        if (trackedId) { try { await api.del(`/api/mangadex/local_library/remove/${encodeURIComponent(trackedId)}`); ok = true } catch (_) {} }
+        try {
+          await api.del('/api/download/delete_manga', { body: { title, trackedId } })
+          if (this.progress[title]) {
+            delete this.progress[title]; this._persistProgress()
+            this._forgetRemote({ titles: [title] })
+          }
+        } catch (error) { ui.toast(`No se pudo eliminar: ${error?.message || 'Error desconocido'}`, 'error') }
         this.pendingDelete = this.pendingDelete.filter(t => t !== title)
-        if (!ok) ui.toast('No se pudo eliminar el manga', 'error')
         this.libraryDirty++
       }, 6000)
     },
@@ -1984,12 +2137,6 @@ export const useMangaStore = defineStore('manga', {
       })) return false
 
       const titles = targets.map(({ title }) => title)
-      const withProgress = titles.filter(title => this.progress[title])
-      for (const title of withProgress) delete this.progress[title]
-      if (withProgress.length) {
-        this._persistProgress()
-        this._forgetRemote({ titles: withProgress })
-      }
       this.pendingDelete = [...new Set([...this.pendingDelete, ...titles])]
       this.libraryDirty++
 
@@ -2006,6 +2153,7 @@ export const useMangaStore = defineStore('manga', {
       setTimeout(async () => {
         if (undone) return
         const failed = []
+        const forgotten = []
         // Secuencial a propósito: cada endpoint purga local_library.json y las escrituras deben
         // conservar el resultado de la anterior. Sólo se evita la recarga repetida de la UI.
         for (const target of targets) {
@@ -2013,9 +2161,17 @@ export const useMangaStore = defineStore('manga', {
             await api.del('/api/download/delete_manga', {
               body: { title: target.title, trackedId: target.trackedId },
             })
-          } catch (_) {
-            failed.push(target.name)
+            if (this.progress[target.title]) {
+              delete this.progress[target.title]
+              forgotten.push(target.title)
+            }
+          } catch (error) {
+            failed.push(`${target.name}: ${error?.message || 'Error desconocido'}`)
           }
+        }
+        if (forgotten.length) {
+          this._persistProgress()
+          this._forgetRemote({ titles: forgotten })
         }
         this.pendingDelete = this.pendingDelete.filter(title => !titles.includes(title))
         if (failed.length) {
@@ -2043,7 +2199,13 @@ export const useMangaStore = defineStore('manga', {
     // normalized task ({ id, kind, status, ... }). Routes to the right per-kind action.
     cancelAnyTask(t) {
       if (!t) return
+      if (t.kind === 'anime_move') {
+        if (!t.canCancel) return
+        api.post(`/api/anime/relocation/jobs/${t.id}/cancel`, {}).catch(e => useUiStore().toast(e.message, 'error'))
+        return
+      }
       if (t.kind === 'translate') return this.cancelTransplant(t.id)
+      if (t.kind === 'subtitle_batch') { api.post(`/api/subtitle/batch/${t.batchId || t.id}/cancel`, { hard: true }).catch(e => useUiStore().toast(e.message, 'error')); return }
       if (t.kind === 'subtitle') { api.post(`/api/subtitle/cancel/${t.id}`).catch(() => {}); return }
       if (t.kind === 'anime_upscale') {
         // Cancelar el horneado mata ffmpeg y borra el fichero a medias; el `.parcial` de 1 GB no
@@ -2105,12 +2267,12 @@ export const useMangaStore = defineStore('manga', {
       if (i?.url) m.web = i.url
       return m
     },
-    async exportTomo({ chapters, volumeName, format = 'cbz', quality = 92, codec = 'jpeg', downscaleHalf = false, coverB64 = '', profile = 'manual', toDrive = false }) {
+    async exportTomo({ chapters, volumeName, format = 'cbz', quality = 92, codec = 'jpeg', downscaleHalf = false, coverB64 = '', profile = 'manual', toDrive = false, excludePages = this.excludedPages }) {
       const body = {
         title: this.current.id, chapters, volume_name: volumeName || this.current.name,
         meta: this._comicMeta(volumeName || this.current.name),
         format, quality, codec, profile, downscale_half: downscaleHalf, ...(coverB64 ? { cover_data: coverB64 } : {}),
-        ...(this.excludedPages.length ? { exclude_pages: this.excludedPages } : {}),
+        ...(excludePages.length ? { exclude_pages: [...excludePages] } : {}),
       }
       try {
         if (toDrive) {
@@ -2180,8 +2342,11 @@ export const useMangaStore = defineStore('manga', {
     },
 
     async loadHealth() {
+      const current = this.current
+      if (!current) return
       try {
-        const d = await api.get(`/api/library/chapter_health/${encodeURIComponent(this.current.id)}`)
+        const d = await api.get(`/api/library/chapter_health/${encodeURIComponent(current.id)}`)
+        if (this.current !== current) return
         const m = {}; for (const h of (Array.isArray(d) ? d : [])) m[h.chapter] = h; this.health = m
       } catch (_) {}
     },
@@ -2248,18 +2413,27 @@ export const useMangaStore = defineStore('manga', {
     // Debounced live estimate of the tomo (pages + size) for the selected chapters.
     loadExportPreview(chapters, quality = 92, codec = 'jpeg') {
       clearTimeout(previewTimer)
-      if (!chapters?.length || !this.current) {
-        this.exportPreview = { pages: 0, est_mb: 0, upscaled_pages: 0, original_pages: 0 }
-        return
-      }
+      const request = ++previewRequest
+      const current = this.current
+      this.exportPreview = { pages: 0, est_mb: 0, upscaled_pages: 0, original_pages: 0 }
+      this.exportPreviewStatus = 'idle'
+      if (!chapters?.length || !current) return
+      this.exportPreviewStatus = 'loading'
+      const body = { title: current.id, chapters: [...chapters], quality, codec, exclude_pages: [...this.excludedPages] }
+      const applies = () => this.current === current && request === previewRequest
       previewTimer = setTimeout(async () => {
+        if (!applies()) return
         try {
-          const d = await api.post('/api/export/preview', { title: this.current.id, chapters, quality, codec, exclude_pages: this.excludedPages })
+          const d = await api.post('/api/export/preview', body)
+          if (!applies()) return
           this.exportPreview = {
             pages: d.pages || 0, est_mb: d.est_mb || 0,
             upscaled_pages: d.upscaled_pages || 0, original_pages: d.original_pages || 0,
           }
-        } catch (_) {}
+          this.exportPreviewStatus = 'ready'
+        } catch (_) {
+          if (applies()) this.exportPreviewStatus = 'error'
+        }
       }, 400)
     },
     async downloadCoversOffline() {
@@ -2317,16 +2491,23 @@ export const useMangaStore = defineStore('manga', {
       await this.loadMdexVolumes(); this.loadMdexCovers()
     },
     async loadMdexVolumes() {
-      // fuzzy: si no hay match exacto, usa el mejor candidato para TRAER las portadas igual
-      // (como en /legacy). Si es aproximado, se avisa y el buscador manual permite corregir.
-      const id = await this.resolveMdexId({ fuzzy: true })
-      if (!id) { useUiStore().toast('No se encontró en MangaDex — búscalo manualmente abajo', 'warn'); return }
-      if (this.mdex.approx) useUiStore().toast(`Coincidencia aproximada: "${this.mdex.mdManga?.title || ''}" — verifica o busca manualmente`, 'info')
-      this.mdex.volumesLoading = true; this.mdex.volumes = []
+      const state = this.mdex, mangaId = this.current?.id
+      if (!mangaId || state.volumesLoading) return
+      state.volumesLoading = true; state.volumes = []
+      state.evidenceStatus = 'loading'; state.evidenceError = ''; state.evidenceSource = null
+      const active = () => this.current?.id === mangaId && this.mdex === state
       try {
+        // Una coincidencia aproximada de portada no se usa como identidad de MangaUpdates.
+        const id = await this.resolveMdexId({ fuzzy: true })
+        if (!active()) return
+        if (!id) useUiStore().toast('Sin coincidencia en MangaDex; consultando MangaUpdates', 'info')
+        if (state.approx) useUiStore().toast(`Coincidencia aproximada: "${state.mdManga?.title || ''}" — verifica o busca manualmente`, 'info')
+        const query = new URLSearchParams({ title: this.current.name || mangaId })
+        if (id && !state.approx) query.set('md_id', id)
+        const evidence = api.get('/api/export/volume_metadata?' + query).then(data => ({ data }), error => ({ error }))
         const [vol, cov] = await Promise.all([
-          api.get(`/api/mangadex/volumes/${id}?lang=${MD_LANGS.join(',')}`).catch(() => []),
-          api.get(`/api/mangadex/covers/${id}`).catch(() => []),
+          id ? api.get(`/api/mangadex/volumes/${id}?lang=${MD_LANGS.join(',')}`).catch(() => []) : [],
+          id ? api.get(`/api/mangadex/covers/${id}`).catch(() => []) : [],
         ])
         let volumes = Array.isArray(vol) ? vol : []
         // MISMO filtro de idioma que la rejilla de portadas, y por un motivo más gordo que
@@ -2336,16 +2517,29 @@ export const useMangaStore = defineStore('manga', {
         const covers = (Array.isArray(cov) ? cov : []).filter(coverLangOk)
         const apiVolCount = volumes.filter(v => v.chapters && v.chapters.length).length
         const feedFallback = volumes.some(v => v.feedFallback)
-        if (apiVolCount === 0 || feedFallback) {
+        if (id && (apiVolCount === 0 || feedFallback)) {
           try { const s = await api.get(`/api/mangadex/scrape_volumes/${id}`); if (Array.isArray(s) && s.length && !s.error) volumes = s } catch (_) {}
         }
         const known = new Set(volumes.map(v => v.volume))
         for (const v of [...new Set(covers.map(c => c.volume).filter(x => x && x !== 'none'))])
           if (!known.has(v)) volumes.push({ volume: v, label: `Tomo ${v}`, chapters: null, count: 0, noChapterData: true })
         volumes.sort((a, b) => { const na = parseFloat(a.volume), nb = parseFloat(b.volume); if (!isNaN(na) && !isNaN(nb)) return na - nb; return isNaN(na) ? 1 : -1 })
-        this.mdex.volumes = volumes
-      } catch (_) {}
-      finally { this.mdex.volumesLoading = false }
+        if (!active()) return
+        state.volumes = volumes
+        const result = await evidence
+        if (!active()) return
+        if (result.error || !Array.isArray(result.data?.volumes) || !result.data?.source) {
+          state.evidenceStatus = 'error'
+          state.evidenceError = 'No se pudo consultar MangaUpdates. Se conservan los datos de MangaDex; pulsa Recargar para reintentar.'
+        } else {
+          state.evidenceSource = result.data.source
+          state.evidenceStatus = result.data.source.status
+          state.volumes = mergeVolumeEvidence(volumes, result.data.volumes)
+        }
+      } catch (_) {
+        if (active()) { state.evidenceStatus = 'error'; state.evidenceError = 'No se pudieron cargar los datos de tomos. Reintenta.' }
+      }
+      finally { if (active()) state.volumesLoading = false }
     },
     // Mapeo PURO volumen→capítulos locales (sin toasts ni efectos) — la lógica fiel de
     // applyMdexVolume, reutilizable tanto por el clic de un tomo como por el lote "todos".
@@ -2354,6 +2548,10 @@ export const useMangaStore = defineStore('manga', {
       const localChaps = this.chapters
         .map(g => ({ norm: String(g.chapter), num: parseFloat(g.chapter) }))
         .filter(g => !isNaN(g.num))
+      if (vol.coveragePartial) {
+        const declared = new Set((vol.chapters || []).map(Number))
+        return { selected: localChaps.filter(g => declared.has(g.num)).map(g => g.norm), total: declared.size }
+      }
       const vols = this.mdex.volumes
       let selected
       if (vol.noChapterData || !vol.chapters || !vol.chapters.length) {
@@ -2411,48 +2609,43 @@ export const useMangaStore = defineStore('manga', {
       const label = this._tomoName(vol)
       const ui = useUiStore()
       if (!selected.length) { ui.toast(`${label}: ningún capítulo en este rango`, 'warn'); return { selected: [], label } }
+      if (vol.coveragePartial || vol.conflict) {
+        ui.toast(`${selected.length} caps asociados — ${label} (${vol.conflict ? 'datos contradictorios: revisa la selección' : 'cobertura parcial, no el tomo completo'})`, 'warn')
+        return { selected, label }
+      }
       const missing = total > 0 && total > selected.length ? total - selected.length : 0
       ui.toast(missing > 0 ? `${selected.length}/${total} caps — ${label} (faltan ${missing})` : `${selected.length} caps — ${label}`, missing > 0 ? 'warn' : 'ok')
       return { selected, label }
     },
-    // Plan de "todos los tomos": para cada volumen con capítulos locales, su lista de caps y
-    // etiqueta. Sin efectos — la UI lo usa para previsualizar y exportAllVolumes para ejecutar.
-    volumePlan() {
-      // Solo capítulos realmente DESCARGADOS: el mapeo de un tomo tiene un fallback que
-      // devuelve los caps declarados aunque no sean locales (útil al clicar un tomo suelto),
-      // pero un lote automático nunca debe exportar un cap que no existe en disco.
-      const local = new Set(this.chapters.map(g => String(g.chapter)))
-      const plan = []
-      const seen = new Set()   // evita que dos tomos reclamen el mismo capítulo local
-      for (const vol of this.mdex.volumes) {
-        const label = this._tomoName(vol)
-        const { selected } = this._mapVolumeToLocal(vol)
-        const chapters = selected.filter(c => local.has(String(c)) && !seen.has(c))
-        if (!chapters.length) continue
-        chapters.forEach(c => seen.add(c))
-        plan.push({ volume: vol.volume, label, chapters })
-      }
-      return plan
+    // El selector muestra también tomos no exportables para explicar qué datos faltan.
+    volumePlan(includeUnavailable = false) {
+      const plan = buildVolumeExportPlan(this.mdex.volumes, this.chapters.map(g => String(g.chapter)), v => this._tomoName(v))
+      return includeUnavailable ? plan : plan.filter(t => t.known && t.chapters.length)
     },
     // Exporta AUTOMÁTICAMENTE un tomo por cada volumen de MangaDex (auto-organiza los caps
     // descargados según el mapa oficial). Reutiliza exportTomo (backend/Actividad ya cablean
     // el progreso). Portada por tomo si hay una en mdex.covers para ese volumen.
-    async exportAllVolumes({ format = 'cbz', quality = 92, codec = 'jpeg', downscaleHalf = false, profile = 'manual', toDrive = false, coverPerVolume = true } = {}) {
+    async exportAllVolumes({ format = 'cbz', quality = 92, codec = 'jpeg', downscaleHalf = false, profile = 'manual', toDrive = false, coverPerVolume = true, volumes = null, excludePages = this.excludedPages } = {}) {
       const ui = useUiStore()
-      const plan = this.volumePlan()
+      const chosen = volumes === null ? null : new Set(volumes.map(String))
+      const plan = this.volumePlan().filter(t => chosen === null || chosen.has(t.volume))
+      const excluded = [...excludePages]
+      const mangaId = this.current.id
       if (!plan.length) { ui.toast('No hay tomos con capítulos descargados para organizar', 'warn'); return { queued: 0 } }
       const coverByVol = {}
       for (const c of (this.mdex.covers || [])) if (c.volume && !(c.volume in coverByVol)) coverByVol[c.volume] = c
       ui.toast(`Organizando y exportando ${plan.length} tomo(s)…`, 'info')
       let queued = 0
       for (const t of plan) {
+        if (this.current?.id !== mangaId) break
         let coverB64 = ''
         if (coverPerVolume && coverByVol[t.volume]) {
           try { const d = await api.post('/api/mangadex/cover_b64', { url: coverByVol[t.volume].url }); if (d?.b64) coverB64 = d.b64 } catch (_) {}
         }
+        if (this.current?.id !== mangaId) break
         const taskId = await this.exportTomo({
           chapters: t.chapters, volumeName: t.label, format, quality, codec, downscaleHalf,
-          coverB64, profile, toDrive,
+          coverB64, profile, toDrive, excludePages: excluded,
         })
         if (taskId || toDrive) queued++
       }
@@ -2484,7 +2677,7 @@ export const useMangaStore = defineStore('manga', {
       } catch (_) {}
       finally { this.mdex.coverLoadingId = null }
     },
-    resetMdex() { this.mdex = { id: null, mdManga: null, approx: false, search: '', results: [], searching: false, volumes: [], volumesLoading: false, covers: [], coversLoading: false, coversHidden: 0, selectedCover: null, coverLoadingId: null, coverB64: '', coverUrl: '' } },
+    resetMdex() { this.mdex = { id: null, mdManga: null, approx: false, search: '', results: [], searching: false, volumes: [], volumesLoading: false, evidenceStatus: 'idle', evidenceError: '', evidenceSource: null, covers: [], coversLoading: false, coversHidden: 0, selectedCover: null, coverLoadingId: null, coverB64: '', coverUrl: '' } },
 
     /* ── Reader ─────────────────────────────────────────────────────────── */
     _resetView() { this.zoom = 1.0; this.panX = 0; this.panY = 0; this.compareMode = false; this.barsHidden = false; this.scanCompareMode = false; this.comparePages2 = []; this.compareLabels = null },
@@ -2558,13 +2751,23 @@ export const useMangaStore = defineStore('manga', {
       const pf = this._nextPrefetch
       if (pf && pf.pages && String(pf.title) === String(title) && String(pf.chapter) === String(chapter) && pf.source === source)
         return pf.pages   // ya prefetcheado
-      try {
-        const d = await api.post('/api/reader/read_chapter', { title, chapter, source })
-        // ¿Sigue siendo el vecino esperado? (el usuario pudo saltar mientras cargaba.)
-        if (this.reader?.title !== title || this.chapterListAsc[this.chapterIndex + 1]?.chapter !== chapter) return null
-        this._nextPrefetch = { title, chapter, source, pages: d.pages || [], resolvedSource: d.source }
-        return this._nextPrefetch.pages
-      } catch (_) { return null }
+      const key = JSON.stringify([title, chapter, source])
+      const active = nextChapterFlights.get(this)
+      if (active?.key === key) return active.promise
+      const entry = { key, promise: null }
+      nextChapterFlights.set(this, entry)
+      entry.promise = (async () => {
+        try {
+          const d = await api.post('/api/reader/read_chapter', { title, chapter, source })
+          if (this.reader?.kind !== 'manga' || this.reader.title !== title
+              || this.chapterListAsc[this.chapterIndex + 1]?.chapter !== chapter
+              || (this.upscaled[chapter] ? 'upscaled' : 'auto') !== source) return null
+          this._nextPrefetch = { title, chapter, source, pages: d.pages || [], resolvedSource: d.source }
+          return this._nextPrefetch.pages
+        } catch (_) { return null }
+        finally { if (nextChapterFlights.get(this) === entry) nextChapterFlights.delete(this) }
+      })()
+      return entry.promise
     },
     /* ── Escalado a color (APISR) — gestionado desde el MangaModal, fuera del lector ──
        Auto (todo el manga) o por capítulo con SELECTOR de páginas. El detector de
@@ -2577,6 +2780,8 @@ export const useMangaStore = defineStore('manga', {
     },
     // Modelo a color efectivo: el elegido por el usuario si sigue siendo válido, si no el primero.
     _effectiveColorModel() {
+      const profiles = useMangaUpscaleProfileStore()
+      if (profiles.title === this.current?.id && profiles.profile) return profiles.profile.color_model || undefined
       const keys = Object.keys(this.modelsColor || {}).filter(k => this.modelsColor[k])
       if (this.colorModel && keys.includes(this.colorModel)) return this.colorModel
       return keys[0] || undefined
@@ -2590,15 +2795,18 @@ export const useMangaStore = defineStore('manga', {
     async upscaleColorAuto(chapter = null) {
       const ui = useUiStore(); const title = this.current?.id
       if (!title) return
-      try { this._colorResult(await api.post('/api/upscale/upscale_color', { title, chapter, model: this._effectiveColorModel() }), ui) }
+      try { this._colorResult(await api.post('/api/upscale/upscale_color', { title, chapter, model: this._effectiveColorModel(), eco: this.eco }), ui) }
       catch (_) { ui.toast('No se pudo iniciar el escalado a color', 'error') }
     },
     // Capítulos con marcador de "color hecho" (para ocultar el botón, como el 4K).
     async loadColorStatus() {
       const title = this.current?.id
       if (!title) { this.colorDone = {}; return }
+      const current = this.current
+      if (!current) return
       try {
         const d = await api.get(`/api/upscale/color_status?title=${encodeURIComponent(title)}`)
+        if (this.current !== current) return
         this.colorDone = Object.fromEntries((d.done || []).map(ch => [String(ch), true]))
       } catch (_) {}
     },
@@ -2660,11 +2868,11 @@ export const useMangaStore = defineStore('manga', {
             .map(c => ({ chapter: c.chapter, pages: c.pages.filter(p => p.sel).map(p => p.name) }))
             .filter(s => s.pages.length)
           if (!title || !selections.length) { ui.toast('Marca al menos una página', 'info'); return }
-          d = await api.post('/api/upscale/upscale_pages_multi', { title, model, selections })
+          d = await api.post('/api/upscale/upscale_pages_multi', { title, model, selections, eco: this.eco })
         } else {
           const sel = pages.filter(p => p.sel).map(p => p.name)
           if (!title || chapter == null || !sel.length) { ui.toast('Marca al menos una página', 'info'); return }
-          d = await api.post('/api/upscale/upscale_pages', { title, chapter, pages: sel, model })
+          d = await api.post('/api/upscale/upscale_pages', { title, chapter, pages: sel, model, eco: this.eco })
         }
         this._colorResult(d, ui)
         if (d.status === 'started' || d.status === 'already_running') this.closeColorPicker()
@@ -2838,10 +3046,8 @@ export const useMangaStore = defineStore('manga', {
       try { const ui = useUiStore(); if (ui.fullscreen) ui.setFullscreen(false) } catch {}
       this.reader = null; this.pages = []; this._resetView()
     },
-    /* Salir del lector DESDE LA UI (botón, Esc). Retrocede en el historial en lugar de mutar, así
-       "adelante" reabre el capítulo. `closeReader` se queda como cierre puro: lo llama el propio
-       atrás/adelante, y si se llamase a sí mismo por aquí sería un bucle. */
-    exitReader() { useUiStore().back(() => this.closeReader()) },
+    // Cerrar no recorre los capítulos visitados; el historial general sigue independiente.
+    exitReader() { this.closeReader(); useUiStore().pushNav() },
 
     setPage(i) {
       if (i < 0 || i >= this.pages.length) return
@@ -3028,6 +3234,23 @@ export const useMangaStore = defineStore('manga', {
           localStorage.setItem('manga-progress-v1', JSON.stringify(merged))
         }
       } catch (_) { /* sin backend: la copia local sigue mandando */ }
+    },
+    async _refreshProgress() {
+      const snapshot = JSON.stringify(this.progress)
+      try {
+        const remoto = await api.get('/api/reader/progress')
+        if (!remoto || typeof remoto !== 'object' || Array.isArray(remoto)) return
+        const antes = JSON.parse(snapshot)
+        for (const [titulo, entrada] of Object.entries(remoto)) {
+          if (!entrada || typeof entrada !== 'object' || Array.isArray(entrada)) continue
+          const local = this.progress[titulo]
+          // No aplicar una respuesta sobre una lectura que avanzó mientras esperaba la red.
+          if (JSON.stringify(local) !== JSON.stringify(antes[titulo])) continue
+          if ((local?.ts || 0) > (entrada.ts || 0)) continue
+          this.progress[titulo] = entrada
+        }
+        localStorage.setItem('manga-progress-v1', JSON.stringify(this.progress))
+      } catch (_) { /* sin red: el progreso local permanece intacto */ }
     },
     /** Un borrado es una INTENCIÓN, no una ausencia: hay que declararlo o la fusión (que une
      *  los leídos) lo resucitaría en la siguiente sincronización. */

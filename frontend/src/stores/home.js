@@ -17,13 +17,16 @@
  * novelas en MILISEGUNDOS de Date.now()). Mezclarlas sin normalizar ponía siempre el manga
  * primero por un factor de 1000, así que todo se normaliza a segundos en `_secs`.
  */
+import { remainingPlayback } from '@/lib/format'
 import { defineStore } from 'pinia'
 import { useAnimeStore } from './anime'
 import { useMangaStore } from './manga'
+import { heroArtFor } from '@/lib/animeHeroArt'
 import { useMediaStore } from './media'
 import { useNovelsStore } from './novels'
 import { useUiStore } from './ui'
 import { api } from '@/lib/api'
+import { unreadMangaUpdates } from '@/lib/mangaReadingUpdates'
 
 /* Cuánto silencio convierte «lo estoy leyendo» en «lo dejé a medias». Tres semanas: por debajo
  * aún es algo que ibas a retomar esta semana, y el riel de abandonadas se llenaba de ruido.
@@ -49,6 +52,9 @@ export function _hace(secs) {
   return meses === 1 ? 'hace un mes' : `hace ${meses} meses`
 }
 
+const homeLoads = new WeakMap()
+const visibleLoads = new WeakMap()
+
 export const useHomeStore = defineStore('home', {
   state: () => ({
     // Índice del hero que se está mostrando (el carrusel rota solo).
@@ -71,7 +77,7 @@ export const useHomeStore = defineStore('home', {
      * Cada riel se carga por su cuenta y guarda su propio error. Es la regla de la casa
      * («falló» ≠ «no había») aplicada a una portada: un riel que revienta enseña ErrorState,
      * no desaparece fingiendo que no tenías capítulos nuevos. */
-    novedades: [],            // /api/mangadex/updates
+    novedades: [],            // /api/md_updates/home: catálogo disponible + seguimiento por lectura
     novedadesError: '',
     novedadesCargando: false,
 
@@ -83,21 +89,21 @@ export const useHomeStore = defineStore('home', {
   getters: {
     /** Anime empezado, en la forma común. */
     _deAnime() {
-      return useAnimeStore().continueWatching.map(({ anime, ep }) => ({
+      const store = useAnimeStore()
+      return store.continueWatching.map(({ anime, ep }) => ({
         key: `anime:${anime.id}`,
         kind: 'anime',
         title: anime.title,
         // El arte ancho es lo que permite que esto sea un hero y no una ficha.
-        art: anime.banner || anime.cover_xl || anime.cover || '',
+        ...heroArtFor(store.heroArtwork, anime),
         poster: anime.cover_xl || anime.cover || '',
-        logo: anime.logo || '',
         label: `Episodio ${ep.num}`,
         meta: anime.total_episodes ? `${ep.num} de ${anime.total_episodes}` : '',
         genres: anime.genres || [],
         synopsis: anime.synopsis || '',
         // `resume_pos`/`duration` en segundos → % de ese episodio.
         pct: ep.duration ? Math.min(100, Math.round((ep.resume_pos || 0) / ep.duration * 100)) : 0,
-        restante: ep.duration && ep.resume_pos ? Math.round((ep.duration - ep.resume_pos) / 60) : 0,
+        restante: remainingPlayback(ep.duration, ep.resume_pos),
         ts: _secs(anime.last_watched_at),
         raw: { anime, ep },
       }))
@@ -127,21 +133,26 @@ export const useHomeStore = defineStore('home', {
     },
 
     _deCine() {
-      return (useMediaStore().continueItems || []).map(it => ({
-        key: it.kind === 'movie' ? `cine:mv:${it.movie_id}` : `cine:${it.series_id}:${it.episode_id}`,
-        kind: 'cine',
-        title: it.title,
-        art: it.still || it.banner || '',
-        poster: it.poster || '',
-        // Una película no tiene temporada ni episodio; forzarla a «T undefined · E undefined» era
-        // lo que pasaba al empezar a mezclarlas en el mismo riel.
-        label: it.kind === 'movie' ? 'Película' : `T${it.season} · E${it.num}`,
-        meta: it.episode_title || '',
-        pct: it.duration ? Math.min(100, Math.round((it.pos || 0) / it.duration * 100)) : 0,
-        restante: it.duration && it.pos ? Math.round((it.duration - it.pos) / 60) : 0,
-        ts: _secs(it.at),
-        raw: it,
-      }))
+      const media = useMediaStore()
+      return (media.continueItems || []).map(it => {
+        const art = media.artwork?.[it.kind === 'movie' ? `movie:${it.movie_id}` : `series:${it.series_id}`]
+        return {
+          key: it.kind === 'movie' ? `cine:mv:${it.movie_id}` : `cine:${it.series_id}:${it.episode_id}`,
+          kind: 'cine',
+          title: it.title,
+          art: art?.banner || it.banner || it.still || '',
+          poster: art?.poster || it.poster || '',
+          logo: art?.logo || it.logo || '',
+          // Una película no tiene temporada ni episodio; forzarla a «T undefined · E undefined» era
+          // lo que pasaba al empezar a mezclarlas en el mismo riel.
+          label: it.kind === 'movie' ? 'Película' : `T${it.season} · E${it.num}`,
+          meta: it.episode_title || '',
+          pct: it.duration ? Math.min(100, Math.round((it.pos || 0) / it.duration * 100)) : 0,
+          restante: remainingPlayback(it.duration, it.pos),
+          ts: _secs(it.at),
+          raw: it,
+        }
+      })
     },
 
     _deNovelas() {
@@ -223,26 +234,31 @@ export const useHomeStore = defineStore('home', {
       return out.sort((a, b) => b.ts - a.ts).slice(0, 12)
     },
 
-    /** Capítulos nuevos en obras que ya tienes empezadas (`/api/mangadex/updates`). */
+    /** Novedades y atrasados sin leer en obras avanzadas o seguidas al día. */
     capitulosNuevos() {
       const visibles = this._mangaVisible
       if (!visibles) return []          // mismo filtro de privacidad que `_deManga`
+      const manga = useMangaStore()
       return (this.novedades || [])
         .filter(u => visibles.has(u.title))
-        .map(u => ({
-          key: `nuevo:${u.manga_id}`,
-          kind: 'manga',
-          title: u.title,
-          art: '',
-          poster: u.cover || `/api/library/thumb/${encodeURIComponent(u.title)}`,
-          label: u.new_count === 1 ? `Cap. ${u.new_chapters[0]}` : `+${u.new_count}`,
-          meta: u.new_count === 1
-            ? `1 capítulo nuevo`
-            : `caps. ${u.new_chapters[0]} – ${u.new_chapters[u.new_chapters.length - 1]}`,
-          pct: 0,
-          ts: 0,
-          raw: { title: u.title, ...u },
-        }))
+        .map(u => {
+          const unread = unreadMangaUpdates(u, manga.progress[u.title])
+          if (!unread.length) return null
+          return {
+            key: `nuevo:${u.title}`,
+            kind: 'manga',
+            title: u.title,
+            art: '',
+            poster: u.cover || `/api/library/thumb/${encodeURIComponent(u.title)}`,
+            label: unread.length === 1 ? `Cap. ${unread[0]}` : `+${unread.length}`,
+            meta: unread.length === 1 ? 'Nuevo capítulo · sin leer'
+              : `${unread.length} capítulos sin leer · del ${unread[0]} al ${unread.at(-1)}`,
+            pct: 0,
+            ts: 0,
+            raw: { ...u, new_chapters: unread, new_count: unread.length },
+          }
+        })
+        .filter(Boolean)
         .slice(0, 16)
     },
 
@@ -251,17 +267,17 @@ export const useHomeStore = defineStore('home', {
      * un espejo roto, y además hacía que la segunda no apareciera nunca (lo cazó el test: con
      * pocas obras en curso, `continueAll` se las llevaba todas).
      *
-     * Si no has tocado NADA en tres semanas, «Continuar» queda vacío y sólo se pinta el riel de
-     * abandonadas. Es lo correcto: no estás continuando nada, estás volviendo. */
+     * Anime mantiene todos los iniciados en «Continuar»; los demás dominios conservan
+     * el corte temporal y nunca se duplican entre ambas filas. */
     continuarReciente() {
       const ahora = Math.floor(Date.now() / 1000)
-      return this.continueAll.filter(it => ahora - it.ts <= OLVIDO_SECS)
+      return this.continueAll.filter(it => it.kind === 'anime' || ahora - it.ts <= OLVIDO_SECS)
     },
 
     dejadoAMedias() {
       const ahora = Math.floor(Date.now() / 1000)
       return [...this._deAnime, ...this._deManga, ...this._deCine, ...this._deNovelas]
-        .filter(it => it.title && it.ts && ahora - it.ts > OLVIDO_SECS)
+        .filter(it => it.kind !== 'anime' && it.title && it.ts && ahora - it.ts > OLVIDO_SECS)
         .sort((a, b) => b.ts - a.ts)      // lo más reciente primero: es lo más fácil de retomar
         .slice(0, 12)
         .map(it => ({ ...it, key: `medias:${it.key}` }))
@@ -270,6 +286,7 @@ export const useHomeStore = defineStore('home', {
     /** ¿Hay algo que enseñar? Distinto de «aún cargando» — ver `loading`. */
     isEmpty() {
       return !this._loading && this.continueAll.length === 0
+        && this.capitulosNuevos.length === 0 && this.emitidoHoy.length === 0
     },
     loading: (s) => s._loading,
   },
@@ -280,7 +297,21 @@ export const useHomeStore = defineStore('home', {
      * Se aterriza aquí, así que normalmente NINGÚN store está cargado. Van en paralelo y cada
      * uno pinta en cuanto llega: `media.init()` habla con Sonarr y puede tardar o fallar, y la
      * fila no debe esperarlo. Un fallo de Sonarr deja la sección de cine vacía, no la Portada. */
-    async init() {
+    init() {
+      const hidden = useUiStore().hiddenModeActive
+      const active = homeLoads.get(this)
+      if (active?.hidden === hidden) return active.promise
+      const entry = { hidden, promise: null }
+      homeLoads.set(this, entry)
+      entry.promise = this._loadHome(() => homeLoads.get(this) === entry && hidden === useUiStore().hiddenModeActive)
+        .finally(() => {
+          if (homeLoads.get(this) !== entry) return
+          homeLoads.delete(this)
+          this._loading = false
+        })
+      return entry.promise
+    },
+    async _loadHome(current) {
       this._loading = true
       this.loadError = ''
       const anime = useAnimeStore(), media = useMediaStore(), novels = useNovelsStore()
@@ -296,12 +327,13 @@ export const useHomeStore = defineStore('home', {
         this._cargarMangaVisible(),
         // Los rieles nuevos entran en la MISMA tanda paralela: ninguno bloquea a los demás, y
         // el hero + «Continuar» siguen pintando en el primer frame con lo que ya hay en memoria.
-        Object.keys(anime.airing || {}).length ? null : anime.loadAiring?.(),
+        anime.loadAiring?.(),
         this.cargarNovedades(),
       ].filter(Boolean)
       // `allSettled`, no `all`: que Sonarr esté caído no puede tumbar la vista entera. Cada
       // dominio pinta cuando llega; manga y novelas ya están (localStorage) desde el primer frame.
       await Promise.allSettled(tareas)
+      if (!current()) return
       if (!this.continueAll.length) {
         this.loadError = [
           animeNeedsLoad ? anime.loadError : '',
@@ -309,33 +341,46 @@ export const useHomeStore = defineStore('home', {
           this.mangaError,
         ].find(Boolean) || ''
       }
-      this._loading = false
     },
 
     /* Qué obras de manga puede ver el modo de biblioteca ACTIVO. Ver `_mangaVisible`.
      * Si la petición falla no se asume "todas visibles": se deja `null`, o sea sin manga en la
      * fila. Es la aplicación de «falló ≠ no había» al lado que no puede equivocarse. */
-    async _cargarMangaVisible() {
+    _cargarMangaVisible() {
+      // Inicio y el buscador pueden pedir la misma biblioteca durante el primer render.
+      const hidden = useUiStore().hiddenModeActive
+      const active = visibleLoads.get(this)
+      if (active?.hidden === hidden) return active.promise
+      const entry = { hidden }
+      visibleLoads.set(this, entry)
+      const current = () => visibleLoads.get(this) === entry && hidden === useUiStore().hiddenModeActive
       this.mangaError = ''
-      try {
-        const obras = (await api.get('/api/library')) || []
-        this._mangaVisible = new Set(obras.map(o => o.name || o.id).filter(Boolean))
-      } catch (e) {
+      entry.promise = api.get('/api/library/overview').then(obras => {
+        if (current()) this._mangaVisible = new Set((obras || []).map(o => o.name || o.id).filter(Boolean))
+      }).catch(e => {
+        if (!current()) return
         this._mangaVisible = null
         this.mangaError = e?.body || e?.message || 'No se pudo cargar la biblioteca de manga.'
-      }
+      }).finally(() => {
+        if (visibleLoads.get(this) === entry) visibleLoads.delete(this)
+      })
+      return entry.promise
     },
 
-    /* Capítulos nuevos. El endpoint consulta MangaDex obra por obra (caché de 10 min en el
-     * backend), así que puede tardar: por eso va aparte y la portada no lo espera.
+    /* Catálogos de obras con lecturas, cacheados 10 min. No se comparan descargas con novedades.
      * Un fallo se GUARDA — no se convierte en «no hay novedades», que es la mentira más fácil
      * de contar aquí. */
     async cargarNovedades() {
+      if (this.novedadesCargando) return
+      const hidden = useUiStore().hiddenModeActive
       this.novedadesCargando = true
       this.novedadesError = ''
       try {
-        const d = await api.get('/api/mangadex/updates')
-        this.novedades = Array.isArray(d) ? d : []
+        const d = await api.get('/api/md_updates/home')
+        if (hidden !== useUiStore().hiddenModeActive) return
+        if (!Array.isArray(d?.items)) throw new Error('Respuesta no válida al consultar capítulos nuevos')
+        this.novedades = d.items
+        if (d.errors) this.novedadesError = `No se pudieron comprobar ${d.errors} manga(s). Se muestran los resultados de las demás obras.`
       } catch (e) {
         this.novedadesError = e?.message || 'No se pudieron consultar los capítulos nuevos'
       } finally {
@@ -399,7 +444,7 @@ export const useHomeStore = defineStore('home', {
       if (item.kind === 'anime') {
         ui.goto('anime', { push: false }); useAnimeStore().openDetail(item.raw.anime)
       } else if (item.kind === 'manga') {
-        useMangaStore().open({ id: item.raw.title, name: item.raw.title })
+        useMangaStore().open({ id: item.raw.title, name: item.raw.title, cover: item.poster })
       } else if (item.kind === 'cine') {
         const media = useMediaStore()
         // Hay que pasar el ítem REAL de la biblioteca, no uno reconstruido a mano: la ficha lee

@@ -227,7 +227,7 @@ export const useNovelsStore = defineStore('novels', {
         this.chapterHtml = r.html || ''
         this.chapterWords = r.words || 0
         this.chapterMinutes = r.minutes || 0
-        this.reader = { ...this.reader, chapterIndex: index, chapterName: ch.name || `Capítulo ${index + 1}` }
+        this.reader = { ...this.reader, chapterIndex: index, chapterName: ch.name || `Capítulo ${index + 1}`, read: false, readSaving: false }
         this.chapterErrorIndex = null
         this.saveProgress(scroll)
       } catch (e) {
@@ -238,6 +238,21 @@ export const useNovelsStore = defineStore('novels', {
     },
 
     /** Progreso = capítulo + posición dentro de él (el texto no tiene "páginas"). */
+    async markChapterRead() {
+      const reader = this.reader
+      if (!reader || reader.chapterIndex < 0 || reader.read || reader.readSaving || this.chapterLoading || this.chapterError) return
+      reader.readSaving = true
+      try {
+        await api.post('/api/history/novel', {
+          id: reader.novelId, title: reader.title, pluginId: reader.pluginId,
+          path: this.novel?.path, chapterIndex: reader.chapterIndex, chapterName: reader.chapterName,
+          cover: this.detail?.cover || this.novel?.cover || '',
+        })
+        if (this.reader === reader) reader.read = true
+      } catch (e) { useUiStore().toast(e?.message || 'No se pudo guardar la lectura', 'error') }
+      finally { reader.readSaving = false }
+    },
+
     saveProgress(scroll = 0) {
       if (!this.reader) return
       this.progress = {

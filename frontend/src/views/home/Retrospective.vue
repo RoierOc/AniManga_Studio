@@ -33,16 +33,21 @@ const cargando = ref(true)
 const error = ref('')
 const pagina = ref(0)
 
+let revision = 0
 async function cargar() {
+  const current = ++revision
   cargando.value = true; error.value = ''
   try {
-    data.value = await api.get(`/api/retrospective?periodo=${periodo.value}`)
+    const result = await api.get(`/api/retrospective?periodo=${periodo.value}`)
+    if (current !== revision) return
+    data.value = result
     pagina.value = 0
   } catch (e) {
+    if (current !== revision) return
     error.value = e?.message || 'No se pudo calcular tu resumen.'
     data.value = null
   } finally {
-    cargando.value = false
+    if (current === revision) cargando.value = false
   }
 }
 

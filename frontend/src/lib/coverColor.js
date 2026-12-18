@@ -10,28 +10,26 @@
 
 const _cache = new Map()   // url → {r,g,b} | null
 
+const pending = new Map()
+function remember(url, color) {
+  if (_cache.size >= 256 && !_cache.has(url)) _cache.delete(_cache.keys().next().value)
+  _cache.set(url, color)
+  return color
+}
+
 export function coverRGB(url) {
   if (!url) return Promise.resolve(null)
   if (_cache.has(url)) return Promise.resolve(_cache.get(url))
-  return new Promise((resolve) => {
+  if (pending.has(url)) return pending.get(url)
+  const request = new Promise((resolve) => {
     const img = new Image()
     img.crossOrigin = 'anonymous'
-    const done = (v) => { _cache.set(url, v); resolve(v) }
-    img.onload = () => {
-      try {
-        const n = 12
-        const cv = document.createElement('canvas'); cv.width = cv.height = n
-        const ctx = cv.getContext('2d', { willReadFrequently: true })
-        ctx.drawImage(img, 0, 0, n, n)
-        const d = ctx.getImageData(0, 0, n, n).data
-        let r = 0, g = 0, b = 0, m = 0
-        for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; m++ }
-        done({ r: (r / m) | 0, g: (g / m) | 0, b: (b / m) | 0 })
-      } catch (_) { done(null) }
-    }
-    img.onerror = () => done(null)
+    img.onload = () => resolve(imageRGB(url, img))
+    img.onerror = () => resolve(_cache.get(url) || remember(url, null))
     img.src = url
-  })
+  }).finally(() => pending.delete(url))
+  pending.set(url, request)
+  return request
 }
 
 /* Realza un poco la saturación del color promedio (que tiende al gris) para que los
@@ -43,3 +41,20 @@ export function vivid({ r, g, b }, boost = 1.35) {
 }
 
 export function rgbaCss({ r, g, b }, a = 1) { return `rgba(${r}, ${g}, ${b}, ${a})` }
+
+export function imageRGB(url, img) {
+  return _cache.get(url) || remember(url, sample(img))
+}
+
+function sample(img) {
+  try {
+    const n = 12
+    const cv = document.createElement('canvas'); cv.width = cv.height = n
+    const ctx = cv.getContext('2d', { willReadFrequently: true })
+    ctx.drawImage(img, 0, 0, n, n)
+    const d = ctx.getImageData(0, 0, n, n).data
+    let r = 0, g = 0, b = 0, m = 0
+    for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; m++ }
+    return { r: (r / m) | 0, g: (g / m) | 0, b: (b / m) | 0 }
+  } catch (_) { return null }
+}

@@ -15,7 +15,7 @@ import { api } from '@/lib/api'
 import { useUiStore } from '@/stores/ui'
 import { useAnimeStore } from '@/stores/anime'
 import { useTagsStore } from '@/stores/tags'
-import { formatBytes, mediaStatusLabel } from '@/lib/format'
+import { mediaStatusLabel } from '@/lib/format'
 import { imgProxy } from '@/lib/img'
 import { vtGo } from '@/lib/vt'
 
@@ -32,8 +32,10 @@ export const useMediaStore = defineStore('media', {
     _searchReqId: 0,     // anti-carrera al buscar mientras se escribe
     _searchTimer: 0,
 
+    _libraryWriteVersion: 0,
     detail: null,        // serie/película abierta
     picker: null,        // selector de torrent abierto (ver ReleasePicker)
+    _pickerReqId: 0,
     continueItems: [],
     // Progreso EN VIVO por clave (`series:<id>:<epId>` | `movie:<id>`), escrito por el
     // reproductor mientras reproduce. Pisa lo que trajo Sonarr hasta la siguiente recarga.
@@ -43,6 +45,8 @@ export const useMediaStore = defineStore('media', {
     filter: 'all',       // all | series | movies | missing
     sort: 'recent',      // recent | title | progress
     search: '',
+    libraryKind: 'all',
+    libraryGenre: '',
 
     // alta
     results: null,       // null = sin buscar; [] = buscado y vacío
@@ -61,13 +65,17 @@ export const useMediaStore = defineStore('media', {
     discoverTotalPages: 1,
     discoverLoadingMore: false,
     discoverGenre: '',        // id de género TMDB, '' = todos
+    discoverYear: '',
+    discoverScore: 0,
+    _discoverReqId: 0,
     genres: { series: [], movie: [] },
 
     // agenda / cola / historial — las tres pestañas que Cine no tenía
     agenda: [], agendaErrors: {}, agendaLoading: false, agendaError: '', agendaLoaded: false,
-    queue: [], queueErrors: {}, queueLoading: false, queueError: '',
+    queue: [], queueErrors: {}, queueLoading: false, queueRefreshPending: false, queueError: '',
     watched: [], grabs: [], historyLoading: false, historyError: '', historyLoaded: false,
 
+    artwork: {},
     artLoaded: false,     // arte de TMDB ya aplicado sobre lo que dieron Sonarr/Radarr
 
     // «Para ti» (TMDB sobre tu biblioteca)
@@ -101,9 +109,17 @@ export const useMediaStore = defineStore('media', {
        «Viendo» gana, porque es lo que estás haciendo AHORA. */
     watchState(s) {
       const st = {}
+      const summarized = new Set()
+      for (const item of this.all) {
+        if (item.watched_count == null) continue
+        const key = `${item.kind}:${item.id}`
+        summarized.add(key)
+        if (item.watched_count || item.in_progress) st[key] = item.total > 0 && item.watched_count >= item.total ? 'seen' : 'watching'
+      }
       for (const w of s.watched) {
         if (!w.watched) continue
-        st[w.kind === 'movie' ? `movie:${w.movie_id}` : `series:${w.series_id}`] = 'seen'
+        const key = w.kind === 'movie' ? `movie:${w.movie_id}` : `series:${w.series_id}`
+        if (!summarized.has(key)) st[key] = 'seen'
       }
       for (const c of s.continueItems) {
         st[c.kind === 'movie' ? `movie:${c.movie_id}` : `series:${c.series_id}`] = 'watching'
@@ -125,9 +141,11 @@ export const useMediaStore = defineStore('media', {
 
     items(s) {
       let list = this.all
+      if (s.libraryKind !== 'all') list = list.filter(x => x.kind === s.libraryKind)
+      if (s.libraryGenre) list = conGenero(list, s.libraryGenre)
       if (generoActivo(s.filter)) list = conGenero(list, generoActivo(s.filter))
-      else if (s.filter === 'series') list = s.series
-      else if (s.filter === 'movies') list = s.movies
+      else if (s.filter === 'series') list = list.filter(x => x.kind === 'series')
+      else if (s.filter === 'movies') list = list.filter(x => x.kind === 'movie')
       else if (s.filter === 'missing') list = list.filter(x => x.have < x.total)
       else if (s.filter.startsWith('tag:')) {
         const t = s.filter.slice(4)
@@ -149,23 +167,31 @@ export const useMediaStore = defineStore('media', {
       return [...list].sort((a, b) => {
         if (s.sort === 'title') return (a.title || '').localeCompare(b.title || '')
         if (s.sort === 'progress') {
+          return (b.watched_count || 0) / (b.total || 1) - (a.watched_count || 0) / (a.total || 1)
+        }
+        if (s.sort === 'available') {
           return (b.have / (b.total || 1)) - (a.have / (a.total || 1))
         }
+        if (s.sort === 'watched') return (b.last_watched_at || 0) - (a.last_watched_at || 0)
+        if (s.sort === 'year') return (b.year || 0) - (a.year || 0)
+        if (a.added_at || b.added_at) return (Date.parse(b.added_at) || 0) - (Date.parse(a.added_at) || 0)
         return (b.id || 0) - (a.id || 0)   // el id de Sonarr crece: id mayor = añadido después
       })
     },
 
     counts(s) {
       const est = this.watchState
-      const conEstado = (v) => this.all.filter(x => est[`${x.kind}:${x.id}`] === v).length
+      let scope = this.all.filter(x => s.libraryKind === 'all' || x.kind === s.libraryKind)
+      if (s.libraryGenre) scope = conGenero(scope, s.libraryGenre)
+      const conEstado = (v) => scope.filter(x => est[`${x.kind}:${x.id}`] === v).length
       return {
-        all: s.series.length + s.movies.length,
-        series: s.series.length,
-        movies: s.movies.length,
-        missing: this.all.filter(x => x.have < x.total).length,
+        all: scope.length,
+        series: scope.filter(x => x.kind === 'series').length,
+        movies: scope.filter(x => x.kind === 'movie').length,
+        missing: scope.filter(x => x.have < x.total).length,
         watching: conEstado('watching'),
         seen: conEstado('seen'),
-        unseen: this.all.filter(x => x.have > 0 && !est[`${x.kind}:${x.id}`]).length,
+        unseen: scope.filter(x => x.have > 0 && !est[`${x.kind}:${x.id}`]).length,
       }
     },
 
@@ -189,19 +215,19 @@ export const useMediaStore = defineStore('media', {
       }
     },
 
-    // Destacados del hero: lo que tiene arte ancho, priorizando lo que estás viendo.
-    heroItems(s) {
-      // Por id de serie, para poder colgar del hero el episodio EXACTO por el que vas. El hero
-      // decía «SIGUE VIENDO» y no llevaba ni episodio, ni barra, ni forma de reanudar: su botón
-      // abría la ficha. El dato estaba aquí al lado, sólo que no se pasaba.
-      const enCurso = new Map(s.continueItems.filter(c => c.kind !== 'movie').map(c => [c.series_id, c]))
+    continueByWork: s => new Map(s.continueItems.map(c => [
+      c.kind === 'movie' ? `movie:${c.movie_id}` : `series:${c.series_id}`, c,
+    ])),
+
+    heroItems() {
+      const enCurso = this.continueByWork
+      const key = x => `${x.kind}:${x.id}`
       const withArt = this.all.filter(x => x.banner)
-      const pick = [
-        ...withArt.filter(x => x.kind === 'series' && enCurso.has(x.id)),
-        ...withArt.filter(x => !(x.kind === 'series' && enCurso.has(x.id))),
-      ].slice(0, 5)
+      const byId = new Map(withArt.map(x => [key(x), x]))
+      const active = [...enCurso.keys()].map(k => byId.get(k)).filter(Boolean)
+      const pick = [...active, ...withArt.filter(x => !enCurso.has(key(x)))].slice(0, Math.max(5, active.length))
       return pick.map(x => {
-        const cont = x.kind === 'series' ? enCurso.get(x.id) : null
+        const cont = enCurso.get(key(x))
         return {
           id: `${x.kind}:${x.id}`,
           raw: x,
@@ -222,8 +248,8 @@ export const useMediaStore = defineStore('media', {
             return [
               // Si vas por un episodio concreto, ESO es lo que quieres leer primero; el recuento
               // de la biblioteca pasa a segundo plano.
-              cont ? `T${cont.season} · Episodio ${cont.num}` : '',
-              completa ? (x.kind === 'movie' ? 'Película' : '') : `${x.have} de ${x.total} episodios`,
+              cont && x.kind === 'series' ? `T${cont.season} · Episodio ${cont.num}` : '',
+              x.kind === 'movie' ? 'Película' : completa ? '' : `${x.have} de ${x.total} episodios`,
               x.year ? String(x.year) : '',
               est,
             ].filter(Boolean)
@@ -256,6 +282,7 @@ export const useMediaStore = defineStore('media', {
         const d = await api.get('/api/media/art')
         const art = d.art || {}
         if (!Object.keys(art).length) return
+        this.artwork = art
         const aplicar = (x) => Object.assign(x, art[`${x.kind}:${x.id}`] || {})
         this.series.forEach(aplicar)
         this.movies.forEach(aplicar)
@@ -277,6 +304,10 @@ export const useMediaStore = defineStore('media', {
     },
 
     async loadQueue() {
+      if (this.queueLoading) {
+        this.queueRefreshPending = true
+        return
+      }
       this.queueLoading = true
       try {
         const d = await api.get('/api/media/queue')
@@ -285,13 +316,20 @@ export const useMediaStore = defineStore('media', {
         this.queueError = ''
       } catch (e) {
         this.queueError = e?.body || e?.message || 'No se pudo leer la cola.'
-      } finally { this.queueLoading = false }
+      } finally {
+        this.queueLoading = false
+        if (this.queueRefreshPending) {
+          this.queueRefreshPending = false
+          await this.loadQueue()
+        }
+      }
     },
 
     async cancelQueue(item, { blocklist = false } = {}) {
       const ui = useUiStore()
       try {
-        await api.post('/api/media/queue/remove', { app: item.app, id: item.id, blocklist })
+        if (String(item.id).startsWith('batch:')) await api.post(`/api/media/batch/jobs/${item.download_id}/cancel`, {})
+        else await api.post('/api/media/queue/remove', { app: item.app, id: item.id, blocklist })
         this.queue = this.queue.filter(q => !(q.app === item.app && q.id === item.id))
         ui.toast(blocklist ? 'Descarga cancelada y release descartada' : 'Descarga cancelada', 'ok')
       } catch (e) {
@@ -327,6 +365,7 @@ export const useMediaStore = defineStore('media', {
     },
 
     async load() {
+      const version = this._libraryWriteVersion
       this.loading = true
       this.loadError = ''
       try {
@@ -335,8 +374,12 @@ export const useMediaStore = defineStore('media', {
           api.get('/api/media/library'),
         ])
         this.status = st
-        this.series = lib.series || []
-        this.movies = lib.movies || []
+        if (version !== this._libraryWriteVersion) return
+        if (!lib.errors?.sonarr) this.series = lib.series || []
+        if (!lib.errors?.radarr) this.movies = lib.movies || []
+        if (this.artLoaded) {
+          for (const item of this.all) Object.assign(item, this.artwork[`${item.kind}:${item.id}`] || {})
+        }
         this.errors = lib.errors || {}
         this.loaded = true
       } catch (e) {
@@ -367,6 +410,7 @@ export const useMediaStore = defineStore('media', {
         // marcar a mano tiene que quedar registrado igual que verlo, o la Retrospectiva contaría
         // una cosa y la biblioteca otra.
         await api.post('/api/media/progress', { key, position: 0, duration, ended: visto, ...meta })
+        this.load(true)
         this.loadContinue()
         this.historyLoaded = false
         this.loadHistory()
@@ -401,7 +445,6 @@ export const useMediaStore = defineStore('media', {
           ui.toast(`«${t}» no está en el catálogo de ${kind === 'movie' ? 'Radarr' : 'Sonarr'}`, 'error')
           return false
         }
-        if (r.match.already) { ui.toast('Ya está en tu biblioteca', 'info'); it.already = true; return false }
         const ok = await this.add(r.match.ext_id, kind)
         if (ok) it.already = true
         return ok
@@ -431,19 +474,54 @@ export const useMediaStore = defineStore('media', {
     // `vtGo` para que el póster de la tarjeta vuele hasta el hero, como en anime y manga. Todo lo
     // que cambia estado va DENTRO del callback: `startViewTransition` no lo ejecuta en el acto
     // (ver lib/vt.js), así que leer `this.detail` justo después leería el valor viejo.
-    openDetail(item) { vtGo(() => { this.detail = item; useUiStore().pushNav() }) },
+    openDetail(item) { return vtGo(() => { this.detail = item; useUiStore().pushNav() }) },
+    catalogMatch(item, kind = item.kind) {
+      return this.all.find(x => x.kind === kind && (
+        (item.tmdb_id && String(x.tmdb_id) === String(item.tmdb_id)) ||
+        (item.ext_id && String(x.ext_id) === String(item.ext_id))
+      ))
+    },
+    openCatalog(item, kind = item.kind) {
+      const local = this.catalogMatch(item, kind)
+      this.openDetail(local || { ...item, kind, catalog: true,
+        id: item.ext_id ? `ext:${item.ext_id}` : `tmdb:${item.tmdb_id}` })
+    },
+    async addCatalog(item) {
+      if (this.adding) return
+      const ok = item.ext_id
+        ? await this.add(item.ext_id, item.kind)
+        : await this.addFromTmdb(item, item.kind)
+      // El usuario puede volver o abrir otra ficha mientras termina el alta.
+      if (ok && this.detail === item) {
+        const local = this.catalogMatch(item)
+        if (local) {
+          this.detail = local
+          useUiStore().replaceNav()
+        }
+      }
+    },
     exitDetail() { useUiStore().back(() => this.closeDetail()) },
 
     /* Abre el selector de torrents directamente desde la tarjeta, como el panel de anime:
      * en una película busca la película; en una serie, la PRIMERA temporada incompleta —
      * que es casi siempre lo que quieres bajar, y evita un clic extra para elegirla. */
-    openPicker(item) {
-      this.picker = item.kind === 'movie'
-        ? { kind: 'movie', id: item.id, label: item.title, query: `${item.title} ${item.year || ''}`.trim() }
-        : { kind: 'season', id: item.id, season: 1, label: `${item.title} · Temporada 1`,
-            query: `${item.title} S01` }
+    async openPicker(item) {
+      const rid = ++this._pickerReqId
+      if (item.kind === 'movie') {
+        this.picker = { kind: 'movie', id: item.id, label: item.title, query: `${item.title} ${item.year || ''}`.trim() }
+        return
+      }
+      try {
+        const { episodes = [] } = await api.get(`/api/media/series/${item.id}/episodes`)
+        if (rid !== this._pickerReqId) return
+        const regular = episodes.filter(e => e.season > 0).sort((a, b) => a.season - b.season || a.num - b.num)
+        const season = (regular.find(e => !e.has_file) || regular[0])?.season
+        if (season == null) { useUiStore().toast('Esta serie todavía no tiene temporadas disponibles', 'info'); return }
+        this.picker = { kind: 'season', id: item.id, season, label: `${item.title} · Temporada ${season}`,
+          query: `${item.title} S${String(season).padStart(2, '0')}` }
+      } catch { useUiStore().toast('No se pudieron consultar las temporadas. Abre la ficha para reintentar.', 'error') }
     },
-    closePicker() { this.picker = null },
+    closePicker() { this._pickerReqId++; this.picker = null },
     closeDetail() { this.detail = null },
 
     // OJO con el nombre: si la acción se llama `search` IGUAL que el campo de estado, Pinia deja
@@ -483,7 +561,14 @@ export const useMediaStore = defineStore('media', {
       try {
         const d = await api.post('/api/media/add', { kind, id: extId })
         ui.toast(d.already ? `${d.title} ya estaba en tu biblioteca` : `${d.title} añadida ✓`, 'ok')
-        await this.load()
+        if (d.entry?.id) {
+          this._libraryWriteVersion++
+          const field = kind === 'movie' ? 'movies' : 'series'
+          if (!this[field].some(item => item.id === d.entry.id)) this[field].unshift(d.entry)
+          void this.load()
+        } else {
+          await this.load()
+        }
         return true
       } catch (e) {
         ui.toast(`No se pudo añadir: ${e?.body || e?.message || ''}`, 'error')
@@ -492,8 +577,11 @@ export const useMediaStore = defineStore('media', {
     },
 
     _discoverUrl(page) {
-      const g = this.discoverGenre ? `&genre=${this.discoverGenre}` : ''
-      return `/api/media/discover?kind=${this.discoverKind}&list=${this.discoverList}&page=${page}${g}`
+      const params = new URLSearchParams({ kind: this.discoverKind, list: this.discoverList, page })
+      if (this.discoverGenre) params.set('genre', this.discoverGenre)
+      if (this.discoverYear) params.set('year', this.discoverYear)
+      if (this.discoverScore) params.set('score', this.discoverScore)
+      return `/api/media/discover?${params}`
     },
 
     // Géneros para los pills de Descubrir. Una vez por tipo (los cachea el backend igualmente).
@@ -504,18 +592,22 @@ export const useMediaStore = defineStore('media', {
     },
 
     async loadDiscover() {
+      const rid = ++this._discoverReqId
       this.discoverLoading = true; this.discoverErr = ''
+      this.discoverLoadingMore = false
       this.discoverPage = 1; this.discoverTotalPages = 1; this.discover = []
       this.loadGenres()
       try {
         const d = await api.get(this._discoverUrl(1))
+        if (rid !== this._discoverReqId) return
         this.discover = d.results || []
         this.discoverSkipped = d.skipped_anime || 0
         this.discoverTotalPages = d.total_pages || 1
       } catch (e) {
+        if (rid !== this._discoverReqId) return
         this.discoverErr = e?.body || e?.message || 'no se pudo cargar'
         this.discover = []
-      } finally { this.discoverLoading = false }
+      } finally { if (rid === this._discoverReqId) this.discoverLoading = false }
     },
 
     // Página siguiente de TMDB, anexada. Dedup por tmdb_id: como el filtro de anime se aplica en
@@ -524,16 +616,18 @@ export const useMediaStore = defineStore('media', {
       if (this.discoverLoadingMore || this.discoverLoading) return
       if (this.discoverPage >= this.discoverTotalPages) return
       this.discoverLoadingMore = true
+      const rid = this._discoverReqId
       const next = this.discoverPage + 1
       try {
         const d = await api.get(this._discoverUrl(next))
+        if (rid !== this._discoverReqId) return
         const seen = new Set(this.discover.map(x => x.tmdb_id))
         this.discover = [...this.discover, ...(d.results || []).filter(x => !seen.has(x.tmdb_id))]
         this.discoverPage = d.page || next
         this.discoverTotalPages = d.total_pages || this.discoverTotalPages
         this.discoverSkipped += d.skipped_anime || 0
       } catch (_) { /* un fallo de página no borra lo ya cargado; el centinela reintenta al scrollear */
-      } finally { this.discoverLoadingMore = false }
+      } finally { if (rid === this._discoverReqId) this.discoverLoadingMore = false }
     },
 
     /* Reproduce en el player NATIVO, el mismo de anime. El progreso se guarda en el almacén de
@@ -573,10 +667,12 @@ export const useMediaStore = defineStore('media', {
 
     _epForPlayer(item, e) {
       const progressKey = `series:${item.id}:${e.id}`
+      if (!this.progressByKey[progressKey]) this.progressByKey[progressKey] = { pos: e.pos || 0, duration: e.duration || 0, watched: !!e.watched }
       return {
         num: e.num, season: e.season, in_local: !!e.has_file, local_path: e.path,
         // `still` es una URL remota (TVDB vía Sonarr): pasa por el proxy o el WebView la bloquea.
         title: e.title, thumb: e.still ? imgProxy(e.still) : '',
+        watched: !!this.progressByKey[progressKey]?.watched,
         pos: this.livePos(progressKey, e.pos),
         label: `T${String(e.season).padStart(2, '0')}E${String(e.num).padStart(2, '0')}`,
         progressKey,
@@ -590,9 +686,21 @@ export const useMediaStore = defineStore('media', {
     notePlayback({ key, pos, duration, ended }) {
       // Mismo criterio que el backend: visto sólo si de verdad llegó al final.
       const watched = !!ended || (duration > 120 && (duration - pos) <= 120)
+      const previous = this.progressByKey[key]
+      const [kind, id] = key.split(':')
+      const item = this.all.find(x => x.kind === kind && String(x.id) === id)
+      if (item) {
+        if (previous && item.watched_count != null) item.watched_count = Math.max(0, item.watched_count + Number(watched) - Number(!!previous.watched))
+        if (!watched && pos > 0) item.in_progress = true
+        item.last_watched_at = Math.floor(Date.now() / 1000)
+      }
       this.progressByKey = {
         ...this.progressByKey,
         [key]: { pos: watched ? 0 : Math.floor(pos), duration, watched },
+      }
+      const native = useAnimeStore().nativePlayer
+      if (native?.isLive) {
+        for (const ep of native.playlist || []) if (ep.progressKey === key) ep.watched = watched
       }
       const cw = this.continueItems.find(c => `series:${c.series_id}:${c.episode_id}` === key)
       if (cw) {
@@ -658,16 +766,16 @@ export const useMediaStore = defineStore('media', {
           ? `/api/media/movie/${item.id}/file`
           : `/api/media/series/${item.id}/files${season != null ? `?season=${season}` : ''}`
         const d = await api.del(url)
-        if (!d.deleted) { ui.toast('No había archivos que borrar', 'info'); return d }
-        const msg = `✓ ${d.deleted} archivo(s) borrados · ${formatBytes(d.freed)} liberados`
-        // Un fallo parcial NO puede pasar por un éxito. Y si el torrent sigue vivo el espacio
-        // no está realmente libre (los datos siguen sembrándose): se dice, no se calla.
-        const pegas = [
-          d.failed ? `${d.failed} no se pudieron borrar` : '',
-          d.torrents_failed ? `${d.torrents_failed} torrent(s) siguen sembrando` : '',
-          d.torrents_error ? 'no se pudo consultar el torrent: el espacio puede seguir ocupado' : '',
+        const issues = [
+          d.failed ? `${d.failed} archivo(s) no se pudieron borrar` : '',
+          d.torrents_failed ? `No se pudo quitar ${d.torrents_failed} torrent(s)` : '',
+          d.torrents_error ? 'No se pudo consultar el historial de descarga' : '',
         ].filter(Boolean)
-        ui.toast(pegas.length ? `${msg} — ${pegas.join('; ')}` : msg, pegas.length ? 'warn' : 'ok')
+        const removed = [
+          d.deleted ? `${d.deleted} archivo(s) borrados` : '',
+          d.torrents ? `${d.torrents} torrent(s) eliminados` : '',
+        ].filter(Boolean)
+        ui.toast([...removed, ...issues].join(' · ') || 'No había archivos ni descargas que borrar', issues.length ? 'warn' : (removed.length ? 'ok' : 'info'))
         await this.load(true)
         return d
       } catch (e) {
@@ -701,6 +809,7 @@ export const useMediaStore = defineStore('media', {
         const f = await api.get(`/api/media/movie/${item.id}/file`)
         // Mismo criterio que en series: el minuto vivo manda sobre el que devuelve Radarr.
         const progressKey = `movie:${item.id}`
+        if (!this.progressByKey[progressKey]) this.progressByKey[progressKey] = { pos: f.pos || 0, duration: f.duration || 0, watched: !!f.watched }
         anime.playNative(
           { id: null, title: item.title, cover: item.poster },
           { num: 1, in_local: true, local_path: f.path, title: item.title },

@@ -176,6 +176,8 @@ def media_queue():
             record_error("media", exc, op="queue", app=which)
             errors[which] = str(exc)[:200]
 
+    from api.media_batch_jobs import queue_items
+    items.extend(queue_items())
     items.sort(key=lambda x: (x["pct"] is None, -(x["pct"] or 0)))
     return jsonify({"items": items, "errors": errors})
 

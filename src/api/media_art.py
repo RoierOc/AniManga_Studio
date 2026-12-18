@@ -42,7 +42,7 @@ _WORKERS = 6
 
 def _art_de(kind: str, tmdb_id: int) -> dict | None:
     """Arte de UNA obra, cacheado en disco. `None` = no se pudo preguntar (≠ «no tiene arte»)."""
-    clave = f"{kind}:{tmdb_id}"
+    clave = f"hero2:{kind}:{tmdb_id}"
     en_cache = cache_get("media_art", clave, _TTL)
     if en_cache is not None:
         return en_cache

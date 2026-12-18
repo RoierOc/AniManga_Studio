@@ -39,8 +39,8 @@ _PROFILE_DIR = Path(DATA_ROOT) / 'profile'
 
 # Commit identity — PERSONAL account only. Overridable via env, but never defaults
 # to anything else. See project constraints: corporate account must never be used.
-_COMMIT_NAME = os.environ.get('SYNC_GIT_NAME', 'RoierOc')
-_COMMIT_EMAIL = os.environ.get('SYNC_GIT_EMAIL', 'rogerbonilla9@gmail.com')
+_COMMIT_NAME = os.environ.get('SYNC_GIT_NAME', 'AniManga Sync')
+_COMMIT_EMAIL = os.environ.get('SYNC_GIT_EMAIL', 'sync@localhost')
 
 
 # ── git plumbing ─────────────────────────────────────────────────────────────
@@ -67,8 +67,10 @@ def _run_git(args, check=True, pat=None):
         env['GIT_ASKPASS'] = askpass
         env['SYNC_PAT'] = pat
     try:
+        # Helpers (including gh) otherwise take precedence over our GIT_ASKPASS.
+        auth_options = ['-c', 'credential.helper='] if pat else []
         r = subprocess.run(
-            ['git', '-C', str(_PROFILE_DIR), *args],
+            ['git', *auth_options, '-C', str(_PROFILE_DIR), *args],
             capture_output=True, text=True, env=env, timeout=120,
         )
     finally:

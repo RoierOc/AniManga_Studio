@@ -4,7 +4,7 @@
    la de un anime la obra de la que salió. Lo que la hace útil no es el listado (eso lo da
    AniList) sino la última columna: si YA lo tienes en la otra biblioteca. Ver src/api/bridge.py. */
 import { computed, ref, watch } from 'vue'
-import { api } from '@/lib/api'
+import { loadCounterpart, readCounterpart } from '@/lib/counterpartCache'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
@@ -38,15 +38,21 @@ function meta(c) {
 }
 const items = computed(() => data.value?.counterparts || [])
 
+let revision = 0
 async function load() {
+  const current = ++revision
   if (!props.alId) { data.value = null; return }
-  loading.value = true; err.value = ''
+  const key = `${props.from}:${props.alId}`
+  data.value = readCounterpart(key)
+  loading.value = !data.value; err.value = ''
   try {
-    data.value = await api.get(`/api/bridge/counterpart?al_id=${props.alId}&from=${props.from}`)
+    // El backend sirve metadatos de disco; solo actualiza la pertenencia a biblioteca.
+    const result = await loadCounterpart(key, `/api/bridge/counterpart?al_id=${props.alId}&from=${props.from}`)
+    if (current === revision) data.value = result
   } catch (e) {
     // Un fallo de AniList NO puede pintarse como «no tiene adaptación»: son cosas distintas.
-    err.value = e?.message || e?.body || 'No se pudo consultar AniList.'
-  } finally { loading.value = false }
+    if (current === revision && !data.value) err.value = e?.message || e?.body || 'No se pudo consultar AniList.'
+  } finally { if (current === revision) loading.value = false }
 }
 watch(() => [props.alId, props.from], load, { immediate: true })
 </script>

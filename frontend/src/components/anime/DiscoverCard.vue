@@ -1,4 +1,7 @@
 <script setup>
+import { tintArtwork } from '@/lib/prismaPalette'
+import { vtTag } from '@/lib/vt'
+import { vCoverLoad, wasCoverLoaded } from '@/lib/coverLoad'
 import { computed } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { imgProxy, imgThumb } from '@/lib/img'
@@ -6,7 +9,8 @@ import { useBoxWidth } from '@/lib/useBoxWidth'
 import Icon from '@/components/ui/Icon.vue'
 import { genero } from '@/lib/etiquetas'
 
-const props = defineProps({ anime: { type: Object, required: true } })
+const props = defineProps({ anime: { type: Object, required: true }, detailOnOpen: Boolean, rank: { type: Number, default: 0 } })
+const emit = defineEmits(['open'])
 const store = useAnimeStore()
 const thumb = computed(() => imgThumb(props.anime.cover))
 /* La portada iba DIRECTA al CDN de AniList: sin caché en disco, sin escalera de tamaños.
@@ -15,6 +19,12 @@ const thumb = computed(() => imgThumb(props.anime.cover))
 const [cov, boxW] = useBoxWidth(230)
 const coverUrl = computed(() => imgProxy(props.anime.cover, boxW.value))
 const inLib = computed(() => store.isInLibrary(props.anime))
+function open(event) {
+  if (props.detailOnOpen && document.documentElement.dataset.theme === 'prisma') vtTag(event.currentTarget, '.sc__img')
+  emit('open', props.anime)
+  if (props.detailOnOpen) store.openDiscoveryDetail(props.anime)
+  else store.openTorrents(props.anime)
+}
 const scoreTier = computed(() => {
   const s = props.anime.score
   if (!s) return ''
@@ -25,11 +35,12 @@ const scoreTier = computed(() => {
 </script>
 
 <template>
-  <article class="sc" tabindex="0" @click="store.openTorrents(anime)" @keydown.enter.self="store.openTorrents(anime)">
+  <article data-artwork class="sc" tabindex="0" :aria-label="`${detailOnOpen ? 'Ver ficha de' : 'Buscar torrents de'} ${anime.title}`"
+           @click="open" @keydown.enter.self="open" @keydown.space.self.prevent="open">
     <div class="sc__cover" ref="cov">
-      <img v-if="thumb" :src="thumb" class="blurup" aria-hidden="true" alt="" />
+      <img v-if="thumb && !wasCoverLoaded(coverUrl)" :src="thumb" class="blurup" aria-hidden="true" alt="" />
       <img v-if="anime.cover" :src="coverUrl" :alt="anime.title" loading="lazy" decoding="async"
-           @load="$event.target.classList.add('is-loaded')" class="sc__img" />
+           v-cover-load @load="tintArtwork" class="sc__img" />
       <div v-else class="sc__ph"><Icon name="film" :size="30" /></div>
       <span class="sc__shine" />
 
@@ -44,6 +55,7 @@ const scoreTier = computed(() => {
     </div>
 
     <div class="sc__info">
+      <span v-if="rank" class="sc__rank" :aria-label="`Puesto ${rank} de esta selección`">#{{ rank }}</span>
       <div class="sc__title">{{ anime.title }}</div>
       <div class="sc__meta">
         <!-- El separador va con el dato ANTERIOR, nunca cosido al que le sigue: si AniList no
@@ -90,6 +102,7 @@ const scoreTier = computed(() => {
 
 /* info below the cover — like the original seasonal card */
 .sc__info { padding: var(--s-3) var(--s-1) 0; }
+.sc__rank { display: block; margin-bottom: var(--s-1); font-size: var(--fs-sm); font-weight: 700; font-variant-numeric: tabular-nums; color: var(--azure-bright); }
 .sc__title { font-size: var(--fs-sm); font-weight: 600; line-height: var(--lh-snug); color: var(--ink); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .sc__meta { display: flex; gap: 0.3125rem; margin-top: 0.3125rem; font-size: var(--fs-xs); }
 .sc__eps { color: var(--azure-bright); font-weight: 600; }

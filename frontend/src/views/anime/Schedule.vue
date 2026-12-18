@@ -1,4 +1,6 @@
 <script setup>
+import DiscoveryBanner from '@/components/anime/DiscoveryBanner.vue'
+import { usePrisma } from '@/lib/usePrisma'
 import { rememberedRef } from '@/lib/viewMemory'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
@@ -11,6 +13,8 @@ import Select from '@/components/ui/Select.vue'
 import { scheduleDays } from '@/lib/animeSchedule'
 
 const store = useAnimeStore()
+const prisma = usePrisma()
+const dayKey = ref('')
 const nowTick = ref(Date.now())
 const scope = rememberedRef('anime:schedule:scope', 'all')
 const layout = rememberedRef('anime:schedule:layout', 'week')
@@ -49,6 +53,10 @@ const entries = computed(() => {
 
 const days = computed(() => scheduleDays(entries.value, nowTick.value)
   .filter(day => layout.value !== 'agenda' || day.items.length))
+const selectedDay = computed(() => prisma.value && days.value.find(d => d.key === dayKey.value && d.items.length))
+const visibleDays = computed(() => selectedDay.value ? [selectedDay.value] : days.value)
+const nextEntry = computed(() => visibleDays.value.find(d => d.items.length)?.items[0])
+const featured = computed(() => nextEntry.value || airedToday.value[0])
 const hasAny = computed(() => entries.value.length > 0)
 
 // Misma fecha de calendario local (no "últimas 24h") para casar con la cabecera "HOY".
@@ -130,6 +138,10 @@ const openEntry = (e) => e.mine ? store.openDetail(e.anime) : store.openPreview(
         <h1>Estrenos</h1>
       </div>
     </header>
+    <DiscoveryBanner v-if="prisma && featured" :key="featured.anime.al_id" :anime="featured.anime"
+                     :label="nextEntry ? 'Próximo estreno' : 'Emitido hoy'" @open="openEntry(featured)">
+      {{ new Date(featured.at * 1000).toLocaleDateString('es', { weekday: 'long', day: 'numeric' }) }} · Episodio {{ featured.ep || '?' }} · {{ timeLabel(featured.at) }} · {{ nextEntry ? countdownLabel(featured.at) : agoLabel(featured.at) }}
+    </DiscoveryBanner>
     <div class="sched__controls">
       <Select v-model="scope" aria-label="Contenido del calendario"
               :options="[{value:'all',label:'Todos'}, {value:'mine',label:'Mi biblioteca'}]" />
@@ -137,13 +149,20 @@ const openEntry = (e) => e.mine ? store.openDetail(e.anime) : store.openPreview(
               :options="[{value:'week',label:'Semana'}, {value:'agenda',label:'Agenda'}]" />
     </div>
 
+    <nav v-if="prisma && hasAny" class="date-strip" aria-label="Filtrar próximos estrenos">
+      <button :aria-pressed="!selectedDay" @click="dayKey = ''">Todos</button>
+      <button v-for="day in days" :key="day.key" :aria-pressed="day.key === selectedDay?.key"
+              :disabled="!day.items.length" @click="dayKey = day.key">
+        <span>{{ day.isToday ? 'Hoy' : day.label }}</span> <small>{{ day.items.length }}</small>
+      </button>
+    </nav>
     <ErrorState v-if="showScheduleError" title="No se pudo cargar el calendario."
                 :detail="scheduleErrorDetail" @retry="retrySchedule" />
     <EmptyState v-else-if="!hasEntries && !store.seasonalLoading && !store.airingLoading" icon="clock" title="No hay estrenos próximos."
                 hint="Añade series en emisión o revisa la pestaña Temporada." />
 
     <!-- Emitido hoy: episodios que YA salieron hoy, con el tiempo transcurrido -->
-    <section v-if="airedToday.length" class="today">
+    <section v-if="airedToday.length && (!selectedDay || selectedDay.isToday)" class="today">
       <div class="today__head">
         <span class="today__badge today__badge--aired"><span class="today__dot" /> EMITIDO HOY</span>
         <h2 class="today__date">{{ todayLabel }}</h2>
@@ -169,9 +188,9 @@ const openEntry = (e) => e.mine ? store.openDetail(e.anime) : store.openPreview(
       </div>
     </section>
 
-    <h3 v-if="hasAny && airedToday.length" class="week__title">Próximos días</h3>
-    <div v-if="hasAny" class="week" :class="{ 'week--agenda': layout === 'agenda' }">
-      <section v-for="day in days" :key="day.key" class="col" :class="{ 'is-today': day.isToday }">
+    <h3 v-if="hasAny && airedToday.length && !selectedDay" class="week__title">Próximos días</h3>
+    <div v-if="hasAny" class="week" :class="{ 'week--agenda': layout === 'agenda' || !!selectedDay }">
+      <section v-for="day in visibleDays" :key="day.key" class="col" :class="{ 'is-today': day.isToday }">
         <div class="col__head">
           <span class="col__day">{{ day.label }}</span>
           <span v-if="day.isToday" class="col__today">HOY</span>

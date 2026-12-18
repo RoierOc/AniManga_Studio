@@ -15,11 +15,15 @@ export const RAIL_POSTER_W = 260
  * Aquí es un componente tonto: cada item es `{ id, thumb, title, subtitle, badge, progress }` y
  * el consumidor decide qué hacer al pulsar (`play`) o al clic derecho (`menu`).
  */
+import { onBeforeUnmount } from 'vue'
 import Icon from '@/components/ui/Icon.vue'
 
 const props = defineProps({
   title: { type: String, default: 'Seguir viendo' },
   items: { type: Array, default: () => [] },
+  // Cambiar el foco del hero no requiere reconstruir los datos de la fila.
+  currentId: { type: [String, Number], default: null },
+  grid: { type: Boolean, default: false },
   /* Un episodio tiene fotograma (16:9); un manga tiene PORTADA (2:3). No es un capricho: forzar
      una portada a 16:9 la recorta por la mitad. `poster` cambia la forma y el ancho de la tarjeta,
      y con eso el mismo riel sirve para las dos secciones. */
@@ -35,11 +39,32 @@ const props = defineProps({
   /* Enlace opcional a la derecha del título («Ver calendario ›»). Aparece al pasar por encima
      del riel: en reposo la fila es contenido, no botones. */
   action: { type: Object, default: null },   // { label, fn }
+  more: { type: Object, default: null },     // { label, hint, fn } al final del carrusel
   /* Apaga el arte hasta el hover. Lo usa el riel de «lo dejaste a medias»: son obras que ya
      abandonaste, y a pleno color competirían con lo que sí estás siguiendo. */
   dim: { type: Boolean, default: false },
 })
-const emit = defineEmits(['play', 'menu', 'enter'])
+const emit = defineEmits(['play', 'menu', 'enter', 'leave', 'focus'])
+
+// El carril puede mover varias tarjetas bajo un cursor inmóvil.
+let hovered, scrolling
+function enter(item) {
+  hovered = item
+  if (!scrolling) emit('enter', item)
+}
+function leave() {
+  hovered = null
+  emit('leave')
+}
+function onScroll() {
+  if (!scrolling && hovered) emit('leave')
+  clearTimeout(scrolling)
+  scrolling = setTimeout(() => {
+    scrolling = null
+    if (hovered && props.items.includes(hovered)) emit('enter', hovered)
+  }, 120)
+}
+onBeforeUnmount(() => clearTimeout(scrolling))
 
 function onWheel(e) {
   if (!props.wheelScroll) return
@@ -52,25 +77,28 @@ function onWheel(e) {
 </script>
 
 <template>
-  <section v-if="items.length" class="cw" :class="{ 'is-poster': poster, 'is-dim': dim }">
-    <header class="cw__head">
+  <section v-if="items.length" class="cw" :class="{ 'is-poster': poster, 'is-dim': dim, 'is-grid': grid }">
+    <header v-if="title || hint || action" class="cw__head">
       <h3 class="cw__title">{{ title }}</h3>
       <span v-if="hint" class="cw__hint">{{ hint }}</span>
+      <slot name="track" />
       <button v-if="action" class="cw__all" @click="action.fn">{{ action.label }} ›</button>
     </header>
-    <div class="cw__row" @wheel="onWheel">
-      <article v-for="it in items" :key="it.id" class="cwc" role="button" tabindex="0"
-               :aria-label="`${it.title}${it.subtitle ? `, ${it.subtitle}` : ''}`"
-               @click="emit('play', it)" @mouseenter="emit('enter', it)"
+    <div class="cw__row" :class="{ grid }" @wheel="onWheel" @scroll.passive="onScroll">
+      <article v-for="it in items" :key="it.id" :class="{ 'is-current': currentId == null ? it.current : it.id === currentId }" class="cwc" role="button" tabindex="0"
+               :aria-label="it.accessibleLabel || `${it.title}${it.subtitle ? `, ${it.subtitle}` : ''}`"
+               @mouseleave="leave" @focus="emit('focus', it)" @blur="emit('leave')"
+               @click="emit('play', it)" @mouseenter="enter(it)"
                @keydown.enter.prevent="emit('play', it)" @keydown.space.prevent="emit('play', it)"
                @contextmenu.prevent="emit('menu', { ev: $event, item: it })">
         <div class="cwc__thumb">
-          <img v-if="it.thumb" :src="it.thumb" :alt="it.title" loading="lazy" decoding="async" class="cwc__img"
+          <img v-if="it.thumb" :key="it.thumb" :src="it.thumb" :alt="it.title" loading="lazy" decoding="async" class="cwc__img"
                @load="$event.target.classList.add('is-loaded')"
                @error="$event.target.style.display = 'none'" />
           <div v-else class="cwc__ph">{{ (it.title || '?')[0].toUpperCase() }}</div>
+          <slot name="preview" :item="it" />
           <div class="cwc__scrim" />
-          <div class="cwc__play"><Icon name="play" :size="28" /></div>
+          <div v-if="it.tone !== 'anime' && !it.raw?.anime" class="cwc__play"><Icon name="play" :size="28" /></div>
           <!-- `tone` marca el DOMINIO (anime/manga/cine/novela). Sólo lo usa la Portada, que es
                la única fila donde se mezclan: sin la etiqueta, un póster de manga y uno de anime
                son indistinguibles y la fila se lee como un revoltijo. -->
@@ -86,6 +114,11 @@ function onWheel(e) {
         <div class="cwc__title">{{ it.title }}</div>
         <div class="cwc__epnum">{{ it.subtitle }}</div>
       </article>
+      <button v-if="more" class="cw__more" @click="more.fn">
+        <Icon name="grid" :size="22" />
+        <strong>{{ more.label }}</strong>
+        <span v-if="more.hint">{{ more.hint }}</span>
+      </button>
     </div>
   </section>
 </template>
@@ -95,6 +128,11 @@ function onWheel(e) {
 .cw__head { display: flex; align-items: baseline; gap: var(--s-3); margin-bottom: var(--s-4); }
 .cw__title { font-family: var(--font-display); font-size: var(--fs-xl); }
 .cw__hint { font-size: var(--fs-xs); color: var(--ink-faint); }
+.cw__more { flex: 0 0 9rem; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--s-3); padding: var(--s-4); border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--surface); color: var(--ink-soft); transition: color var(--t-fast), border-color var(--t-fast); }
+.cw__more:hover { color: var(--azure-bright); border-color: var(--azure); }
+.cw__more span { color: var(--ink-faint); font-size: var(--fs-xs); }
 /* En reposo la fila es contenido; el enlace sólo aparece cuando el ratón ya está ahí. Con
    teclado no hay hover, así que `:focus-visible` lo revela igual — si no, sería inalcanzable. */
 .cw__all { margin-left: auto; font-size: var(--fs-xs); font-weight: 600; color: var(--azure-bright);
@@ -102,6 +140,9 @@ function onWheel(e) {
 .cw:hover .cw__all, .cw__all:focus-visible { opacity: 1; }
 .cw__all:hover { color: #fff; }
 .cw__row { display: flex; gap: var(--s-4); overflow-x: auto; padding-bottom: var(--s-3); }
+.is-grid .cw__row { --card-min: 20rem; display: grid; gap: var(--s-5); overflow: visible; }
+.is-grid .cwc { max-width: none; }
+@media (max-width: 540px) { .is-grid .cw__row { --card-min: 12rem; } }
 /* `flex-grow` con tope: cuando hay pocos elementos reparten el hueco libre en vez de quedarse
    apelotonados a la izquierda; cuando hay muchos no hay hueco que repartir, así que `grow` no
    hace nada y la fila desborda y se recorre, como siempre. `flex-shrink: 0` es lo que garantiza

@@ -38,7 +38,7 @@ import time as _time
 
 from api.resilient_http import http as http_requests
 from api.observability import record_error
-from api.runtime import write_json_atomic
+from api.runtime import write_json_atomic, cache_get, cache_set
 
 media_bp = Blueprint("media", __name__)
 
@@ -166,12 +166,17 @@ def _img(item: dict, kind: str) -> str:
     return ""
 
 
+def _file_quality(file: dict | None) -> str:
+    return ((((file or {}).get("quality") or {}).get("quality") or {}).get("name") or "")
+
+
 def _norm_series(s: dict) -> dict:
     st = s.get("statistics") or {}
     return {
         "id": s.get("id"),
         "kind": "series",
         "title": s.get("title") or "",
+        "added_at": s.get("added") or "",
         "year": s.get("year") or None,
         "overview": s.get("overview") or "",
         "poster": _img(s, "poster"),
@@ -205,6 +210,7 @@ def _norm_movie(m: dict) -> dict:
         "id": m.get("id"),
         "kind": "movie",
         "title": m.get("title") or "",
+        "added_at": m.get("added") or "",
         "year": m.get("year") or None,
         "overview": m.get("overview") or "",
         "poster": _img(m, "poster"),
@@ -221,6 +227,7 @@ def _norm_movie(m: dict) -> dict:
         "rating": round((m.get("ratings") or {}).get("tmdb", {}).get("value") or 0, 1) or None,
         "certification": m.get("certification") or "",
         # En Radarr `hasFile` es el equivalente a "lo tengo": no hay conteo de episodios.
+        "quality": _file_quality(m.get("movieFile")),
         "have": 1 if m.get("hasFile") else 0,
         "total": 1,
         "size": (m.get("sizeOnDisk") or 0),
@@ -422,8 +429,10 @@ def media_add():
         if not matches:
             return jsonify({"error": "no encontrado en el catálogo"}), 404
         item = matches[0]
+        normalize = _norm_movie if kind == "movie" else _norm_series
         if item.get("id"):
-            return jsonify({"ok": True, "already": True, "id": item["id"], "title": item.get("title", "")})
+            return jsonify({"ok": True, "already": True, "id": item["id"],
+                            "title": item.get("title", ""), "entry": normalize(item)})
 
         roots = _get(k["app"], "rootfolder")
         profiles = _get(k["app"], "qualityprofile")
@@ -458,7 +467,8 @@ def media_add():
 
         created = _post(k["app"], k["res"], item)
         return jsonify({"ok": True, "already": False,
-                        "id": created.get("id"), "title": created.get("title", "")})
+                        "id": created.get("id"), "title": created.get("title", ""),
+                        "entry": normalize({**item, **created})})
     except Exception as e:
         record_error("media", e, op="add", kind=kind, ext_id=ext_id)
         return jsonify({"error": str(e)[:300]}), 502
@@ -525,6 +535,7 @@ def media_continue():
             "episode_title": pick.get("title") or "",
             "still": _img(pick, "screenshot") or meta["banner"],
             "pos": p.get("pos", 0), "duration": p.get("duration", 0),
+            "quality": _file_quality(pick.get("episodeFile")),
             "has_file": bool(pick.get("hasFile")),
             "at": max((x.get("at", 0) for x in eps_prog.values()), default=0),
             "kind": "series",
@@ -590,7 +601,7 @@ def media_episodes(series_id):
             "has_file": bool(e.get("hasFile")),
             "path": f.get("path") or "",
             "size": f.get("size") or 0,
-            "quality": ((f.get("quality") or {}).get("quality") or {}).get("name", ""),
+            "quality": _file_quality(f),
             "pos": p.get("pos", 0),
             # La duración viene del progreso guardado (la sabe el reproductor, no Sonarr): sin
             # ella la barra de reanudación no se puede dibujar.
@@ -627,28 +638,47 @@ def _torrent_hashes(which: str, path: str, season=None, **params) -> set:
     return out
 
 
-def _drop_torrents(hashes: set) -> tuple:
-    """Quita los torrents (con sus datos) de qBittorrent. Devuelve (quitados, fallidos).
-
-    Se reutiliza el cliente de anime a propósito — es el MISMO qBittorrent y la misma sesión;
-    un segundo login aquí sería una segunda verdad que mantener. Import perezoso para no atar
-    la carga de este módulo al god-module.
-
-    Borrar los datos es seguro para lo que se conserva: Sonarr importa por hardlink, así que
-    mientras quede un enlace (los episodios que NO se han borrado) los bytes siguen ahí.
-    """
-    if not hashes:
-        return 0, 0
+def _live_torrents(hashes: set) -> set:
     from api.anime import _q
-    ok, failed = 0, 0
-    for h in hashes:
-        try:
-            _q("post", "/torrents/delete", data={"hashes": h, "deleteFiles": "true"})
-            ok += 1
-        except Exception as e:
-            failed += 1
-            record_error("media", e, op="qbt_delete", hash=h)
-    return ok, failed
+    ids = {h for h in hashes if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", h)}
+    if not ids:
+        return set()
+    response = _q("get", "/torrents/info", params={"hashes": "|".join(sorted(ids))})
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise RuntimeError("Respuesta no válida de qBittorrent.")
+    return {r["hash"].lower() for r in rows if r.get("hash", "").lower() in ids}
+
+
+def _delete_live_torrents(hashes: set) -> None:
+    if hashes:
+        from api.anime import _q
+        response = _q("post", "/torrents/delete", data={"hashes": "|".join(sorted(hashes)), "deleteFiles": "true"})
+        response.raise_for_status()
+        if _live_torrents(hashes):
+            raise RuntimeError("qBittorrent aún conserva la descarga.")
+
+
+def _drop_torrents(hashes: set) -> tuple:
+    """Elimina los torrents conocidos y sus datos. Cuenta sólo los que seguían en el cliente."""
+    try:
+        live = _live_torrents(hashes)
+        _delete_live_torrents(live)
+        return len(live), 0
+    except Exception as e:
+        record_error("media", e, op="qbt_delete")
+        return 0, len(hashes)
+
+
+def _clean_movie_torrents(movie_id: int, movie: dict) -> int:
+    hashes = _torrent_hashes("radarr", "history/movie", movieId=movie_id)
+    live = _live_torrents(hashes)
+    if movie.get("monitored") and (live or movie.get("hasFile") or movie.get("movieFile")):
+        # Una orden de descarga vuelve a activar el seguimiento mediante _monitor_target.
+        _put("radarr", f"movie/{movie_id}", {**movie, "monitored": False})
+    _delete_live_torrents(live)
+    return len(live)
 
 
 @media_bp.route("/series/<int:series_id>/files", methods=["DELETE"])
@@ -681,6 +711,13 @@ def media_delete_files(series_id):
         hashes_err = str(e)[:200]
         record_error("media", e, op="delete_files_history", series=series_id)
 
+    from api.media_batch_jobs import cancel_for
+    try:
+        batch_hashes = cancel_for(series_id, int(season) if season not in (None, '') else None)
+        hashes.update(batch_hashes)
+    except Exception as exc:
+        record_error('media', exc, op='batch_cancel_before_delete')
+        return jsonify(error='No se pudo detener la importación selectiva; no se borraron archivos.'), 409
     freed = sum(f.get("size") or 0 for f in files)
     deleted, failed = 0, 0
     for f in files:
@@ -691,7 +728,7 @@ def media_delete_files(series_id):
             failed += 1
             record_error("media", e, op="delete_file", file=f.get("id"))
 
-    torrents, torrents_failed = _drop_torrents(hashes) if deleted else (0, 0)
+    torrents, torrents_failed = _drop_torrents(hashes) if deleted or batch_hashes else (0, 0)
     # `failed` viaja aparte: "no había nada que borrar" y "no se pudo borrar" no pueden
     # leerse igual desde la UI. Lo mismo para el torrent: que no se pudiera quitar significa
     # que el espacio NO se ha liberado del todo, y eso hay que decirlo.
@@ -712,31 +749,23 @@ def media_delete_movie_file(movie_id):
         return jsonify({"error": str(e)[:200]}), 502
 
     f = m.get("movieFile") or {}
-    if not f.get("id"):
-        # 0 borrados con ok=True: "no había fichero" es un vacío legítimo, no un fallo.
-        return jsonify({"ok": True, "deleted": 0, "failed": 0, "freed": 0,
-                        "torrents": 0, "torrents_failed": 0, "torrents_error": ""})
-
-    hashes, hashes_err = set(), ""
+    file_id = f.get("id") or m.get("movieFileId")
+    if m.get("hasFile") and not file_id:
+        return jsonify(error="Radarr no identificó el vídeo de la biblioteca. No se borraron archivos."), 502
     try:
-        hashes = _torrent_hashes("radarr", "history/movie", None, movieId=movie_id)
+        torrents = _clean_movie_torrents(movie_id, m)
     except Exception as e:
-        hashes_err = str(e)[:200]
-        record_error("media", e, op="delete_movie_history", movie=movie_id)
+        record_error("media", e, op="delete_movie_torrents", movie=movie_id)
+        return jsonify(error="No se pudo verificar que qBittorrent eliminara la descarga. Se conserva el vídeo de la biblioteca."), 502
 
-    deleted, failed = 0, 0
-    try:
-        _delete("radarr", f"moviefile/{f['id']}")
-        deleted = 1
-    except Exception as e:
-        failed = 1
-        record_error("media", e, op="delete_movie_file", movie=movie_id, file=f.get("id"))
-
-    torrents, torrents_failed = _drop_torrents(hashes) if deleted else (0, 0)
-    return jsonify({"ok": failed == 0 and torrents_failed == 0 and not hashes_err,
-                    "deleted": deleted, "failed": failed, "freed": f.get("size") or 0,
-                    "torrents": torrents, "torrents_failed": torrents_failed,
-                    "torrents_error": hashes_err})
+    if file_id:
+        try:
+            _delete("radarr", f"moviefile/{file_id}")
+        except Exception as e:
+            record_error("media", e, op="delete_movie_file", movie=movie_id, file=file_id)
+            return jsonify(error="Radarr no pudo borrar el vídeo de la biblioteca. Puedes reintentar la limpieza."), 502
+    return jsonify(ok=True, deleted=int(bool(file_id)), failed=0, freed=(f.get("size") or m.get("sizeOnDisk") or 0) if file_id else 0,
+                   torrents=torrents, torrents_failed=0, torrents_error="")
 
 
 @media_bp.route("/movie/<int:movie_id>/file")
@@ -753,7 +782,7 @@ def media_movie_file(movie_id):
         return jsonify({"error": "sin fichero en disco todavía", "has_file": False}), 404
     p = _prog_read().get(f"movie:{movie_id}") or {}
     return jsonify({"has_file": True, "path": f["path"], "size": f.get("size") or 0,
-                    "quality": ((f.get("quality") or {}).get("quality") or {}).get("name", ""),
+                    "quality": _file_quality(f),
                     "pos": p.get("pos", 0), "watched": bool(p.get("watched"))})
 
 
@@ -782,10 +811,16 @@ def _tmdb(path, **params):
     key = get_secret("TMDB_API_KEY")
     if not key:
         raise RuntimeError("falta TMDB_API_KEY (Ajustes → claves API)")
+    cache_key = json.dumps([path, params], sort_keys=True)
+    cached = cache_get("media_tmdb", cache_key, 6 * 3600)
+    if cached is not None:
+        return cached
     r = http_requests.get(f"{_TMDB}/{path}",
                           params={"api_key": key, "language": "es-ES", **params}, timeout=_TIMEOUT)
     r.raise_for_status()
-    return r.json()
+    result = r.json()
+    cache_set("media_tmdb", cache_key, result, ttl=6 * 3600, max_entries=300)
+    return result
 
 
 _genres_cache: dict = {}   # kind -> [{id, name}]
@@ -823,6 +858,9 @@ def _tmdb_card(r: dict, kind: str, tengo) -> dict:
         "kind": kind,
         "title": r.get("title") or r.get("name") or "",
         "title_original": r.get("original_title") or r.get("original_name") or "",
+        "overview": r.get("overview") or "",
+        "banner": f"https://image.tmdb.org/t/p/original{r['backdrop_path']}" if r.get("backdrop_path") else "",
+        "rating": round(r.get("vote_average") or 0, 1) or None,
         "poster": f"https://image.tmdb.org/t/p/original{poster}" if poster else "",
         "year": (r.get("release_date") or r.get("first_air_date") or "")[:4] or None,
         "score": round(r.get("vote_average") or 0, 1) or None,
@@ -897,13 +935,26 @@ def media_discover():
         return jsonify({"error": "kind o list inválidos"}), 400
     t = "tv" if kind == "series" else "movie"
     genre = (request.args.get("genre") or "").strip()
-    page = int(request.args.get("page") or 1)
+    year = (request.args.get("year") or "").strip()
     try:
-        if genre.isdigit():
+        page = int(request.args.get("page") or 1)
+        score = float(request.args.get("score") or 0)
+        if not 1 <= page <= 500 or not 0 <= score <= 10 or (year and (not year.isdigit() or not 1895 <= int(year) <= 2200)) or (genre and not genre.isdigit()):
+            raise ValueError()
+    except ValueError:
+        return jsonify({"error": "Filtros de descubrimiento inválidos"}), 400
+    try:
+        if genre or year or score:
             # Filtrado por género: /discover/{t} con el orden derivado del pill de lista.
-            params = {"with_genres": genre, "sort_by": _GENRE_SORT.get(which, "popularity.desc"),
+            params = {"sort_by": _GENRE_SORT.get(which, "popularity.desc"),
                       "page": page}
-            if which == "top":
+            if genre:
+                params["with_genres"] = genre
+            if year:
+                params["first_air_date_year" if t == "tv" else "primary_release_year"] = int(year)
+            if score:
+                params["vote_average.gte"] = score
+            if which == "top" or score:
                 params["vote_count.gte"] = 200   # evita el "10 de dos votos"
             raw = _tmdb(f"discover/{t}", **params)
         else:
@@ -937,6 +988,8 @@ def media_discover():
             "title_original": x.get("original_name") or x.get("original_title") or "",
             "year": int(date[:4]) if date[:4].isdigit() else None,
             "overview": x.get("overview") or "",
+            "banner": f"https://image.tmdb.org/t/p/original{x['backdrop_path']}" if x.get("backdrop_path") else "",
+            "rating": round(x.get("vote_average") or 0, 1),
             "poster": f"{_TMDB_IMG}{x['poster_path']}" if x.get("poster_path") else "",
             "score": round(x.get("vote_average") or 0, 1),
             # Ausente (no `false`) si no se pudo consultar la biblioteca: ver `_library_tmdb_ids`.
@@ -1137,6 +1190,9 @@ def media_releases():
             return jsonify({"error": f"Prowlarr: {e}"[:200]}), 502
 
     out.sort(key=lambda x: (x["rejected"], -(x["seeders"] or 0)))
+    from api.media_batch import offer_release
+    for release in out:
+        offer_release(release, kind, ident, request.args.get('season'))
     # Una lista vacía SIEMPRE viaja con el estado de los indexers: sin esto, "el indexer está
     # caído" y "no existe ese episodio" se ven exactamente igual en la pantalla.
     return jsonify({"releases": out, "via_prowlarr": via_prowlarr,
@@ -1220,6 +1276,25 @@ def media_library_remove(kind, item_id):
     d = request.get_json(silent=True) or {}
     k = KINDS[kind]
     cfg = APPS[k["app"]]
+    if kind == 'movie' and d.get('delete_files'):
+        try:
+            try:
+                movie = _get("radarr", f"movie/{item_id}")
+            except Exception as e:
+                if getattr(getattr(e, "response", None), "status_code", None) != 404:
+                    raise
+            else:
+                _clean_movie_torrents(item_id, movie)
+        except Exception as e:
+            record_error("media", e, op="library_remove_movie_torrents", movie=item_id)
+            return jsonify(error="No se pudo limpiar la descarga de la película. La ficha se conserva para que puedas reintentar."), 502
+    if kind == 'series':
+        from api.media_batch_jobs import cancel_for
+        try:
+            batch_hashes = cancel_for(item_id)
+        except Exception as exc:
+            record_error('media', exc, op='batch_cancel_before_remove')
+            return jsonify(error='No se pudo detener la importación selectiva; no se quitó la serie.'), 409
     params = {
         "deleteFiles": str(bool(d.get("delete_files", False))).lower(),
         "addImportListExclusion": str(bool(d.get("exclude", False))).lower(),
@@ -1246,6 +1321,10 @@ def media_library_remove(kind, item_id):
             for key in gone:
                 prog.pop(key, None)
             _prog_write(prog)
+    if kind == 'series' and d.get('delete_files') and batch_hashes:
+        deleted_torrents, failed_torrents = _drop_torrents(batch_hashes)
+        if failed_torrents:
+            return jsonify(error='La ficha se quitó, pero no se pudieron eliminar todos los torrents selectivos.'), 502
     return jsonify({"ok": True, "progress_cleared": len(gone)})
 
 
@@ -1254,12 +1333,16 @@ def media_library():
     """Series + películas ya seguidas. Cada lista falla por separado a propósito: que Radarr
     esté caído no puede vaciar las series de Sonarr — un [] indistinguible de "no hay nada"
     es el error más caro del proyecto (ver la regla "falló ≠ no había")."""
+    from api.media_library_progress import library_progress
+    progress = library_progress(_prog_read())
     out = {"series": [], "movies": [], "errors": {}}
     for which, key, norm in (("sonarr", "series", _norm_series),
                              ("radarr", "movies", _norm_movie)):
         try:
             out[key] = sorted((norm(x) for x in _get(which, key if which == "sonarr" else "movie")),
                               key=lambda x: x["title"].lower())
+            for item in out[key]:
+                item.update(progress.get(f"{item['kind']}:{item['id']}", {"watched_count": 0, "last_watched_at": 0, "in_progress": False}))
         except Exception as e:
             record_error("media", e, op="library", app=which)
             out["errors"][which] = str(e)[:200]

@@ -1,4 +1,6 @@
 <script setup>
+import { usePrisma } from '@/lib/usePrisma'
+import { tintArtwork } from '@/lib/prismaPalette'
 /* Búsqueda universal + paleta de comandos (Ctrl/⌘+K).
  *
  * Abrir un manga costaba tres pasos (ir a Biblioteca → scroll → clic) aun sabiendo exactamente
@@ -21,6 +23,7 @@ import { imgProxy } from '@/lib/img'
 import { useModal } from '@/lib/useModal'
 import Icon from './Icon.vue'
 
+const prisma = usePrisma()
 const ui = useUiStore()
 const anime = useAnimeStore()
 const media = useMediaStore()
@@ -37,10 +40,21 @@ const listEl = ref(null)
 // Biblioteca de manga: una sola petición, la primera vez que se abre la paleta.
 const mangaLib = ref([])
 let libLoaded = false
+let generation = 0
+watch(() => ui.hiddenModeActive, () => {
+  generation++
+  mangaLib.value = []
+  libLoaded = false
+  close()
+})
 async function ensureLib() {
   if (libLoaded) return
   libLoaded = true
-  try { mangaLib.value = (await api.get('/api/library')) || [] } catch (_) { libLoaded = false }
+  const current = generation
+  try {
+    const items = await api.get('/api/library')
+    if (generation === current) mangaLib.value = items || []
+  } catch { if (generation === current) libLoaded = false }
 }
 
 // ── Comandos: derivados del sidebar, no una lista paralela que se quede vieja ──
@@ -95,7 +109,7 @@ const content = computed(() => {
      únicas que reanudan. Van con su etiqueta de dominio porque aquí se mezclan los cinco. */
   for (const it of home.continueAll) {
     out.push({
-      kind: 'resume', id: `rs:${it.key}`, title: it.title, cover: it.poster || it.art,
+      kind: 'resume', id: `rs:${it.key}`, title: it.title, cover: it.poster || it.art, banner: it.art,
       hint: `Continuar · ${it.label}`,
       icon: 'play',
       run: () => home.resume(it),
@@ -106,21 +120,21 @@ const content = computed(() => {
     const curso = enCurso.value.get(`manga:${m.name}`)
     out.push({
       kind: 'manga', id: `mg:${m.id}`, title: m.name, cover: m.cover,
-      hint: curso ? `Manga · continuar ${curso.label}` : `Manga · ${m.chapter_count || 0} capítulos`,
-      run: () => (curso ? home.resume(curso) : manga.open(m)),
+      hint: curso && !prisma.value ? `Manga · continuar ${curso.label}` : `Manga · ${m.chapter_count || 0} capítulos`,
+      run: () => (curso && !prisma.value ? home.resume(curso) : manga.open(m)),
     })
   }
   for (const a of anime.library) {
     const curso = enCurso.value.get(`anime:${a.id}`)
     out.push({
-      kind: 'anime', id: `an:${a.id}`, title: a.title, cover: a.cover,
-      hint: curso ? `Anime · continuar ${curso.label}` : 'Anime · abrir ficha',
-      run: () => (curso ? home.resume(curso) : (ui.goto('anime'), anime.openDetail(a))),
+      kind: 'anime', id: `an:${a.id}`, title: a.title, cover: a.cover, banner: a.banner,
+      hint: curso && !prisma.value ? `Anime · continuar ${curso.label}` : 'Anime · abrir ficha',
+      run: () => (curso && !prisma.value ? home.resume(curso) : (ui.goto('anime'), anime.openDetail(a))),
     })
   }
   for (const it of media.all) {
     out.push({
-      kind: 'media', id: `md:${it.kind}:${it.id}`, title: it.title, cover: it.poster,
+      kind: 'media', id: `md:${it.kind}:${it.id}`, title: it.title, cover: it.poster, banner: it.banner,
       hint: it.kind === 'movie' ? 'Película' : 'Serie',
       run: () => { ui.goto('media'); media.openDetail(it) },
     })
@@ -167,6 +181,7 @@ const results = computed(() => {
 
 watch(results, () => { sel.value = 0 })
 
+const current = computed(() => results.value[sel.value])
 function choose(r) {
   if (!r) return
   close()
@@ -175,6 +190,7 @@ function choose(r) {
 
 function close() { open.value = false }
 
+defineExpose({ show })
 async function show() {
   open.value = true
   q.value = ''
@@ -224,6 +240,13 @@ useModal(() => open.value, close, boxEl)
             <kbd class="cp__kbd">esc</kbd>
           </div>
 
+          <aside v-if="prisma && current" :key="current.id" class="cp__scene" data-artwork aria-hidden="true">
+            <img v-if="current.banner || current.cover" :src="imgProxy(current.banner || current.cover, 640)" alt=""
+                 :class="{ vertical: !current.banner }" @load="tintArtwork" @error="$event.target.hidden = true" />
+            <Icon v-else :name="current.icon || 'library'" :size="52" />
+            <strong>{{ current.title }}</strong>
+            <span>{{ current.hint }}</span>
+          </aside>
           <div v-if="results.length" ref="listEl" class="cp__list">
             <button v-for="(r, i) in results" :key="r.id" class="cp__row" :class="{ 'is-sel': i === sel }"
                     @click="choose(r)" @mousemove="sel = i">

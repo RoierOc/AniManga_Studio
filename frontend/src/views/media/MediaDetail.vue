@@ -1,27 +1,34 @@
 <script setup>
+import { useHeroAccent } from '@/lib/useHeroAccent'
+import { vHeroFrame } from '@/lib/heroFrame'
 /* Detalle de una serie o película, con la MISMA anatomía que `views/anime/AnimeDetail.vue`:
    hero con arte de fondo, póster con resplandor de su color dominante, barra de progreso,
    fila de acciones y pestañas (Episodios / Detalles).
 
-   Lo que no aplica, no se copia: aquí no hay estado de seguimiento (Sonarr no lo tiene),
-   ni franquicia, ni recomendaciones. Una película no tiene lista de episodios: enseña su
-   ficha y un botón de reproducir.
+   La consulta de catálogo permite añadir explícitamente; los controles de archivos y
+   episodios requieren una identidad local de Sonarr/Radarr.
 
    El reproductor es el NATIVO, reusado entero desde el store de anime; lo único propio es
    `progressKey` (dónde se guarda la posición). */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { api } from '@/lib/api'
 import { formatBytes, mediaStatusLabel } from '@/lib/format'
 import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
 import { useSubBatchStore } from '@/stores/subbatch'
+import SubtitleManagerButton from '@/components/subtitle/SubtitleManagerButton.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ContentToolbar from '@/components/ui/ContentToolbar.vue'
+import { rememberedRef, contextualRef } from '@/lib/viewMemory'
+import { ANIME_EPISODE_PAGE_SIZE, animeEpisodeWindow } from '@/lib/animeEpisodeWindow'
+import { loadMetadata } from '@/lib/cachedMetadata'
 import ReleasePicker from './ReleasePicker.vue'
 import MediaCard from '@/components/media/MediaCard.vue'
-import { imgProxy } from '@/lib/img'
+import { heroImage, imgProxy } from '@/lib/img'
 import { coverRGB, vivid } from '@/lib/coverColor'
 import { generos } from '@/lib/etiquetas'
 
@@ -39,18 +46,38 @@ function openSubBatch() {
   const titles = [item.title, item.original_title].filter(Boolean)
   const items = episodes.value
     .filter(e => e.has_file && e.path && e.season > 0)
-    .map(e => ({ episode: e.num, season: e.season, path: e.path, title: e.title, titles }))
+    .map(e => ({ episode: e.num, season: e.season, series_id: item.id, episode_id: e.id, path: e.path, title: e.title, titles }))
   if (!items.length) { ui.toast('No hay episodios descargados', 'info'); return }
   subbatch.openFor({ title: item.title, items })
 }
 const loading = ref(true)
 const error = ref('')
 const episodes = ref([])
-const season = ref(null)
-const tab = ref('eps')
+const season = contextualRef(() => `media:${props.item.kind}:${props.item.id}`, 'season', null)
+const tab = contextualRef(() => `media:${props.item.kind}:${props.item.id}`, 'tab', 'eps')
+const epView = rememberedRef('media:episodes:view', 'grid')
+const epFilter = contextualRef(() => `media:${props.item.kind}:${props.item.id}`, 'epFilter', 'all')
+const epSearch = contextualRef(() => `media:${props.item.kind}:${props.item.id}`, 'epSearch', '')
+const visibleCount = contextualRef(() => `media:${props.item.kind}:${props.item.id}`, 'visibleCount', ANIME_EPISODE_PAGE_SIZE)
+watch([season, epFilter, epSearch], () => { visibleCount.value = ANIME_EPISODE_PAGE_SIZE })
 const picker = ref(null)
 const posterFailed = ref(false)
 const artFailed = ref(false)
+const backdrop = computed(() => props.item.banner && !artFailed.value ? heroImage(props.item.banner) : '')
+const onBackdrop = useHeroAccent(backdrop, null, true)
+const maintenance = ref({ open: false, x: 0, y: 0, items: [] })
+
+function openMaintenance(ev) {
+  const rect = ev.currentTarget.getBoundingClientRect()
+  maintenance.value = { open: true, x: rect.right, y: rect.bottom, items: [
+    { section: 'Archivos y biblioteca' },
+    ...(props.item.size || isMovie.value ? [{
+      label: props.item.size ? `Liberar ${formatBytes(props.item.size)}` : 'Limpiar descarga',
+      icon: 'folder', action: freeSpace,
+    }] : []),
+    { label: 'Quitar de la biblioteca', icon: 'trash', danger: true, action: remove },
+  ] }
+}
 
 const isMovie = computed(() => props.item.kind === 'movie')
 
@@ -67,13 +94,20 @@ const pelicVista = computed(() => {
    deben retrasar la lista de episodios, que es a lo que has venido. */
 const related = ref({ collection: null, recommendations: [] })
 const relatedLoading = ref(false)
+const relatedError = ref('')
 watch(() => props.item.tmdb_id, async (id) => {
   related.value = { collection: null, recommendations: [] }
+  relatedError.value = ''
   if (!id) return          // sin id de TMDB no hay nada que pedir: no es un fallo, es que Sonarr
   relatedLoading.value = true      // no lo tiene emparejado
   try {
-    related.value = await api.get(`/api/media/related?kind=${props.item.kind}&tmdb_id=${id}`)
-  } catch { /* la ficha vive sin esto: no se anuncia un fallo por un bloque accesorio */ }
+    related.value = structuredClone(await loadMetadata(`/api/media/related?kind=${props.item.kind}&tmdb_id=${id}`))
+    for (const p of [...(related.value.collection?.items || []), ...related.value.recommendations]) {
+      const app = p.kind === 'movie' ? 'radarr' : 'sonarr'
+      if (store.loaded && !store.offline.includes(app)) p.already = !!store.catalogMatch(p)
+    }
+    if (Object.keys(related.value.errors || {}).length) relatedError.value = 'Parte de la información relacionada no está disponible ahora.'
+  } catch { relatedError.value = 'No se pudo cargar la información relacionada.' }
   finally { relatedLoading.value = false }
 }, { immediate: true })
 
@@ -97,14 +131,36 @@ watch(() => props.item.poster, async (cover) => {
 }, { immediate: true })
 
 const seasons = computed(() => [...new Set(episodes.value.map(e => e.season))].sort((a, b) => a - b))
-const shown = computed(() => episodes.value.filter(e => e.season === season.value))
-const pct = computed(() => props.item.total ? Math.min(100, props.item.have / props.item.total * 100) : 0)
+const shown = computed(() => episodes.value.filter(e => e.season === season.value)
+  .filter(e => epFilter.value === 'all' || (epFilter.value === 'downloaded' ? e.has_file
+    : epFilter.value === 'seen' ? epWatched(e) : !epWatched(e)))
+  .filter(e => `${e.num} ${e.title || ''}`.toLowerCase().includes(epSearch.value.trim().toLowerCase())))
+const episodeWindow = computed(() => animeEpisodeWindow(shown.value, visibleCount.value))
+watch([() => ui.taskTarget, loading], async ([target, pending]) => {
+  if (pending || target?.view !== 'media' || target.id !== props.item.id) return
+  ui.taskTarget = null
+  tab.value = 'eps'
+  const ep = episodes.value.find(e => String(e.id) === String(target.episodeId))
+  if (!ep) { ui.toast('No se pudo localizar el episodio en la ficha.', 'info'); return }
+  season.value = ep.season
+  epFilter.value = 'all'
+  epSearch.value = ''
+  await nextTick()
+  visibleCount.value = Math.max(visibleCount.value, shown.value.indexOf(ep) + 1)
+  await nextTick()
+  const row = document.querySelector(`[data-cine-episode="${CSS.escape(String(ep.id))}"]`)
+  row?.scrollIntoView({ block: 'center' })
+  row?.focus({ preventScroll: true })
+}, { immediate: true, flush: 'post' })
+
+const watchedCount = computed(() => episodes.value.filter(e => e.season > 0 && epWatched(e)).length)
+const regularCount = computed(() => episodes.value.filter(e => e.season > 0).length)
 
 /* "Continuar viendo": el episodio a medias, y si no hay, el primero sin ver que esté en disco.
    Mismo criterio que anime — un episodio a medias manda sobre el siguiente sin empezar. */
 const resumeEp = computed(() => {
   const eps = episodes.value.filter(e => e.has_file && e.season > 0)
-  return eps.find(e => e.pos > 0 && !e.watched) || eps.find(e => !e.watched) || null
+  return eps.find(e => epPos(e) > 0 && !epWatched(e)) || eps.find(e => !epWatched(e)) || null
 })
 
 const meta = computed(() => [
@@ -116,14 +172,14 @@ const meta = computed(() => [
 ].filter(Boolean))
 
 async function load() {
-  if (isMovie.value) { loading.value = false; return }
+  if (isMovie.value || props.item.catalog) { loading.value = false; return }
   loading.value = true; error.value = ''
   try {
     const d = await api.get(`/api/media/series/${props.item.id}/episodes`)
     episodes.value = d.episodes || []
     // Arrancar en la primera temporada REAL (la 0 son especiales) que tenga algo en disco.
     const withFile = episodes.value.filter(e => e.has_file && e.season > 0)
-    season.value = (withFile[0] || episodes.value.find(e => e.season > 0) || episodes.value[0])?.season ?? 1
+    if (season.value === null) season.value = (withFile[0] || episodes.value.find(e => e.season > 0) || episodes.value[0])?.season ?? 1
   } catch (e) {
     error.value = e?.body || e?.message || 'no se pudieron cargar los episodios'
   } finally { loading.value = false }
@@ -182,8 +238,8 @@ async function freeSpace() {
     title: 'Borrar archivos', danger: true,
     body: `Se borrará ${alcance} de «${props.item.title}».\n` +
           `${isMovie.value ? 'La película' : 'La serie'} y tu progreso se conservan; sólo se libera disco.\n` +
-          'También se quita el torrent: si no, qBittorrent sigue sembrando esos mismos bytes y ' +
-          'no se libera nada. Dejarás de sembrarlo.',
+          'También se quita el torrent con sus datos. Dejarás de sembrarlo.' +
+          (isMovie.value ? ' La película dejará de buscarse automáticamente hasta que la vuelvas a descargar.' : ''),
     confirmLabel: 'Borrar',
   })) return
   const d = await store.freeSpace(props.item, { season: soloTemp ? season.value : null })
@@ -209,7 +265,7 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
     <!-- ── Hero ─────────────────────────────────────────────────────────── -->
     <header class="dhero">
       <div class="dhero__bg">
-        <img v-if="item.banner && !artFailed" class="dhero__art" :src="imgProxy(item.banner)" alt=""
+        <img v-hero-frame v-if="backdrop" class="dhero__art" :src="backdrop" @load="onBackdrop" alt=""
              @error="artFailed = true" />
         <div v-else-if="item.poster" class="dhero__art dhero__art--blur"
              :style="{ backgroundImage: `url('${imgProxy(item.poster, 260)}')` }" />
@@ -232,24 +288,33 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
             <span v-for="(m, i) in meta" :key="i">{{ m }}</span>
           </p>
 
-          <div class="dhero__stats">
+          <div v-if="!item.catalog" class="dhero__stats">
             <span class="dhero__count">
               <strong>{{ item.have }}</strong> / {{ item.total || '?' }}
               {{ isMovie ? 'archivo' : 'episodios' }}
+              descargados
               <span v-if="item.size" class="dhero__disk"><Icon name="folder" :size="12" /> {{ formatBytes(item.size) }}</span>
             </span>
-            <div class="dhero__bar"><span :style="{ width: pct + '%' }" /></div>
+            <span v-if="!isMovie && regularCount" class="dhero__count">{{ watchedCount }} / {{ regularCount }} episodios vistos</span>
+            <div v-if="!isMovie && regularCount" class="dhero__bar" role="progressbar" aria-label="Progreso de visionado" :aria-valuenow="watchedCount" :aria-valuemax="regularCount" aria-valuemin="0"><span :style="{ width: Math.min(100, watchedCount / regularCount * 100) + '%' }" /></div>
           </div>
 
           <p v-if="item.overview" class="dhero__ov">{{ item.overview }}</p>
+          <p v-if="item.catalog && item.genres?.length" class="dhero__meta">{{ generos(item.genres).join(' · ') }}</p>
 
-          <div class="dhero__mgmt">
+          <div v-if="item.catalog" class="dhero__mgmt">
+            <button class="mbtn mbtn--accent" :disabled="!!store.adding" :aria-busy="!!store.adding" @click="store.addCatalog(item)">
+              <Icon :name="store.adding ? 'refresh' : 'plus'" :size="14" />
+              {{ store.adding ? 'Añadiendo…' : 'Añadir a biblioteca' }}
+            </button>
+          </div>
+          <div v-else class="dhero__mgmt">
             <button v-if="isMovie && item.have" class="mbtn mbtn--accent" @click="store.playMovie(item)">
               <Icon name="play" :size="14" /> Ver ahora
             </button>
             <button v-else-if="resumeEp" class="mbtn mbtn--accent" @click="play(resumeEp)">
               <Icon name="play" :size="14" />
-              {{ resumeEp.pos > 0 ? 'Continuar' : 'Ver' }} {{ epLabel(resumeEp) }}
+              {{ epPos(resumeEp) > 0 ? 'Continuar' : 'Ver' }} {{ epLabel(resumeEp) }}
             </button>
 
             <!-- En una película el gesto vive aquí, porque no hay lista de episodios donde ponerlo. -->
@@ -266,17 +331,11 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
             <button v-if="isMovie && item.have" class="mbtn" @click="store.movieSubs(item)">
               <Icon name="globe" :size="14" /> Subtítulos ES
             </button>
-            <button v-else-if="!isMovie && item.have" class="mbtn" @click="openSubBatch"
-                    data-tip="Buscar o traducir subtítulos en español de varios episodios">
-              <Icon name="globe" :size="14" /> Subtítulos ES (lote)
-            </button>
+            <SubtitleManagerButton v-else-if="!isMovie && item.have" :title="item.title" @open="openSubBatch" />
             <!-- Liberar espacio NO es eliminar: la serie y tu progreso se quedan, sólo se van
                  los archivos. Por eso vive separado del botón rojo. -->
-            <button v-if="item.size" class="mbtn" @click="freeSpace">
-              <Icon name="folder" :size="14" /> Liberar {{ formatBytes(item.size) }}
-            </button>
-            <button class="mbtn mbtn--danger" @click="remove">
-              <Icon name="trash" :size="14" /> Quitar
+            <button class="mbtn" aria-label="Mantenimiento" aria-haspopup="menu" :aria-expanded="maintenance.open" data-tip="Mantenimiento" @click="openMaintenance">
+              <span aria-hidden="true">•••</span>
             </button>
           </div>
         </div>
@@ -284,14 +343,14 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
     </header>
 
     <!-- Una película no tiene lista de episodios: el hero ya lo dice todo. -->
-    <template v-if="!isMovie">
+    <template v-if="!isMovie && !item.catalog">
       <nav class="dtabs">
         <button class="dtabs__t" :class="{ 'is-active': tab === 'eps' }" @click="tab = 'eps'">Episodios</button>
         <button class="dtabs__t" :class="{ 'is-active': tab === 'info' }" @click="tab = 'info'">Detalles</button>
       </nav>
 
-      <Spinner v-if="loading" />
-      <ErrorState v-else-if="error" title="No se pudieron cargar los episodios."
+      <Spinner v-if="tab === 'eps' && loading" />
+      <ErrorState v-else-if="tab === 'eps' && error" title="No se pudieron cargar los episodios."
                   :detail="error" @retry="load()" />
 
       <template v-else-if="tab === 'eps'">
@@ -305,14 +364,26 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
           </div>
         </div>
 
-        <ul class="eps">
-          <li v-for="ep in shown" :key="ep.id" class="ep"
+        <ContentToolbar :filters="[{ id: 'all', label: 'Todos' }, { id: 'downloaded', label: 'Descargados' }, { id: 'seen', label: 'Vistos' }, { id: 'pending', label: 'Pendientes' }]"
+                        v-model:filter="epFilter" v-model:search="epSearch" search-placeholder="Buscar episodio…">
+          <template #extra>
+            <div class="sorts" role="group" aria-label="Vista de episodios">
+              <button class="sort" :class="{ 'is-active': epView === 'grid' }" :aria-pressed="epView === 'grid'" aria-label="Tarjetas" data-tip="Tarjetas" @click="epView = 'grid'"><Icon name="grid" :size="15" /></button>
+              <button class="sort" :class="{ 'is-active': epView === 'list' }" :aria-pressed="epView === 'list'" aria-label="Lista" data-tip="Lista" @click="epView = 'list'"><Icon name="menu" :size="15" /></button>
+            </div>
+          </template>
+        </ContentToolbar>
+        <EmptyState v-if="!shown.length" icon="film" title="No hay episodios con estos filtros">
+          <template #action><button @click="epFilter = 'all'; epSearch = ''">Limpiar filtros</button></template>
+        </EmptyState>
+        <ul v-else class="eps" :class="{ 'eps--cards': epView === 'grid' }">
+          <li v-for="ep in episodeWindow.episodes" :key="`${ep.season}:${ep.id}`" class="ep" :data-cine-episode="ep.id" tabindex="-1"
               :class="{ 'is-off': !ep.has_file, 'is-cur': resumeEp && ep.id === resumeEp.id }">
             <!-- Miniatura del episodio (screenshot de TVDB). Sin ella el listado era una
                  columna de texto; con ella se reconoce el capítulo de un vistazo, como en anime.
                  Si no hay imagen se cae al número, no a un hueco gris. -->
             <button class="ep__thumb" :disabled="!ep.has_file"
-                    :data-tip="ep.has_file ? 'Reproducir' : 'No descargado'" @click="play(ep)">
+                    :aria-label="`${ep.has_file ? 'Reproducir' : 'No descargado'} · ${epLabel(ep)} · ${ep.title || ''}`" :data-tip="ep.has_file ? 'Reproducir' : 'No descargado'" @click="play(ep)">
               <img v-if="ep.still" :src="imgProxy(ep.still)" :alt="ep.title" loading="lazy" decoding="async" />
               <span v-else class="ep__thumbph">{{ epLabel(ep) }}</span>
               <span class="ep__thumbgo"><Icon :name="ep.has_file ? 'play' : 'download'" :size="16" /></span>
@@ -339,22 +410,23 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
               <!-- Marcar a mano: lo que ves fuera de la app, o el episodio que dejaste al 95 %,
                    no tienen otra forma de quedar bien registrados. Mismo gesto que en Mi Anime. -->
               <button class="ep__icon" :class="{ 'is-on': epWatched(ep) }"
-                      :data-tip="epWatched(ep) ? 'Marcar como NO visto' : 'Marcar como visto'"
+                      :aria-label="`${epWatched(ep) ? 'Marcar como no visto' : 'Marcar como visto'} · ${epLabel(ep)}`" :data-tip="epWatched(ep) ? 'Marcar como NO visto' : 'Marcar como visto'"
                       @click="store.setWatched(`series:${item.id}:${ep.id}`, !epWatched(ep), ep.duration,
                                                { title: item.title, cover: item.poster, episode: ep.num })">
                 <Icon name="check" :size="13" />
               </button>
-              <button v-if="ep.has_file" class="ep__icon" data-tip="Buscar subtítulos en español"
+              <button v-if="ep.has_file" class="ep__icon" :aria-label="`Subtítulos · ${epLabel(ep)}`" data-tip="Buscar subtítulos en español"
                       @click="store.openSubs(item, ep)">
                 <Icon name="globe" :size="13" />
               </button>
-              <button class="ep__icon" :data-tip="ep.has_file ? 'Descargar otra versión' : 'Elegir torrent'"
+              <button class="ep__icon" :aria-label="`Elegir torrent · ${epLabel(ep)}`" :data-tip="ep.has_file ? 'Descargar otra versión' : 'Elegir torrent'"
                       @click="pickEpisode(ep)">
                 <Icon name="download" :size="13" />
               </button>
             </div>
           </li>
         </ul>
+        <button v-if="episodeWindow.hasMore" class="mbtn eps__more" @click="visibleCount = episodeWindow.nextCount">Mostrar más episodios · {{ episodeWindow.episodes.length }} / {{ shown.length }}</button>
       </template>
 
       <div v-else class="info">
@@ -373,6 +445,7 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
 
     <!-- Fuera del `v-if="!isMovie"` a propósito: la saga es justo lo que una PELÍCULA necesita
          («las tres de Dune, en orden»), y ahí dentro no la vería nunca. -->
+    <p v-if="relatedError" class="info" role="status">{{ relatedError }}</p>
     <section v-if="related.collection?.items?.length" class="rel">
       <header class="rel__head">
         <h3 class="rel__title">{{ related.collection.name }}</h3>
@@ -388,7 +461,7 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
                    :play-label="esEsta(p) ? '' : (p.already ? 'Ya la tienes' : 'Añadir')"
                    :play-icon="p.already ? 'check' : 'plus'" :play-done="!!p.already"
                    :play-busy="store.adding === p.tmdb_id" alt-label=""
-                   @open="añadir(p)" @play="añadir(p)" />
+                   @open="store.openCatalog(p)" @play="añadir(p)" />
       </div>
     </section>
 
@@ -407,15 +480,17 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
                    :play-label="p.already ? 'Ya la tienes' : 'Añadir'"
                    :play-icon="p.already ? 'check' : 'plus'" :play-done="!!p.already"
                    :play-busy="store.adding === p.tmdb_id" alt-label=""
-                   @open="añadir(p)" @play="añadir(p)" />
+                   @open="store.openCatalog(p)" @play="añadir(p)" />
       </div>
     </section>
 
     <ReleasePicker v-if="picker" v-bind="picker" @close="picker = null" @grabbed="load" />
+    <ContextMenu v-model:open="maintenance.open" :x="maintenance.x" :y="maintenance.y" :items="maintenance.items" />
   </div>
 </template>
 
 <style scoped>
+[data-cine-episode]:focus { outline: 2px solid var(--azure); outline-offset: 2px; }
 .mdet { display: block; }
 
 /* ── Hero ──────────────────────────────────────────────────────────────── */
@@ -470,6 +545,7 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
 .mbtn--accent { background: var(--azure); border-color: transparent; color: #fff; font-weight: 600; }
 .mbtn--accent:hover { background: var(--azure-bright); box-shadow: var(--glow-azure); color: #fff; }
 .mbtn--danger:hover { color: var(--danger); border-color: var(--danger); }
+.mbtn:disabled { opacity: .55; cursor: default; transform: none; }
 
 /* ── Pestañas ──────────────────────────────────────────────────────────── */
 .dtabs { display: flex; gap: var(--s-5); padding: 0 var(--s-6); margin-bottom: var(--s-4);
@@ -491,6 +567,13 @@ function epWatched(ep) { const l = live(ep); return l ? l.watched : !!ep.watched
   transition: border-color var(--t-fast), transform var(--t-fast); }
 .ep:hover { border-color: var(--line-strong); transform: translateX(2px); }
 .ep.is-off { opacity: .62; }
+.eps--cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); gap: var(--s-4); }
+.eps--cards .ep { flex-direction: column; padding: var(--s-3); }
+.eps--cards .ep__thumb { width: 100%; }
+.eps--cards .ep__main { width: 100%; }
+.eps--cards .ep__acts { margin-top: auto; }
+.eps--cards .ep__title { align-items: baseline; flex-wrap: wrap; }
+.eps__more { display: flex; margin: 0 auto var(--s-6); }
 /* El que retomarías se distingue por un filo azul, no por un texto más: se ve de un vistazo. */
 .ep.is-cur { border-color: color-mix(in srgb, var(--azure) 55%, transparent);
   box-shadow: inset 3px 0 0 var(--azure-bright); }

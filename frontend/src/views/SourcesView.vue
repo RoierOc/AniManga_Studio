@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useSourcesStore } from '@/stores/sources'
 import { useUiStore } from '@/stores/ui'
+import SourceSelector from '@/components/manga/SourceSelector.vue'
 import SourceDetailModal from '@/components/manga/SourceDetailModal.vue'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
@@ -110,20 +111,7 @@ async function copiar(t) {
         </button>
       </label>
 
-      <!-- Source filter chips -->
-      <div v-if="store.sources.length" class="srcsel">
-        <button class="schip" :class="{ 'is-active': store.allSourcesSelected }"
-          @click="store.allSourcesSelected ? store.clearAll() : store.selectAll()">
-          Todas
-          <span v-if="store.allSourcesSelected" class="schip__cnt">{{ store.selectedCount }}</span>
-        </button>
-        <button v-for="s in store.sources" :key="s.id" class="schip"
-          :class="{ 'is-active': store.activeSources.includes(s.id) }"
-          @click="store.toggleSource(s.id)">
-          <img v-if="s.iconUrl" :src="s.iconUrl" class="schip__ic" referrerpolicy="no-referrer" /> {{ s.name }}
-          <span class="schip__lang">{{ s.lang }}</span>
-        </button>
-      </div>
+      <SourceSelector v-if="store.sources.length" :sources="store.sources" :selected="store.activeSources" @toggle="store.toggleSource" @all="store.selectAll" @clear="store.clearAll" />
 
       <!-- Progress bar (search or popular) -->
       <div v-if="(store.searching || store.popularLoading) && store.progress.total" class="prog">
@@ -263,13 +251,6 @@ async function copiar(t) {
 .bigbox__pop { display: inline-flex; align-items: center; gap: 0.375rem; padding: var(--s-2) var(--s-4); border-radius: var(--r-sm); font-size: var(--fs-sm); font-weight: 500; color: var(--ink-soft); border: 1px solid var(--line); white-space: nowrap; transition: all var(--t-fast); flex-shrink: 0; }
 .bigbox__pop:hover { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); background: color-mix(in srgb, var(--amber) 8%, transparent); }
 
-.srcsel { display: flex; gap: var(--s-2); flex-wrap: wrap; margin: var(--s-4) 0; }
-.schip { display: inline-flex; align-items: center; gap: 0.375rem; padding: 0.3125rem 0.75rem; border-radius: var(--r-pill); font-size: var(--fs-xs); color: var(--ink-soft); border: 1px solid var(--line); transition: all var(--t-fast); }
-.schip:hover { color: var(--ink); border-color: var(--line-strong); }
-.schip.is-active { background: var(--azure-haze); border-color: var(--azure); color: var(--azure-bright); }
-.schip__ic { width: 1rem; height: 1rem; border-radius: 3px; }
-.schip__lang { font-family: var(--font-mono); font-size: var(--fs-2xs); opacity: .6; text-transform: uppercase; }
-.schip__cnt { display: inline-flex; align-items: center; justify-content: center; min-width: 1.125rem; height: 1rem; padding: 0 4px; border-radius: var(--r-pill); font-size: 0.625rem; font-weight: 700; background: var(--azure); color: #fff; }
 
 .prog { display: flex; align-items: center; gap: var(--s-3); margin-bottom: var(--s-4); }
 .prog__bar { flex: 1; height: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }

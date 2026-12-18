@@ -8,4 +8,6 @@ pydantic==2.13.4
 requests==2.33.1
 numpy==2.4.3
 pillow==12.1.1
-opencv-python-headless==5.0.0.93
+opencv-python-headless==4.13.0.92
+ffsubsync==0.4.32
+pysubs2==1.8.1

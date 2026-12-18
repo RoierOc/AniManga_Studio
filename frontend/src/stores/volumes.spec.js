@@ -30,6 +30,10 @@ function withChapters(nums) {
 beforeEach(() => { setActivePinia(createPinia()); vi.clearAllMocks() })
 
 describe('mapeo de tomo → capítulos locales', () => {
+  it('el tomo parcial solo selecciona capítulos asociados, no inventa los intermedios', () => {
+    const s = withChapters([73, 73.5, 74])
+    expect(s._mapVolumeToLocal({ volume: '9', chapters: ['73', '74'], coveragePartial: true }).selected).toEqual(['73', '74'])
+  })
   it('selecciona solo los caps locales dentro del rango del tomo', () => {
     const s = withChapters([1, 2, 3, 4, 5])
     s.mdex.volumes = [{ volume: '1', label: 'Tomo 1', chapters: ['1', '2', '3'] }]
@@ -64,6 +68,40 @@ describe('volumePlan()', () => {
 })
 
 describe('exportAllVolumes()', () => {
+  it('una selección vacía no equivale a exportar todos', async () => {
+    const s = withChapters([1])
+    s.mdex.volumes = [{ volume: '1', chapters: ['1'] }]
+    expect((await s.exportAllVolumes({ volumes: [] })).queued).toBe(0)
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('no encola el manga equivocado si cambia la ficha mientras se obtiene la portada', async () => {
+    const s = withChapters([1])
+    s.mdex.volumes = [{ volume: '1', chapters: ['1'] }]
+    s.mdex.covers = [{ volume: '1', url: 'portada' }]
+    api.post.mockImplementation(async url => {
+      if (url === '/api/mangadex/cover_b64') { s.current = { id: 'otra', name: 'Otra' }; return { b64: 'datos' } }
+      return { task_id: 'x' }
+    })
+    expect((await s.exportAllVolumes({ volumes: ['1'] })).queued).toBe(0)
+    expect(api.post.mock.calls.filter(c => c[0] === '/api/export/start')).toHaveLength(0)
+  })
+
+  it('solo exporta los tomos elegidos y conserva las exclusiones explícitas durante el lote', async () => {
+    api.post.mockResolvedValue({ task_id: 'x' })
+    const s = withChapters([1, 2, 3, 4])
+    s.mdex.volumes = [
+      { volume: '1', chapters: ['1', '2'] },
+      { volume: '2', chapters: ['3', '4'] },
+    ]
+    s.excludedPages = ['otra.jpg']
+    const result = await s.exportAllVolumes({ volumes: ['2'], excludePages: ['color.jpg'], coverPerVolume: false, codec: 'webp', quality: 100 })
+    expect(result).toEqual({ queued: 1, planned: 1 })
+    const calls = api.post.mock.calls.filter(c => c[0] === '/api/export/start')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][1]).toMatchObject({ chapters: ['3', '4'], exclude_pages: ['color.jpg'], codec: 'webp', quality: 100 })
+  })
+
   it('encola una exportación por tomo con sus capítulos', async () => {
     api.post.mockResolvedValue({ task_id: 'x' })
     const s = withChapters([1, 2, 3, 4])
@@ -122,6 +160,29 @@ describe('_tomoName: el CBZ lleva el nombre de la obra', () => {
  * volumen no esté en el mapa. Las ediciones francesas y alemanas se numeran «1.1», «3.1», «12.1»
  * → chips de tomo que no casan con ningún capítulo. */
 describe('portadas en otros idiomas no inventan tomos', () => {
+  it('complementa con MangaUpdates cuando MangaDex no tiene capítulos y conserva cobertura parcial', async () => {
+    const s = withChapters([1, 2])
+    s.resolveMdexId = async () => null
+    api.get.mockResolvedValue({ volumes: [{ volume: '1', chapters: ['1', '2'], source: 'mangaupdates', coveragePartial: true }], source: { status: 'ok' } })
+    await s.loadMdexVolumes()
+    expect(s.mdex.evidenceStatus).toBe('ok')
+    expect(s.volumePlan()[0]).toMatchObject({ chapters: ['1', '2'], coveragePartial: true, complete: false })
+  })
+
+  it('un fallo de MangaUpdates conserva los rangos de MangaDex y muestra el error', async () => {
+    const s = withChapters([1])
+    s.resolveMdexId = async () => 'X'
+    api.get.mockImplementation(async url => {
+      if (url.includes('/volume_metadata?')) throw new Error('sin red')
+      if (url.includes('/volumes/')) return [{ volume: '1', chapters: ['1'] }]
+      return []
+    })
+    await s.loadMdexVolumes()
+    expect(s.mdex.evidenceStatus).toBe('error')
+    expect(s.mdex.evidenceError).toContain('conservan')
+    expect(s.volumePlan()[0].complete).toBe(true)
+  })
+
   it('descarta las portadas fr/de antes de derivar tomos', async () => {
     const s = withChapters([1, 2])
     s.mdex.id = 'X'

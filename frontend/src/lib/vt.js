@@ -48,14 +48,36 @@ function clearMark() {
    `manga.open()`, el `await api.get(.../${this.current.id})` de la línea siguiente corría con el
    `current` ANTERIOR (o `null` en la primera apertura), reventaba dentro del `try` y el modal
    decía «No se pudieron cargar los capítulos» sin haber pedido nada. */
-export function vtGo(mutate) {
+export function vtGo(mutate, returnKey = null, returnY = null) {
   const run = async () => { await mutate(); clearMark(); await nextTick() }
   if (!supportsVT || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
     return run()
   }
   // Si otra navegación interrumpe la transición, `.finished`/`.ready` se rechazan con AbortError:
   // sin este catch sale como error no manejado en consola (y no significa nada).
-  const t = document.startViewTransition(run)
+  let destination
+  const t = document.startViewTransition(async () => {
+    await run()
+    if (returnKey == null) return
+    // Chromium suspende requestAnimationFrame mientras captura la transición.
+    if (returnY != null) window.scrollTo({ top: returnY, behavior: 'instant' })
+    const card = document.querySelector(`.mcard[data-grid-key="${CSS.escape(String(returnKey))}"]`)
+    const img = card?.querySelector('.mcard__img')
+    if (!img) return
+    const rect = img.getBoundingClientRect()
+    if (rect.bottom <= 0 || rect.top >= innerHeight) return
+    // Una portada recién montada puede seguir en carga diferida aunque esté en caché.
+    if (!img.complete) {
+      img.loading = 'eager'
+      await Promise.race([img.decode().catch(() => {}), new Promise(resolve => setTimeout(resolve, 80))])
+    }
+    if (!img.naturalWidth || !img.isConnected) return
+    destination = img
+    img.style.viewTransitionName = 'detail-poster'
+  })
+  if (returnKey != null) t.ready.finally(() => {
+    if (destination && destination !== marked) destination.style.viewTransitionName = ''
+  }).catch(() => {})
   t.ready?.catch(() => {})
   t.finished?.catch(() => {})
   // `updateCallbackDone` = el DOM ya está mutado; la animación sigue después, sin bloquear.

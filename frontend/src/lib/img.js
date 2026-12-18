@@ -6,6 +6,7 @@
  * hosts, so keeping the check here too avoids ever sending an unrelated
  * URL to our own /api/img endpoint. */
 import { ref } from 'vue'
+import { animeEpisodeKey } from './anime'
 
 const ALLOWED_HOSTS = new Set(['image.tmdb.org', 's4.anilist.co', 'uploads.mangadex.org', 'images.mangabaka.dev', 'cdn.mangabaka.dev', 'artworks.thetvdb.com', 'cdn.myanimelist.net'])
 const revisions = ref(new Map())
@@ -30,6 +31,11 @@ export function setImageRevisions(animes) {
 function versionParam(url, revision) {
   const value = revision ?? revisions.value.get(url)
   return value === undefined || value === null || value === '' ? '' : `&v=${encodeURIComponent(value)}`
+}
+
+// El ancho máximo del proxy de miniaturas es 900. Los fondos necesitan el original.
+export function heroImage(url) {
+  return imgProxy(url?.replace(/^https:\/\/image\.tmdb\.org\/t\/p\/w\d+\//i, 'https://image.tmdb.org/t/p/original/'))
 }
 
 /* `w` = ancho CSS al que se va a PINTAR la imagen (no el del archivo). El backend sirve una
@@ -128,4 +134,9 @@ export function imgThumb(url, w = 28, revision = null) {
     if (!ALLOWED_HOSTS.has(new URL(url).hostname.toLowerCase())) return null
   } catch { return null }
   return `/api/img?u=${encodeURIComponent(url)}&w=${w}${versionParam(url, revision)}`
+}
+
+export function resumeThumb({ anime, ep }) {
+  if (!ep.in_local && !(ep.in_qbt && ep.progress >= 100)) return ''
+  return animeThumb(anime.id, ep.num, ep.ep_type, animeEpisodeKey(ep))
 }

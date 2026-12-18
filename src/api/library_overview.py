@@ -5,9 +5,10 @@ emparejamiento por id compuesto, por id y, en último término, por título en m
 correcto es el backend, donde ya viven `manga_identity.py` y `source_identity.py` — el navegador
 no tiene por qué saber cómo se decide que una carpeta y una entrada seguida son la misma obra.
 
-Módulo separado para mantener acotadas las responsabilidades de `library.py`.
+Módulo aparte a propósito: `library.py` ya pasa de 900 líneas.
 """
 from api.observability import record_error
+from api.manga_covers import cover_url
 
 
 def _key(title: str) -> str:
@@ -30,22 +31,27 @@ def _identity(folder: str) -> dict:
     if not folder:
         return {}
     from api.roots import series_dirs
-    # En cualquiera de sus discos: la identidad se escribió junto a las páginas, y si la obra
-    # vive sólo en el segundo disco, mirar el principal la daría por no identificada.
-    p = next((d / '.identity.json' for d in series_dirs(folder)
-              if (d / '.identity.json').exists()), None)
-    if p is None:
-        return {}
-    try:
-        import json
-        data = json.loads(p.read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else {}
-    except Exception as e:
-        record_error('library_overview', e, op='identity', folder=folder)
-        return {}
+    return read_folder_identity(folder, series_dirs(folder))
 
 
-def build_overview(folders: list, tracked: list) -> list:
+def read_folder_identity(folder, dirs):
+    """Conserva solo los identificadores de la primera raíz con identidad."""
+    import json
+    for directory in dirs:
+        try:
+            data = json.loads((directory / '.identity.json').read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return {k: data[k] for k in ('al_id', 'md_uuid') if k in data}
+            return {}
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            record_error('library_overview', e, op='identity', folder=folder)
+            return {}
+    return {}
+
+
+def build_overview(folders: list, tracked: list, *, identities=None) -> list:
     """Cruza las carpetas del disco con las obras seguidas (`local_library.json`).
 
     `folders`  — salida de `GET /api/library` (carpetas medidas).
@@ -54,11 +60,15 @@ def build_overview(folders: list, tracked: list) -> list:
     Devuelve las carpetas enriquecidas con su estado de seguimiento + las obras seguidas de las
     que aún no has descargado nada (`trackedOnly`), que si no serían invisibles.
     """
+    # El archivo conserva el orden de alta incluso para fechas antiguas sin hora.
+    order = {}
     by_id, by_name = {}, {}
-    for t in (tracked or []):
+    for index, t in enumerate(tracked or [], 1):
         if not isinstance(t, dict):
             continue
         by_id[t.get('id')] = t
+        if t.get('added_at'):
+            order[t.get('id')] = index
         k = _key(t.get('title'))
         if k:
             by_name[k] = t
@@ -83,13 +93,18 @@ def build_overview(folders: list, tracked: list) -> list:
         if t:
             matched.add(t.get('id'))
         kind = (t or {}).get('kind') or 'mangadex'
-        ident = _identity(m.get('name'))
+        ident = _identity(m.get('name')) if identities is None else identities.get(m.get('name'), {})
         out.append({
             **m,
+            'cover': m.get('cover') or (cover_url(m['name'], (t or {}).get('cover'), ident.get('al_id'))
+                                      if ident.get('al_id') else None),
             # El uuid de la entrada seguida manda; si no la hay, el VERIFICADO de la carpeta. Al
             # revés no: lo seguido es lo que el usuario eligió, la identidad es lo que dedujimos.
             'mdId': (t.get('id') if (t and kind == 'mangadex') else None) or ident.get('md_uuid'),
             'trackedId': (t or {}).get('id'),
+            'tracked_title': (t or {}).get('title'),
+            'added_at': (t or {}).get('added_at') or sm.get('imported_at'),
+            'added_order': order.get((t or {}).get('id'), 0),
             'status': (t or {}).get('status') or '',
             # El al_id (AniList) sale de la entrada seguida si la hay y, si no, de la identidad
             # canónica que ya vive en la carpeta (`.identity.json`). Sin esto, una obra DESCARGADA
@@ -117,9 +132,11 @@ def build_overview(folders: list, tracked: list) -> list:
         out.append({
             'id': t.get('title'), 'name': t.get('title'),
             'chapter_count': 0, 'image_count': 0, 'page_count': 0, 'upscaled': 0,
-            'cover': t.get('cover'),
+            'cover': cover_url(t['title'], t.get('cover'), t.get('al_id')),
             'mdId': t.get('id') if kind == 'mangadex' else None,
             'trackedId': t.get('id'), 'trackedOnly': True,
+            'added_at': t.get('added_at'),
+            'added_order': order.get(t.get('id'), 0),
             'status': t.get('status') or '',
             'al_id': t.get('al_id'),
             'kind': t.get('kind'), 'novel': t.get('novel'),

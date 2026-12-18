@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted } from 'vue'
 import { useMangaStore } from '@/stores/manga'
+import { useUiStore } from '@/stores/ui'
 import { relativeTime } from '@/lib/format'
 import { imgProxy } from '@/lib/img'
 import Icon from '@/components/ui/Icon.vue'
@@ -11,6 +12,7 @@ import ErrorState from '@/components/ui/ErrorState.vue'
 const props = defineProps({ open: { type: Boolean, default: false } })
 const emit = defineEmits(['close'])
 const store = useMangaStore()
+const ui = useUiStore()
 
 onMounted(() => { if (!store.historyLoaded) store.loadHistory() })
 
@@ -28,6 +30,7 @@ function continueReading(h) {
           <button class="modal__x" @click="emit('close')"><Icon name="close" :size="18" /></button>
           <header class="modal__head">
             <h2>Historial</h2>
+            <button class="clear" @click="emit('close'); ui.goto('historyCalendar')"><Icon name="clock" :size="13" /> Calendario</button>
             <button v-if="store.history.length" class="clear" @click="store.clearHistory()">
               <Icon name="close" :size="13" /> Limpiar
             </button>

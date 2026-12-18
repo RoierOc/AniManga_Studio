@@ -39,7 +39,8 @@ try:
 except Exception:
     pass
 
-from api.runtime import MANGA_DIR, UPSCALED_DIR, HIDDEN_MANGA_DIR, HIDDEN_UPSCALED_DIR
+from api.runtime import MANGA_DIR, UPSCALED_DIR, HIDDEN_MANGA_DIR, HIDDEN_UPSCALED_DIR, manga_dir, upscaled_dir
+from api.study_dictionary import study_dictionary_bp
 
 os.makedirs(str(MANGA_DIR), exist_ok=True)
 os.makedirs(str(UPSCALED_DIR), exist_ok=True)
@@ -49,7 +50,7 @@ os.makedirs(str(UPSCALED_DIR), exist_ok=True)
 os.makedirs(str(HIDDEN_MANGA_DIR), exist_ok=True)
 os.makedirs(str(HIDDEN_UPSCALED_DIR), exist_ok=True)
 
-from flask import Flask, request, send_from_directory, send_file
+from flask import Flask, render_template, jsonify, request, send_from_directory, send_file
 from flask_compress import Compress
 
 app = Flask(__name__,
@@ -69,19 +70,33 @@ from api.library import library_bp
 from api.search import search_bp
 from api.download import download_bp
 from api.upscale import upscale_bp
+from api.upscale_profiles import upscale_profiles_bp
 from api.reader import reader_bp
 from api.status import status_bp
 from api.mangadex import auth_bp
 from api.export import export_bp
+from api.volume_metadata import volume_metadata_bp
 from api.sources import sources_bp
 from api.drive import drive_bp
 from api.webdav import webdav_bp
 from api.cbz import cbz_bp
 from api.anilist import anilist_bp
 from api.anime import anime_bp
+from api.anime_progress import progress_bp as anime_progress_bp
+from api.anime_hover import anime_hover_bp
+from api.anime_creators import anime_creators_bp
 from api.anime_media_info import anime_media_info_bp
 from api.anime_batch import anime_batch_bp
+from api.anime_torrent_content import torrent_content_bp
+from api.anime_import_review import anime_import_review_bp
+from api.anime_numbering import anime_numbering_bp
+from api.anime_experience import anime_experience_bp
+from api.anime_bandwidth import anime_bandwidth_bp
+from api.anime_space import anime_space_bp
 from api.subtitle import subtitle_bp
+from api.subtitle_availability import subtitle_availability_bp
+from api.language_study import language_study_bp
+from api.language_study_external import language_study_external_bp
 from api.subtitle_batch import subbatch_bp, load_batches
 from api.imgproxy import imgproxy_bp
 from api.backup import backup_bp
@@ -90,6 +105,7 @@ from api.transplant import transplant_bp
 from api.import_cbz import import_bp
 from api.discovery import discovery_bp
 from api.md_updates import md_updates_bp
+from api.manga_reading_updates import reading_updates_bp
 from api.roots import roots_bp
 from api.anime_upscale import anime_upscale_bp
 
@@ -97,28 +113,54 @@ app.register_blueprint(library_bp, url_prefix='/api/library')
 app.register_blueprint(search_bp, url_prefix='/api/search')
 app.register_blueprint(download_bp, url_prefix='/api/download')
 app.register_blueprint(upscale_bp, url_prefix='/api/upscale')
+app.register_blueprint(upscale_profiles_bp, url_prefix='/api/upscale')
 app.register_blueprint(reader_bp, url_prefix='/api/reader')
+app.register_blueprint(anime_progress_bp, url_prefix='/api/anime/progress')
 app.register_blueprint(status_bp, url_prefix='/api/status')
 app.register_blueprint(auth_bp, url_prefix='/api/mangadex')
 app.register_blueprint(export_bp, url_prefix='/api/export')
+app.register_blueprint(volume_metadata_bp, url_prefix='/api/export')
 app.register_blueprint(sources_bp, url_prefix='/api/sources')
 app.register_blueprint(drive_bp, url_prefix='/api/drive')
 app.register_blueprint(webdav_bp, url_prefix='/api/webdav')
 app.register_blueprint(cbz_bp, url_prefix='/api/cbz')
 app.register_blueprint(anilist_bp, url_prefix='/api/anilist')
 app.register_blueprint(anime_bp, url_prefix='/api/anime')
+from api.anime_directo import anime_directo_bp
+app.register_blueprint(anime_directo_bp, url_prefix='/api/anime/render-pc')
+app.register_blueprint(anime_hover_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_creators_bp, url_prefix='/api/anime')
 app.register_blueprint(anime_media_info_bp, url_prefix='/api/anime/media_info')
 app.register_blueprint(anime_batch_bp, url_prefix='/api/anime/batch')
+app.register_blueprint(torrent_content_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_import_review_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_numbering_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_experience_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_bandwidth_bp, url_prefix='/api/anime')
+app.register_blueprint(anime_space_bp, url_prefix='/api/anime')
 app.register_blueprint(anime_upscale_bp, url_prefix='/api/anime/upscale')
 app.register_blueprint(subtitle_bp, url_prefix='/api/subtitle')
+from api.translation_settings import translation_bp
+app.register_blueprint(translation_bp, url_prefix='/api/translation')
+app.register_blueprint(subtitle_availability_bp, url_prefix='/api/subtitle')
+from api.subtitle_timing import timing_bp
+app.register_blueprint(timing_bp, url_prefix='/api/subtitle/timing')
+app.register_blueprint(language_study_bp, url_prefix='/api/language-study')
+app.register_blueprint(language_study_external_bp, url_prefix='/api/language-study')
+app.register_blueprint(study_dictionary_bp, url_prefix='/api/language-study/dictionary')
 app.register_blueprint(subbatch_bp, url_prefix='/api/subtitle/batch')
 app.register_blueprint(imgproxy_bp, url_prefix='/api/img')
 app.register_blueprint(backup_bp, url_prefix='/api/backup')
 app.register_blueprint(tags_bp, url_prefix='/api/tags')
 app.register_blueprint(transplant_bp, url_prefix='/api/transplant')
+from api.transplant_preview import preview_bp
+app.register_blueprint(preview_bp, url_prefix='/api/transplant')
+from api.subtitle_review import review_bp
+app.register_blueprint(review_bp, url_prefix='/api/subtitle')
 app.register_blueprint(import_bp, url_prefix='/api/import')
 app.register_blueprint(discovery_bp, url_prefix='/api/discovery')
 app.register_blueprint(md_updates_bp, url_prefix='/api/md_updates')
+app.register_blueprint(reading_updates_bp, url_prefix='/api/md_updates')
 app.register_blueprint(roots_bp, url_prefix='/api/roots')
 # Acceso remoto. Sin prefijo: `guardia` tiene que ver TODAS las rutas, no un subárbol, y
 # /api/hello es la tarjeta de presentación que el móvil pide antes de tener token.
@@ -147,6 +189,10 @@ start_auto_sync()   # copia semanal del perfil al repo privado (no hace nada sin
 load_batches()      # lotes de subtítulos de antes del reinicio (los vivos se declaran rotos)
 from api.media import media_bp
 app.register_blueprint(media_bp, url_prefix='/api/media')
+from api.media_batch import media_batch_bp
+from api.media_batch_jobs import resume_jobs as resume_media_batches
+app.register_blueprint(media_batch_bp, url_prefix='/api/media/batch')
+resume_media_batches()
 # Agenda, cola e historial de Cine. Módulo aparte (media.py ya pasa de 1100 líneas) y mismo
 # prefijo: para quien consume la API son parte de Series y Películas, no otra sección.
 from api.media_agenda import media_agenda_bp
@@ -161,9 +207,15 @@ app.register_blueprint(for_you_bp, url_prefix='/api/for_you')
 # Retrospectiva («tu mes» / «tu año»): agrega el historial archivado por `history_store`.
 from api.retrospective import retro_bp
 app.register_blueprint(retro_bp, url_prefix='/api/retrospective')
+from api.history_calendar import calendar_bp
+app.register_blueprint(calendar_bp, url_prefix='/api/history')
 # Apagar el PC desde el móvil. Módulo propio: es lo ÚNICO de la API que apaga la máquina.
 from api.power import power_bp
 app.register_blueprint(power_bp, url_prefix='/api/power')
+from api.anime_file_usage import install_anime_usage_guards
+install_anime_usage_guards(app)
+from api.anime_relocation import anime_relocation_bp
+app.register_blueprint(anime_relocation_bp, url_prefix='/api/anime/relocation')
 
 
 # Suwayomi es on-demand (ver sources.py: ensure_suwayomi + reaper de inactividad).
@@ -175,10 +227,7 @@ if os.environ.get('SUWAYOMI_EAGER') == '1':
     print('[startup] Suwayomi eager start requested', flush=True)
 
 
-# Precalienta la biblioteca de anime en segundo plano: el primer /api/anime/library en frío
-# cuesta ~1 s (escaneo DrvFS + qBittorrent) y es la vista de aterrizaje — sin esto, cada
-# arranque son un segundo de esqueletos. El test_client ejecuta la vista real, así que llena
-# exactamente los mismos cachés por carpeta que la petición del frontend.
+# Precarga opcional para instalaciones que priorizan el primer acceso a Anime.
 def _warm_anime_library():
     from api.observability import swallow
     with swallow('anime', 'warm_library'):
@@ -367,24 +416,24 @@ def _find_page(filename: str, prefer_upscaled: bool):
     Ahora el orden es por CARPETA y no por extensión: primero todos los formatos en escalados,
     después todos en originales."""
     orden = ('upscaled', 'manga') if prefer_upscaled else ('manga', 'upscaled')
-    for clave in orden:
-        p = _find_page_in(filename, clave)
-        if p:
-            return p
-    return None
+    return _find_page_in(filename, *orden)
 
 
-def _find_page_in(filename: str, key: str):
-    """Igual, pero forzando originales o escalados (modo comparar)."""
-    from api.roots import roots as _roots
+def _find_page_in(filename: str, *keys: str):
+    from api.roots import roots
     from api.runtime import safe_child
+
     base = Path(filename)
-    for ext in ('',) + ('.jpg', '.png', '.webp', '.jpeg'):
-        cand = base if not ext else base.with_suffix(ext)
-        for r in _roots():
-            p = safe_child(r[key], cand)
-            if p and p.is_file():
-                return p
+    active_roots = roots()
+    for key in keys:
+        for ext in ('', '.jpg', '.png', '.webp', '.jpeg'):
+            if ext and ext == base.suffix:
+                continue
+            candidate = base.with_suffix(ext) if ext else base
+            for root in active_roots:
+                page = safe_child(root[key], candidate)
+                if page and page.is_file():
+                    return page
     return None
 
 
@@ -406,8 +455,11 @@ def serve_upload(filename):
     p = _find_page(filename, prefer_upscaled=True)
     return _serve_page_file(p.parent, p.name) if p else ('Not found', 404)
 
-# Flask debe terminar de registrar las rutas antes de atender el precalentamiento.
-_t.Thread(target=_warm_anime_library, daemon=True).start()
+# A warmup request freezes Flask setup: start only after every route is registered.
+from api.anime_relocation_jobs import recover_all_moves
+recover_all_moves()
+if os.environ.get('ANIME_LIBRARY_PREWARM') == '1':
+    _t.Thread(target=_warm_anime_library, daemon=True).start()
 
 if __name__ == '__main__':
     print("🚀 Manga Upscaler Pro - http://localhost:5101")

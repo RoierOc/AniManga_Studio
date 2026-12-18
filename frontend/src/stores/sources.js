@@ -298,7 +298,7 @@ export const useSourcesStore = defineStore('sources', {
       const d = this.detail
       if (!d) return
       try {
-        const res = await api.post('/api/sources/save_to_library', {
+        await api.post('/api/sources/save_to_library', {
           title: d.title,
           sourceId: d.sourceId,
           mangaId: d.id,
@@ -307,12 +307,13 @@ export const useSourcesStore = defineStore('sources', {
           sourceLang: d.sourceLang || null,
         })
         const key = `${d.sourceId}_${d.id}`
-        if (!this.libraryIds.includes(key)) this.libraryIds.push(key)
         // Also register a status-bearing tracked entry, so it shows up with a
         // reading status in Biblioteca even without anything downloaded yet.
-        api.post('/api/mangadex/local_library/add', {
+        await api.post('/api/mangadex/local_library/add', {
           manga: { id: `src_${key}`, kind: 'source', title: d.title, cover: d.thumbnailUrl || null, source_id: d.sourceId, manga_id: d.id },
-        }).catch(() => {})
+        })
+        if (!this.libraryIds.includes(key)) this.libraryIds.push(key)
+        useMangaStore().libraryDirty++
         ui.toast('Añadido a biblioteca', 'ok')
       } catch (e) {
         ui.toast('No se pudo añadir', 'error')

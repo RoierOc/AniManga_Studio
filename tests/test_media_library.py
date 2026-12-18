@@ -81,7 +81,10 @@ def test_alta_reenvia_el_objeto_del_lookup(client, monkeypatch):
     r = client.post('/api/media/add', json={
         'kind': 'series', 'id': 79126, 'profile': 4, 'root': '/mnt/d/Media/TV',
     })
-    assert r.get_json() == {'ok': True, 'already': False, 'id': 7, 'title': 'The Wire'}
+    payload = r.get_json()
+    entry = payload.pop('entry')
+    assert payload == {'ok': True, 'already': False, 'id': 7, 'title': 'The Wire'}
+    assert (entry['id'], entry['ext_id'], entry['kind']) == (7, 79126, 'series')
     assert sent['seasons'] == [{'seasonNumber': 1}] and sent['titleSlug'] == 'the-wire'
     assert sent['rootFolderPath'] == '/mnt/d/Media/TV' and sent['qualityProfileId'] == 4
     # Nada de descargar al dar de alta: ver los dos tests de "nada se descarga solo" más abajo.
@@ -258,7 +261,10 @@ def test_quitar_de_biblioteca_limpia_el_progreso_y_respeta_los_ficheros(client, 
     assert seen['params']['deleteFiles'] == 'false'      # por defecto se CONSERVAN
     assert sorted(M._prog_read()) == ['movie:7', 'series:70:1']
 
-    client.delete('/api/media/library/movie/3', json={'delete_files': True})
+    monkeypatch.setattr(M, '_get', lambda app, path, **kw: (
+        [] if path == 'history/movie' else {'id': 3}))
+    result = client.delete('/api/media/library/movie/3', json={'delete_files': True})
+    assert result.status_code == 200
     assert seen['params']['deleteFiles'] == 'true'
     assert '/movie/3' in seen['url']
 
@@ -371,6 +377,61 @@ def test_resolve_por_tmdb_id_no_pregunta(client, monkeypatch):
     assert d['match']['ext_id'] == 371572 and d['match']['already'] is False
 
 
+def test_catalogo_conserva_sinopsis_y_fondo_sin_pedir_detalle():
+    import api.media as M
+    card = M._tmdb_card({'id': 12, 'name': 'Serie', 'overview': 'Sinopsis',
+                         'backdrop_path': '/fondo.jpg', 'vote_average': 8.2}, 'series', set())
+    assert card['overview'] == 'Sinopsis'
+    assert card['banner'].endswith('/fondo.jpg')
+    assert card['rating'] == 8.2
+
+
+def test_biblioteca_resume_todo_el_progreso_sin_limite_de_historial(client, monkeypatch):
+    import api.media as M
+    monkeypatch.setattr(M, '_get', _fake_get(series=[{
+        'id': 1, 'title': 'Serie', 'statistics': {'episodeCount': 150}}]))
+    monkeypatch.setattr(M, '_prog_read', lambda: {
+        f'series:1:{i}': {'watched': True, 'at': i + 100} for i in range(120)})
+    item = client.get('/api/media/library').get_json()['series'][0]
+    assert item['watched_count'] == 120
+    assert item['last_watched_at'] == 219
+
+
+@pytest.mark.parametrize('kind,date_key', [('series', 'first_air_date_year'), ('movie', 'primary_release_year')])
+def test_descubrir_combina_filtros_en_tmdb(client, monkeypatch, kind, date_key):
+    import api.media as M
+    calls = []
+    monkeypatch.setattr(M, '_tmdb', lambda path, **kw: calls.append((path, kw)) or {'results': []})
+    monkeypatch.setattr(M, '_library_tmdb_ids', lambda kind: set())
+    assert client.get(f'/api/media/discover?kind={kind}&genre=18&year=2025&score=8').status_code == 200
+    assert calls[0][1][date_key] == 2025
+    assert calls[0][1]['with_genres'] == '18'
+    assert calls[0][1]['vote_average.gte'] == 8
+    assert calls[0][1]['vote_count.gte'] == 200
+
+
+@pytest.mark.parametrize('query', ['page=no', 'score=nan', 'score=11', 'year=texto', 'genre=no'])
+def test_descubrir_rechaza_filtros_invalidos(client, query):
+    assert client.get(f'/api/media/discover?{query}').status_code == 400
+
+
+def test_tmdb_reutiliza_metadata_cacheada(monkeypatch):
+    import api.media as M
+    import api.config_store as config
+    from unittest.mock import Mock
+    cached = {}
+    monkeypatch.setattr(config, 'get_secret', lambda key: 'fixture-key')
+    monkeypatch.setattr(M, 'cache_get', lambda namespace, key, ttl: cached.get(key))
+    monkeypatch.setattr(M, 'cache_set', lambda namespace, key, value, **kw: cached.update({key: value}))
+    response = Mock()
+    response.json.return_value = {'results': []}
+    get = Mock(return_value=response)
+    monkeypatch.setattr(M.http_requests, 'get', get)
+    assert M._tmdb('movie/12') == {'results': []}
+    assert M._tmdb('movie/12') == {'results': []}
+    get.assert_called_once()
+
+
 def test_discover_marca_lo_que_ya_tienes(client, monkeypatch):
     """Sin esto, la única forma de saber si ya tenías una serie era pulsar «Añadir». Sonarr trae
     `tmdbId` en cada serie, así que el cruce es por id exacto. Y si Sonarr no responde, el campo
@@ -391,3 +452,51 @@ def test_discover_marca_lo_que_ya_tienes(client, monkeypatch):
     monkeypatch.setattr(M, '_get', boom)
     r2 = client.get('/api/media/discover?kind=series&list=trending').get_json()['results']
     assert all('already' not in x for x in r2)
+
+
+def test_movie_cleanup_retries_torrent_when_radarr_has_no_file(client, monkeypatch):
+    import api.media as M
+    from api import anime
+
+    info_hash = 'a' * 40
+    calls = []
+    live = {info_hash}
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{'hash': h} for h in live]
+
+    def qbt(method, path, **kwargs):
+        calls.append(path)
+        if method == 'post':
+            assert kwargs['data'] == {'hashes': info_hash, 'deleteFiles': 'true'}
+            live.clear()
+        return Response()
+
+    monkeypatch.setattr(M, '_get', lambda app, path, **kw: (
+        [{'downloadId': info_hash}] if path == 'history/movie' else {'id': 3, 'monitored': True}))
+    monkeypatch.setattr(M, '_put', lambda app, path, body: calls.append(('monitor', body['monitored'])))
+    monkeypatch.setattr(anime, '_q', qbt)
+    data = client.delete('/api/media/movie/3/file').get_json()
+    assert data['ok'] and data['deleted'] == 0 and data['torrents'] == 1
+    assert calls == ['/torrents/info', ('monitor', False), '/torrents/delete', '/torrents/info']
+
+
+def test_movie_cleanup_preserves_library_file_if_client_rejects_delete(client, monkeypatch):
+    import api.media as M
+    from api import anime
+
+    info_hash = 'a' * 40
+
+    class Response:
+        def raise_for_status(self):
+            raise RuntimeError('qBittorrent HTTP 403')
+
+    monkeypatch.setattr(M, '_get', lambda app, path, **kw: (
+        [{'downloadId': info_hash}] if path == 'history/movie' else {'movieFile': {'id': 51, 'size': 100}}))
+    monkeypatch.setattr(anime, '_q', lambda *a, **kw: Response())
+    monkeypatch.setattr(M, '_delete', lambda *a, **kw: pytest.fail('El fichero de biblioteca debe conservarse'))
+    assert client.delete('/api/media/movie/3/file').status_code == 502

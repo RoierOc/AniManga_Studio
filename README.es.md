@@ -12,6 +12,17 @@ Los shaders procesan fotogramas sin cambiar el archivo de vídeo. Los modelos de
 
 ![Inicio con obras destacadas y acciones para continuar](docs/img/current/home.webp)
 
+## Elige tu edición
+
+- **[Prisma 2.0 para PC](https://github.com/RoierOc/AniManga_Studio/releases/tag/v2.0.0)** · Windows, WebView2 y WSL2. Reproduce con libmpv, cambia de perfil Anime4K durante el episodio y administra tu colección desde el escritorio.
+- **[Linux Lite 2.0](https://github.com/RoierOc/AniManga_Studio/releases/tag/v2.0.0-linux-lite)** · Usa un portátil Linux como servidor de biblioteca y vídeo. Transmite un episodio por la red local con los shaders desactivados, A+A M o A+A VL ligero. [Instalación y requisitos](docs/LINUX_LITE.md).
+
+Ambos paquetes incluyen la interfaz compilada. Necesitas instalar las dependencias y aportar tus propios archivos. Las capturas de Prisma usan una colección de ejemplo y progreso simulado.
+
+### Retoma tu serie o lectura
+
+Inicio reúne los episodios que dejaste a medias, las lecturas en curso y los capítulos nuevos. El fondo y los colores se adaptan a cada obra destacada. En la ficha puedes consultar la descarga de cada episodio, elegir archivos de un paquete o preparar subtítulos en español mientras navegas. El calendario del historial agrupa las lecturas y reproducciones por día.
+
 ## Funciones
 
 ### Manga: elegir edición, mejorar páginas y leer
@@ -39,8 +50,8 @@ Los shaders procesan fotogramas sin cambiar el archivo de vídeo. Los modelos de
   - **Máxima / triple restauración:** control de altas luces → Restore CNN VL → Upscale CNN x2 UL → pre-reducción automática → Restore CNN VL → Upscale CNN x2 UL → Restore CNN UL → Thin HQ.
 
   VL y UL identifican variantes de red. «Triple» cuenta restauraciones: **no** significa tres codificaciones completas, calidad garantizada de 3× ni resolución fija. El procesamiento efectivo depende de las condiciones de shaders, resolución y tamaño de reproducción; los presets superiores consumen más GPU.
-- **Subtítulos.** Selecciona pistas internas o busca en proveedores configurados, sincroniza con ffsubsync, traduce mediante Ollama local e integra subtítulos con mkvmerge. Disponibilidad, credenciales y compatibilidad condicionan el resultado. La implementación actual no tiene fallback a Gemini.
-- **Estudio de idiomas.** Esta rama de desarrollo incluye pistas de estudio inglés/japonés con traducción secundaria, ayuda visible o bajo demanda, tiempos y tamaños independientes y consulta de diccionario japonés. Necesita pistas reales; no es transcripción automática del audio.
+- **Subtítulos.** Selecciona pistas internas o busca en proveedores configurados, sincroniza con ffsubsync, traduce con una suscripción ChatGPT (Luna Max), Cohere u Ollama local e integra opcionalmente subtítulos con mkvmerge. Un prompt común editable mantiene las convenciones entre proveedores. Luna utiliza una cola continua de hasta seis bloques; disponibilidad, cuotas y compatibilidad condicionan el resultado. Consulta la [guía de traducción](docs/SUBTITLE_TRANSLATION.md).
+- **Estudio de idiomas.** AniManga incluye pistas de estudio inglés/japonés con traducción secundaria, ayuda visible o bajo demanda, tiempos y tamaños independientes y consulta de diccionario japonés. Necesita pistas reales; no es transcripción automática del audio.
 
 ### Biblioteca local
 
@@ -149,7 +160,7 @@ Las pistas internas y los subtítulos externos son orígenes distintos. Utiliza 
 flowchart LR
     A["Pista interna"] --> C["Elegir subtítulo"]
     B["Proveedor externo configurado"] --> C
-    C --> D["Traducción local opcional con Ollama"]
+    C --> D["Traducción opcional: Luna / Cohere / Ollama"]
     C --> E["Sincronización opcional con ffsubsync"]
     D --> E
     E --> F["Subtítulo preparado"]
@@ -186,8 +197,8 @@ La configuración principal es **Windows con shell Rust/WebView2 + libmpv y back
 4. Configura WebUI de qBittorrent para torrents y Suwayomi para fuentes adicionales.
 
 ```bash
-git clone https://github.com/RoierOc/animanga-studio.git
-cd animanga-studio
+git clone https://github.com/RoierOc/AniManga_Studio.git
+cd AniManga_Studio
 ```
 
 [Instalación del backend](docs/INSTALL.md) describe dependencias, compilación frontend y herramientas. Tras preparar el entorno, `./start_server.sh` inicia el backend en `http://localhost:5101` por defecto; no compila por sí solo el reproductor Windows.

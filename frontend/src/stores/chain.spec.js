@@ -307,3 +307,19 @@ describe('sin fuentes de traducción: la cadena NO habla de traducir', () => {
     expect(s.chainJobs.T.translate).toBe(true)
   })
 })
+
+it('indexa 1000 capítulos y actualiza las fases al cambiar la espera o la serie', () => {
+  const s = store()
+  const chapters = Array.from({ length: 1000 }, (_, i) => String(i + 1))
+  s.chainJobs.T = { chapters, waiting: new Set(chapters), translate: true, translatable: ['1'], upscale: true, stage: 'downloading' }
+  const initial = s.chapterSteps
+  expect(initial['1'].steps.map(x => x.k)).toEqual(['dl', 'es', '4k'])
+  expect(initial['1000'].at).toBe('dl')
+  expect(s.chapterSteps).toBe(initial)
+  s.chainJobs.T.waiting.delete('1000')
+  expect(s.chapterSteps['1000'].at).toBe('4k')
+  s.chainJobs.T.stage = 'translating'
+  expect(s.chapterSteps['1'].index).toBe(1)
+  s.current = { id: 'Otra' }
+  expect(Object.keys(s.chapterSteps)).toHaveLength(0)
+})

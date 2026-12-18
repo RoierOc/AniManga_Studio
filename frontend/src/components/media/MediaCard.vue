@@ -1,4 +1,5 @@
 <script setup>
+import { vCoverLoad, wasCoverLoaded } from '@/lib/coverLoad'
 /* Tarjeta de póster COMPARTIDA por anime y series/películas.
  *
  * Es la parte puramente visual extraída de `AnimeCard.vue`: póster 2:3, blur-up, glow del color
@@ -9,14 +10,16 @@
  * `AnimeCard.vue` y `SeriesCard`/`MediaHome` son envoltorios finos que traducen sus datos a estas
  * props.
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { imgProxy, imgThumb } from '@/lib/img'
 import { useBoxWidth } from '@/lib/useBoxWidth'
+import { usePosterVisibility } from '@/lib/usePosterVisibility'
 import { coverRGB, vivid } from '@/lib/coverColor'
 import { vtTag } from '@/lib/vt'
 import Icon from '@/components/ui/Icon.vue'
 
 const props = defineProps({
+  deferPoster: Boolean,
   cover: { type: String, default: '' },
   title: { type: String, required: true },
   // Etiqueta pequeña arriba a la izquierda (formato: TV, Película, Serie…).
@@ -32,6 +35,7 @@ const props = defineProps({
   dots: { type: Array, default: () => [] },
   // Etiquetas (géneros) que aparecen al desplegar.
   tags: { type: Array, default: () => [] },
+  hoverActions: { type: Boolean, default: true },
   playLabel: { type: String, default: 'Ver' },
   // En Buscar/Descubrir la acción no es reproducir sino añadir: el icono lo dice ('plus').
   playIcon: { type: String, default: 'play' },
@@ -62,12 +66,16 @@ function openCard(ev) {
 // Glow del color dominante de la portada al hover (perezoso + cacheado). Solo sombra/borde:
 // nunca se tiñe texto ni controles (ver [[project_cover_ambient]]).
 const glow = ref('')
+watch(() => props.cover, () => { glow.value = '' })
 async function ensureGlow() {
+  reveal()
   if (glow.value || !props.cover) return
   // Del micro-thumb de 28 px, no de la portada entera: `coverRGB` reduce a 10×10 para
   // promediar, así que bajar 91 KB para eso era tirar 90. Y es la MISMA url que ya usa el
   // blur-up → sale de la caché del navegador, sin una sola petición extra.
-  const rgb = await coverRGB(imgThumb(props.cover))
+  const cover = props.cover
+  const rgb = await coverRGB(imgThumb(cover))
+  if (cover !== props.cover) return
   if (rgb) { const v = vivid(rgb); glow.value = `${v.r}, ${v.g}, ${v.b}` }
 }
 
@@ -75,16 +83,18 @@ const thumb = computed(() => imgThumb(props.cover))
 
 // Ancho de la portada MEDIDO, no adivinado — ver `useBoxWidth`.
 const [poster, boxW] = useBoxWidth()
+const { visible, reveal } = usePosterVisibility(poster, props.deferPoster)
 const coverUrl = computed(() => imgProxy(props.cover, boxW.value))
 </script>
 
 <template>
-  <article class="mcard" :class="{ 'has-glow': glow }" :style="glow ? { '--cardglow': glow } : {}"
+  <article class="mcard" :class="{ 'has-glow': glow, 'mcard--info-only': !hoverActions, 'mcard--no-extra': !hoverActions && !tags.length }" :style="glow ? { '--cardglow': glow } : {}"
            tabindex="0" @click="openCard" @keydown.enter="openCard" @mouseenter="ensureGlow" @focus="ensureGlow">
     <div class="mcard__poster" ref="poster">
-      <img v-if="thumb" :src="thumb" class="blurup" aria-hidden="true" alt="" />
+      <template v-if="visible">
+      <img v-if="thumb && !wasCoverLoaded(coverUrl)" :src="thumb" class="blurup" aria-hidden="true" alt="" />
       <img v-if="cover" :src="coverUrl" :alt="title" loading="lazy" decoding="async" class="mcard__img"
-           @load="$event.target.classList.add('is-loaded')" />
+           v-cover-load />
       <div v-else class="mcard__ph">{{ (title || '?')[0].toUpperCase() }}</div>
       <div class="mcard__scrim" />
       <span class="mcard__shine" />
@@ -121,11 +131,11 @@ const coverUrl = computed(() => imgProxy(props.cover, boxW.value))
 
         </div>
         <!-- Se revela sin animar dimensiones ni desplazar las tarjetas vecinas. -->
-        <div class="mcard__extra">
+        <div v-if="hoverActions || tags.length" class="mcard__extra">
           <div v-if="tags.length" class="mcard__tags">
             <span v-for="t in tags" :key="t" class="mcard__t">{{ t }}</span>
           </div>
-          <div class="mcard__acts">
+          <div v-if="hoverActions" class="mcard__acts">
             <button class="mcard__act mcard__act--play" :class="{ 'is-done': playDone, 'is-busy': playBusy }"
                     :disabled="playDone || playBusy" @click.stop="emit('play')">
               <Icon :name="playIcon" :size="14" /> {{ playLabel }}
@@ -136,11 +146,14 @@ const coverUrl = computed(() => imgProxy(props.cover, boxW.value))
           </div>
         </div>
       </div>
+      </template>
+      <span v-else class="mcard__pending">{{ title }}</span>
     </div>
   </article>
 </template>
 
 <style scoped>
+.mcard__pending { position: absolute; clip-path: inset(50%); white-space: nowrap; }
 .mcard { position: relative; cursor: pointer; outline: none; transition: transform var(--t-base) var(--ease-snap); }
 .mcard:hover, .mcard:focus-visible, .mcard:focus-within { transform: translateY(-6px); z-index: 6; }
 
@@ -222,8 +235,19 @@ const coverUrl = computed(() => imgProxy(props.cover, boxW.value))
 .mcard:hover .mcard__extra, .mcard:focus-within .mcard__extra { opacity: 1; visibility: visible; transform: translateY(0); }
 .mcard__summary { transition: transform var(--t-base) var(--ease-silk); }
 .mcard:hover .mcard__summary, .mcard:focus-within .mcard__summary { transform: translateY(-5rem); }
+.mcard--info-only .mcard__extra { height: auto; }
+.mcard--info-only .mcard__tags { flex-wrap: wrap; max-height: 3.25rem; margin-bottom: 0; }
+.mcard--info-only .mcard__t {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  height: 1.5rem; line-height: 1.5rem; padding-block: 0;
+}
+.mcard--info-only .mcard__t:first-child { color: white; font-weight: 600; }
+.mcard--info-only:hover .mcard__summary, .mcard--info-only:focus-within .mcard__summary { transform: translateY(-3.5rem); }
+.mcard--no-extra:hover .mcard__summary, .mcard--no-extra:focus-within .mcard__summary { transform: none; }
+.mcard--info-only:hover .mcard__img, .mcard--info-only:focus-within .mcard__img { transform: scale(1.035); filter: blur(3px) brightness(.58) saturate(1.05); }
 @media (prefers-reduced-motion: reduce) {
-  .mcard, .mcard__summary, .mcard__extra, .mcard__watch i { transition: none; }
+  .mcard:hover .mcard__shine { animation: none; }
+  .mcard__img, .mcard, .mcard__summary, .mcard__extra, .mcard__watch i { transition: none; }
 }
 .mcard__tags { display: flex; gap: var(--s-1); margin-bottom: var(--s-3); overflow: hidden; white-space: nowrap; }
 .mcard__t { font-size: var(--fs-2xs); padding: 2px 0.5rem; border-radius: var(--r-pill);

@@ -141,6 +141,7 @@ KEY_SPECS = [
 
     ('Traducción', 'OLLAMA_URL',          'Ollama URL',      False, 'http://localhost:11434'),
     ('Traducción', 'OLLAMA_MODEL',        'Modelo Ollama',   False, 'qwen2.5:14b'),
+    ('Traducción', 'COHERE_API_KEY',      'Cohere API Key', True, ''),
 
     ('Subtítulos', 'JIMAKU_API_KEY',          'Jimaku API Key',       True,  ''),
     ('Subtítulos', 'OPENSUBTITLES_API_KEY',   'OpenSubtitles API Key',True,  ''),

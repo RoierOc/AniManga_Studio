@@ -5,7 +5,6 @@ import shutil
 from pathlib import Path
 
 from api.observability import record_error
-from api.runtime import DATA_ROOT
 
 
 _PURGEABLE = {"image_cache", "export_temp"}
@@ -48,7 +47,8 @@ def summary() -> dict:
     export_orphan = 0
     try:
         for child in roots["export_temp"].iterdir():
-            if child.resolve() not in protected:
+            resolved = child.resolve()
+            if not any(resolved == p or p.is_relative_to(resolved) or resolved.is_relative_to(p) for p in protected):
                 export_orphan += _tree_bytes(child) if child.is_dir() else child.stat().st_size
     except OSError:
         pass
@@ -60,14 +60,17 @@ def summary() -> dict:
     }
 
 
-def _protected_export_paths(root: Path) -> set[Path]:
+def _protected_export_paths(root: Path, tasks=None) -> set[Path]:
     """Temporales que todavía representan una tarea visible para el usuario."""
     try:
         from api.export import get_export_tasks
 
         root = root.resolve()
         protected = set()
-        for task in get_export_tasks().values():
+        tasks = get_export_tasks() if tasks is None else tasks
+        if any(t.get('status') in ('queued', 'running') for t in tasks.values()):
+            return {root}
+        for task in tasks.values():
             raw = task.get("tmp_path")
             if not raw:
                 continue
@@ -95,12 +98,17 @@ def _clear_image_index() -> None:
         record_error("storage", exc, op="clear_image_index")
 
 
-def _remove_children(root: Path, *, protected: set[Path] | None = None) -> int:
+def _remove_children(root: Path, *, protected: set[Path] | None = None, failures: list | None = None) -> int:
     protected = protected or set()
     freed = 0
     try:
         children = list(root.iterdir())
-    except OSError:
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        record_error('storage', exc, op='purge_cache_list')
+        if failures is not None:
+            failures.append(root.name)
         return 0
     for child in children:
         try:
@@ -108,7 +116,7 @@ def _remove_children(root: Path, *, protected: set[Path] | None = None) -> int:
                 child.unlink()
                 continue
             resolved = child.resolve()
-            if resolved in protected:
+            if any(resolved == p or p.is_relative_to(resolved) or resolved.is_relative_to(p) for p in protected):
                 continue
             size = _tree_bytes(child) if child.is_dir() else child.stat().st_size
             if child.is_dir():
@@ -118,6 +126,8 @@ def _remove_children(root: Path, *, protected: set[Path] | None = None) -> int:
             freed += size
         except OSError as exc:
             record_error("storage", exc, op="purge_cache", path=str(child))
+            if failures is not None:
+                failures.append(child.name)
     return freed
 
 
@@ -126,9 +136,12 @@ def purge(target: str) -> dict:
     if target not in _PURGEABLE:
         raise ValueError("target inválido")
     root = _category_roots()[target]
+    failures = []
     if target == "export_temp":
-        freed = _remove_children(root, protected=_protected_export_paths(root))
+        from api.export import cleanup_export_cache
+        freed = cleanup_export_cache(lambda tasks: _remove_children(
+            root, protected=_protected_export_paths(root, tasks), failures=failures))
     else:
-        freed = _remove_children(root)
+        freed = _remove_children(root, failures=failures)
         _clear_image_index()
-    return {"ok": True, "target": target, "freed": freed}
+    return {"ok": not failures, "target": target, "freed": freed, **({"errors": failures} if failures else {})}

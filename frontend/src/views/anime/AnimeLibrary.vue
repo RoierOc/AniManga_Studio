@@ -1,8 +1,13 @@
 <script setup>
+import AuraTrack from '@/components/media/AuraTrack.vue'
+import { useSpotlight } from '@/lib/useSpotlight'
+import { remainingPlayback } from '@/lib/format'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
-import { ANIME_STATUS, STATUS_ORDER, nextUnwatchedEp, animeEpisodeKey, currentSeason, isCurrentSeason, shiftSeason, SEASON_ES, animeWatchProgress } from '@/lib/anime'
-import { imgProxy, animeThumb } from '@/lib/img'
+import { useUiStore } from '@/stores/ui'
+import { useAnimeExperienceStore } from '@/stores/animeExperience'
+import { ANIME_STATUS, STATUS_ORDER, nextUnwatchedEp, currentSeason, isCurrentSeason, shiftSeason, SEASON_ES, animeWatchProgress } from '@/lib/anime'
+import { imgProxy, resumeThumb } from '@/lib/img'
 import { ultimaTarjeta } from '@/lib/vt'
 import AnimeCard from '@/components/anime/AnimeCard.vue'
 import AnimeRail from '@/components/anime/AnimeRail.vue'
@@ -20,18 +25,26 @@ import { opcionesGenero, generoActivo, conGenero } from '@/lib/generos'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import { useGridKeyboard } from '@/lib/useGridKeyboard'
 import { rememberedRef } from '@/lib/viewMemory'
+import EpisodeHoverPreview from '@/components/anime/EpisodeHoverPreview.vue'
 
 const store = useAnimeStore()
+const ui = useUiStore()
+const props = defineProps({ startedOnly: { type: Boolean, default: false } })
+const startedSearch = rememberedRef('anime:started:search', '')
+const startedSort = rememberedRef('anime:started:sort', 'last_watched')
 const tags = useTagsStore()
 tags.load()
 
 // Aura del hero: color dominante del banner activo, teñido sutilmente detrás del home.
+const { prisma, selected, select, cancel, reset } = useSpotlight()
+const featuredId = ref(null)
 const heroTint = ref('rgb(77, 141, 255)')
 
 // El hero: 4 de cada 10 entradas enseña tu biblioteca al azar en vez de la cadena de siempre.
 // Los refrescos del backfill viven en AnimeStudio para seguir funcionando fuera de la rejilla.
+if (!props.startedOnly) store.tirarDadoHero()
 onMounted(() => {
-  store.tirarDadoHero()
+  if (props.startedOnly) return
   if (!store.seasonal.length) store.loadSeasonal()
   store.loadForYou()   // recomendaciones sobre tu biblioteca (cacheadas 24 h en el backend)
   store.loadAiring()   // fresh airing schedule → "new episode just aired" hero
@@ -39,17 +52,16 @@ onMounted(() => {
 
 // Traduce "seguir viendo" de anime a la forma genérica del riel compartido. La miniatura del
 // episodio solo existe si está descargado; si no, se cae a la portada.
-const cwItems = computed(() => store.continueWatching.map(cw => ({
+const resumeItem = cw => ({
   id: cw.anime.id,
   raw: cw,
-  thumb: (cw.ep.in_local || (cw.ep.in_qbt && cw.ep.progress >= 100))
-    ? animeThumb(cw.anime.id, cw.ep.num, cw.ep.ep_type, animeEpisodeKey(cw.ep))
-    : (cw.anime.cover ? imgProxy(cw.anime.cover, RAIL_W) : ''),
+  thumb: resumeThumb(cw) || (cw.anime.cover ? imgProxy(cw.anime.cover, RAIL_W) : ''),
   title: cw.anime.title,
-  subtitle: `Episodio ${cw.ep.num}`,
+  subtitle: [`Episodio ${cw.ep.num}`, remainingPlayback(cw.ep.duration, cw.ep.resume_pos)].filter(Boolean).join(' · '),
   badge: `EP ${cw.ep.num}`,
   progress: (cw.ep.resume_pos > 0 && cw.ep.duration) ? (cw.ep.resume_pos / cw.ep.duration) * 100 : 0,
-})))
+})
+const resumeItems = computed(() => store.continueWatching.slice(0, 12).map(resumeItem))
 
 const SORTS = [
   { id: 'last_added', label: 'Recientes' },
@@ -71,7 +83,7 @@ const seasonLabel = computed(() => `${SEASON_ES[season.value.season]} ${season.v
 
 /* AnimeRail espera `{ anime, ep? }`; el endpoint devuelve series planas de AniList. `episodes: []`
    es necesario: la tarjeta lee esa lista y sin ella revienta al pintar el progreso. */
-const forYouItems = computed(() => store.forYou.map(a => ({
+const forYouItems = computed(() => store.visibleForYou.map(a => ({
   anime: { ...a, id: a.al_id, episodes: [], total_episodes: a.episodes || 0, last_watched_at: 0 },
 })))
 
@@ -80,21 +92,23 @@ const forYouItems = computed(() => store.forYou.map(a => ({
 const conTags = (a) => [...(a.genres || []), ...(a.gen_tags || [])]
 
 const filtered = computed(() => {
-  let list = [...store.library]
-  if (generoActivo(store.libFilter)) {
-    // Igual que las etiquetas: buscar «algo de acción» no puede esconderte lo ya terminado.
-    list = conGenero(list, generoActivo(store.libFilter), conTags)
+  let list = props.startedOnly ? store.continueWatching.map(cw => cw.anime) : [...store.library]
+  if (!props.startedOnly) {
+    if (generoActivo(store.libFilter)) {
+      // Igual que las etiquetas: buscar «algo de acción» no puede esconderte lo ya terminado.
+      list = conGenero(list, generoActivo(store.libFilter), conTags)
+    }
+    else if (store.libFilter.startsWith('tag:')) {
+      const t = store.libFilter.slice(4)
+      list = list.filter(a => tags.forWork('anime', a.id).includes(t))
+    }
+    else if (store.libFilter === 'season') list = list.filter(a => isCurrentSeason(a, season.value))
+    else if (store.libFilter !== 'all') list = list.filter(a => a.status === store.libFilter)
+    else list = list.filter(a => !INACTIVE.includes(a.status))
   }
-  else if (store.libFilter.startsWith('tag:')) {
-    const t = store.libFilter.slice(4)
-    list = list.filter(a => tags.forWork('anime', a.id).includes(t))
-  }
-  else if (store.libFilter === 'season') list = list.filter(a => isCurrentSeason(a, season.value))
-  else if (store.libFilter !== 'all') list = list.filter(a => a.status === store.libFilter)
-  else list = list.filter(a => !INACTIVE.includes(a.status))
-  const q = store.libSearch.trim().toLowerCase()
+  const q = (props.startedOnly ? startedSearch.value : store.libSearch).trim().toLowerCase()
   if (q) list = list.filter(a => (a.title || '').toLowerCase().includes(q))
-  const s = store.libSort
+  const s = props.startedOnly ? startedSort.value : store.libSort
   list.sort((a, b) => {
     if (s === 'title') return (a.title || '').localeCompare(b.title || '')
     if (s === 'last_watched') return (b.last_watched_at || 0) - (a.last_watched_at || 0)
@@ -107,10 +121,14 @@ const filtered = computed(() => {
   })
   return list
 })
+const startedItems = computed(() => {
+  const byId = new Map(store.continueWatching.map(cw => [cw.anime.id, cw]))
+  return filtered.value.map(anime => byId.get(anime.id)).filter(Boolean).map(resumeItem)
+})
 
 const { selected: gridSelected, count: gridSelectionCount, clear: clearGridSelection, onKey: onGridKey, onSelect: onGridSelect } =
-  useGridKeyboard(() => filtered.value.map(a => a.id), { memoryKey: 'anime:library', ready: () => !store.loading })
-const selectedAnime = computed(() => filtered.value.filter(a => gridSelected.has(String(a.id))))
+  useGridKeyboard(() => filtered.value.map(a => a.id), { memoryKey: props.startedOnly ? 'anime:started' : 'anime:library', ready: () => !store.loading })
+const selectedAnime = computed(() => filtered.value.filter(a => gridSelected.value.has(String(a.id))))
 
 async function clearSelectedAnime() {
   const accepted = await store.clearEpisodesBatch(selectedAnime.value)
@@ -120,7 +138,7 @@ async function clearSelectedAnime() {
 // Lo que responde la pregunta de verdad: de esa temporada, qué terminaste y qué quedó a medias.
 // Se calcula sobre la lista ya filtrada, así que respeta también la búsqueda.
 const seasonSummary = computed(() => {
-  if (store.libFilter !== 'season') return ''
+  if (props.startedOnly || store.libFilter !== 'season') return ''
   const n = (...st) => filtered.value.filter(a => st.includes(a.status)).length
   const partes = [
     n('completed') && `${n('completed')} vistas`,
@@ -130,7 +148,7 @@ const seasonSummary = computed(() => {
   return partes.join(' · ')
 })
 
-const seasonEmpty = computed(() => store.libFilter === 'season' && !store.libSearch.trim())
+const seasonEmpty = computed(() => !props.startedOnly && store.libFilter === 'season' && !store.libSearch.trim())
 
 const counts = computed(() => {
   // El contador de "Todo" refleja lo que realmente muestra: solo activos.
@@ -174,12 +192,22 @@ watch(() => store.libFilter, (f) => { if (f !== 'season') seasonStep.value = 0 }
 
 // "Ver" desde la tarjeta hover: reproduce el próximo episodio no visto, o abre el detalle.
 function playFromCard(a) {
-  const ep = nextUnwatchedEp(a)
+  const ep = props.startedOnly ? store.continueWatching.find(cw => cw.anime.id === a.id)?.ep : nextUnwatchedEp(a)
   if (ep) store.play(a, ep); else store.openDetail(a)
 }
 
 // Menú contextual (clic derecho) sobre las tarjetas de anime.
 const cm = ref({ open: false, x: 0, y: 0, items: [] })
+function selectGridCard(event) {
+  const id = event.currentTarget?.dataset.gridKey
+  if (id != null) onGridSelect(id, event)
+}
+function openGridMenu(event) {
+  const id = event.currentTarget?.dataset.gridKey
+  const anime = store.library.find(item => String(item.id) === id)
+  if (anime) openMenu(event, anime)
+}
+
 // Menú del riel "Seguir viendo": ir a la serie sin bajar a buscarla en la biblioteca.
 function openCwMenu(e, cw) {
   cm.value = {
@@ -187,6 +215,7 @@ function openCwMenu(e, cw) {
     items: [
       { label: 'Ver serie', icon: 'film', action: () => store.openDetail(cw.anime) },
       { label: `Reproducir ep. ${cw.ep.num}`, icon: 'play', action: () => store.play(cw.anime, cw.ep) },
+      { label: 'Quitar de Seguir viendo', icon: 'close', action: () => useAnimeExperienceStore().hide(cw.anime) },
     ],
   }
 }
@@ -194,12 +223,18 @@ function openMenu(e, a) {
   cm.value = {
     open: true, x: e.clientX, y: e.clientY,
     items: [
+      { section: 'Reproducción y fuentes' },
       { label: 'Abrir', icon: 'film', action: () => store.openDetail(a) },
       { label: 'Ver ahora', icon: 'play', action: () => playFromCard(a) },
       { label: 'Buscar torrents', icon: 'download', action: () => store.openTorrents(a) },
+      { section: 'Organización' },
       { label: 'Etiquetas…', icon: 'spark', action: () => tags.openPicker('anime', a.id, a.title) },
+      ...(useAnimeExperienceStore().isHidden(a) ? [
+        { label: 'Restaurar en Seguir viendo', icon: 'refresh', action: () => useAnimeExperienceStore().hide(a, true) },
+      ] : []),
       { sep: true },
-      { label: 'Borrar episodios', icon: 'trash', action: () => store.clearEpisodes(a) },
+      { section: 'Archivos y biblioteca' },
+      { label: 'Borrar episodios', icon: 'trash', danger: true, action: () => store.clearEpisodes(a) },
       { label: 'Quitar de biblioteca', icon: 'close', danger: true, action: () => store.removeFromLibrary(a.id) },
     ],
   }
@@ -208,20 +243,31 @@ function openMenu(e, a) {
 
 <template>
   <div class="alib">
-    <div class="alib__aura" :style="{ '--tint-c': heroTint }" />
+    <div v-if="!startedOnly && !prisma" class="alib__aura" :style="{ '--tint-c': heroTint }" />
 
     <header class="alib__head">
-      <p class="eyebrow"><span class="tick" /> TU ANIME</p>
+      <template v-if="startedOnly">
+        <button class="started__back" @click="ui.back(() => { store.sub = 'library'; store.persist() })"><Icon name="chevron" :size="16" /> Volver</button>
+        <h1>Animes iniciados</h1>
+        <p class="started__hint">{{ store.continueWatching.length }} para seguir viendo</p>
+      </template>
+      <p v-else class="eyebrow"><span class="tick" /> TU ANIME</p>
     </header>
 
-    <div class="alib__hero">
-      <HeroBanner bleed @tint="c => heroTint = c" />
+    <div v-if="!startedOnly" class="alib__hero">
+      <HeroBanner bleed :spotlight="selected" @release="reset" @featured="featuredId = $event" @tint="c => heroTint = c" />
     </div>
 
-    <ContinueRail :items="cwItems" @play="({ raw }) => store.play(raw.anime, raw.ep)"
-                  @menu="({ ev, item }) => openCwMenu(ev, item.raw)" />
+    <ContinueRail class="pr-resume" v-if="!startedOnly" @enter="select($event.id)" @focus="select($event.id, true)" @leave="cancel" :items="resumeItems" :current-id="prisma ? featuredId : null" :more="{ label: 'Ver todos', hint: `${store.continueWatching.length} animes iniciados`, fn: () => store.openStarted() }" @play="({ raw }) => store.play(raw.anime, raw.ep)"
+                  @menu="({ ev, item }) => openCwMenu(ev, item.raw)">
+      <template v-if="prisma" #track><AuraTrack :items="resumeItems" :active="featuredId" /></template>
+      <template #preview="{ item }"><EpisodeHoverPreview :anime="item.raw.anime" :ep="item.raw.ep" :enabled="!store.nativePlayer && !store.player && !cm.open" /></template>
+    </ContinueRail>
 
-    <ContentToolbar :filters="libFilters" :filter="store.libFilter" @update:filter="store.libFilter = $event"
+    <ContentToolbar v-if="startedOnly" v-model:search="startedSearch" v-model:sort="startedSort" :sorts="SORTS" search-placeholder="Buscar entre tus animes iniciados…">
+      <template #extra><DensityToggle /></template>
+    </ContentToolbar>
+    <ContentToolbar v-else :compact-sort="prisma" :filters="libFilters" :filter="store.libFilter" @update:filter="store.libFilter = $event"
                     :genres="generos"
                     :sorts="SORTS" :sort="store.libSort" @update:sort="store.setLibSort($event)"
                     :search="store.libSearch" @update:search="store.libSearch = $event"
@@ -268,7 +314,7 @@ function openMenu(e, a) {
                        : store.library.length ? '' : 'Busca una serie y añádela para seguir sus episodios aquí.'">
       <template #action>
         <button v-if="store.library.length" class="is-primary"
-                @click="store.libSearch = ''; store.libFilter = 'all'">
+                @click="startedOnly ? startedSearch = '' : (store.libSearch = '', store.libFilter = 'all')">
           <Icon name="close" :size="15" /> Quitar filtros
         </button>
         <template v-else>
@@ -277,7 +323,7 @@ function openMenu(e, a) {
         </template>
       </template>
     </EmptyState>
-    <p v-if="gridSelectionCount && !store.loading && !(store.loadError && !store.library.length) && filtered.length"
+    <p v-if="!startedOnly && gridSelectionCount && !store.loading && !(store.loadError && !store.library.length) && filtered.length"
        class="grid__selection" aria-live="polite">
       <span>{{ gridSelectionCount }} marcada(s)</span>
       <button type="button" class="grid__selection-action" @click="clearSelectedAnime">
@@ -286,27 +332,37 @@ function openMenu(e, a) {
       <button type="button" data-tip="Quitar marcas" @click="clearGridSelection">Limpiar</button>
     </p>
 
-    <TransitionGroup v-if="!store.loading && !(store.loadError && !store.library.length) && filtered.length"
+    <ContinueRail v-if="startedOnly && !store.loading && !(store.loadError && !store.library.length)" grid title="" :items="startedItems"
+                  @play="({ raw }) => store.play(raw.anime, raw.ep)" @menu="({ ev, item }) => openCwMenu(ev, item.raw)">
+      <template #preview="{ item }"><EpisodeHoverPreview :anime="item.raw.anime" :ep="item.raw.ep" :enabled="!store.nativePlayer && !store.player && !cm.open" /></template>
+    </ContinueRail>
+    <!-- Anima el contenedor nativo sin forzar el render de cada tarjeta sin cambios. -->
+    <TransitionGroup v-if="!startedOnly && !store.loading && !(store.loadError && !store.library.length) && filtered.length"
                      name="grid" tag="div" class="grid" role="grid"
                      aria-label="Biblioteca de anime" aria-multiselectable="true"
                      @keydown="onGridKey">
-      <AnimeCard v-for="a in filtered" :key="a.id" :anime="a" selectable @open="store.openDetail($event)" @play="playFromCard"
+      <div v-for="(a, index) in filtered" :key="a.id" class="anime-grid-item">
+        <AnimeCard :anime="a" :defer-poster="index >= 12 && String(a.id) !== ultimaTarjeta" selectable @open="store.openDetail"
                  data-grid-item :data-grid-key="a.id" role="gridcell"
                  :aria-selected="gridSelected.has(String(a.id))"
                  :class="{ 'is-key-selected': gridSelected.has(String(a.id)), 'is-returned': String(a.id) === ultimaTarjeta }"
-                 @select="onGridSelect(a.id, $event)"
-                 @contextmenu.prevent="openMenu($event, a)" />
+                 @select="selectGridCard"
+                 @contextmenu.prevent="openGridMenu" />
+      </div>
     </TransitionGroup>
 
     <!-- «Para ti» va AL FINAL, debajo de la rejilla: es descubrimiento, no biblioteca. Ponerlo
          entre «Seguir viendo» y los filtros metía cosas que no tienes en medio de las que sí. -->
-    <AnimeRail v-if="forYouItems.length" class="alib__foryou" title="Para ti" :items="forYouItems"
-               @select="store.openPreview($event.anime)" />
+    <AnimeRail v-if="!startedOnly && forYouItems.length" class="alib__foryou" title="Para ti" :items="forYouItems"
+               @select="store.openDiscoveryDetail($event.anime)" />
     <ContextMenu v-model:open="cm.open" :x="cm.x" :y="cm.y" :items="cm.items" />
   </div>
 </template>
 
 <style scoped>
+.started__back { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--ink-soft); margin-bottom: var(--s-4); }
+.started__back :deep(svg) { transform: rotate(180deg); }
+.started__hint { color: var(--ink-soft); margin: var(--s-2) 0 var(--s-5); }
 /* Navegador de temporada. Va en la barra, pegado a los demás controles, y no en un bloque
    propio: es un ajuste del filtro activo, no una sección. */
 .snav { display: flex; align-items: center; gap: var(--s-1); padding: 0 var(--s-1);
@@ -385,6 +441,7 @@ function openMenu(e, a) {
 .iconbtn:hover { color: var(--azure-bright); border-color: var(--azure); }
 
 /* Ancho base propio; el resto de la rejilla (densidad, hueco, móvil) vive en base.css */
+.anime-grid-item { min-width: 0; }
 .grid { --card-min: 14.0625rem; }
 .empty { display: flex; flex-direction: column; align-items: center; gap: var(--s-3); padding: var(--s-9) 0; color: var(--ink-faint); }
 

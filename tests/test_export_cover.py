@@ -12,6 +12,7 @@ import io
 import os
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -23,6 +24,13 @@ def _jpeg(color=(200, 30, 30)):
     buf = io.BytesIO()
     Image.new('RGB', (40, 60), color).save(buf, 'JPEG')
     return buf.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def isolate_exports(tmp_path, monkeypatch):
+    """Ni un fallo de aserción debe dejar CBZ en la carpeta de exportaciones reales."""
+    import api.export as E
+    monkeypatch.setattr(E, '_EXPORT_TMP', tmp_path)
 
 
 @pytest.fixture()
@@ -42,13 +50,14 @@ def _cover_bytes(zip_path):
         return z.read(names[0]) if names else None
 
 
-def test_data_url_cover_llega_al_cbz(manga):
+def test_data_url_cover_llega_al_cbz(manga, tmp_path):
     raw = _jpeg()
     data_url = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode()
     path, name = manga.build_archive({
         'title': 'Obra', 'chapters': ['1'], 'volume_name': 'Obra - Tomo 1',
         'cover_data': data_url,
     })
+    assert Path(path).parent == tmp_path, 'las pruebas no deben dejar archivos en los temporales de la app'
     got = _cover_bytes(path)
     assert got is not None, 'la portada se perdió en silencio'
     # Se reencoda a q=95, así que no se comparan bytes: se comprueba que es la imagen ENVIADA

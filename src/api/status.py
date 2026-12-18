@@ -38,6 +38,8 @@ def _all_status():
     from api.subtitle import get_subtitle_tasks
     from api.subtitle_batch import get_batch_tasks
     from api.anime_upscale import get_anime_upscale_tasks
+    from api.anime_relocation_jobs import get_anime_move_tasks
+    from api.anime_storage import capture_storage_context
 
     dl_status = _prune_finished(get_dl_status())
     up_status = _prune_finished(get_upscale_status())
@@ -49,7 +51,7 @@ def _all_status():
     # Translation/version-download tasks ride the same aggregated snapshot as everything
     # else so the unified Activity center + the in-modal progress read ONE source of truth.
     transplant_tasks = get_transplant_tasks()
-    # Traducción de subtítulos de anime (modelo local Qwen) — misma vía unificada, para
+    # Traducción de subtítulos, con cualquier proveedor — misma vía unificada, para
     # que Actividad sea el registro global. Las descargas de anime NO se incluyen (vista propia).
     subtitle_tasks = get_subtitle_tasks()
     # Lote de subtítulos: UNA entrada agregada por lote (5/12). Las traducciones IA hijas van en
@@ -59,9 +61,20 @@ def _all_status():
     # única que no salía en Actividad: tenía su propio /status para su propia pantalla y nunca se
     # enganchó aquí. Se poda como las demás para que un horneado de ayer no siga en la lista.
     anime_upscale_tasks = _prune_finished(get_anime_upscale_tasks())
+    anime_moves = get_anime_move_tasks(capture_storage_context(), finished_since=time.time() - _KEEP_FINISHED_SECS)
     return {'downloads': dl_status, 'upscale': up_status, 'exports': export_tasks,
             'transplant': transplant_tasks, 'subtitles': subtitle_tasks,
-            'subtitle_batches': subtitle_batches, 'anime_upscale': anime_upscale_tasks}
+            'subtitle_batches': subtitle_batches, 'anime_upscale': anime_upscale_tasks,
+            'anime_moves': anime_moves}
+
+
+def _has_active_tasks(payload):
+    finished = (*_FINISHED, 'done', 'interrupted')
+    for group, tasks in payload.items():
+        field = 'state' if group == 'anime_moves' else 'status'
+        if any(not isinstance(task, dict) or task.get(field) not in finished for task in tasks.values()):
+            return True
+    return False
 
 
 @status_bp.route('/stream')
@@ -84,16 +97,23 @@ def stream_status():
         # conexión no parezca muerta; un comentario SSE (línea ": …") no llega a onmessage.
         last_json = None
         idle = 0.0
+        next_snapshot = 0.0
         while True:
             try:
-                payload = _all_status()
                 new_events = get_sse_events_since(last_seq)
+                if not new_events and time.monotonic() < next_snapshot and idle < 15:
+                    time.sleep(0.5)
+                    idle += 0.5
+                    continue
+                payload = _all_status()
+                next_snapshot = time.monotonic() + (0 if _has_active_tasks(payload) else 2)
                 if new_events:
-                    last_seq = new_events[-1]['seq']
                     payload['events'] = new_events
                 body = json.dumps(payload)
                 if new_events or body != last_json:
                     last_json = body if not new_events else json.dumps({k: v for k, v in payload.items() if k != 'events'})
+                    if new_events:
+                        last_seq = new_events[-1]['seq']
                     idle = 0.0
                     yield f"data: {body}\n\n"
                 elif idle >= 15:
@@ -104,6 +124,8 @@ def stream_status():
                     # `lib/sse.js` lo ignora (no trae downloads/upscale/events).
                     yield 'data: {"hb":1}\n\n'
             except Exception:
+                last_json = None
+                next_snapshot = 0.0
                 # No es un latido: el cliente debe dejar de mostrar estados viejos como vivos.
                 yield 'data: {"_error":true}\n\n'
             time.sleep(0.5)

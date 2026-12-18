@@ -16,6 +16,7 @@ from api.config_store import get_secret  # runtime-editable API keys (Ajustes)
 from api import sub_lang  # detección robusta ES/LAT (código + título), fuente única de verdad
 from api.platform import first_windows_user_dir
 from api.observability import record_error
+from api.subtitle_identity import anime_titles, title_matches, unique_titles, search_episode
 
 subtitle_bp = Blueprint('subtitle', __name__)
 
@@ -34,14 +35,14 @@ _OLLAMA_TIMEOUT = 300           # seconds per batch (generous for 60 lines)
 
 # Translation credentials/config are resolved at call time from the config store
 # (Ajustes) → env → .env, so keys saved from the UI apply without a restart.
-# El motor es SIEMPRE Ollama local (Qwen): el fallback a Gemini se retiró el 29-jul-2026 — la
-# calidad medida del local es suficiente y la nube añadía clave, cuota y una segunda ruta de fallo.
+# Ollama remains available locally; provider selection is frozen for each translation job.
 def _ollama_url():   from api.config_store import get_secret; return get_secret('OLLAMA_URL', 'http://localhost:11434')
 def _ollama_model(): from api.config_store import get_secret; return get_secret('OLLAMA_MODEL', 'qwen2.5:14b')
 
 # Reference counter — model is only unloaded when the LAST concurrent task finishes
 _OLLAMA_TASK_COUNT = 0
 _OLLAMA_TASK_LOCK  = threading.Lock()
+_OLLAMA_JOB_LOCK = threading.Lock()
 
 # OpenSubtitles JWT token cache (login required for download endpoint)
 _OST_TOKEN: dict = {'token': '', 'expires': 0.0}
@@ -61,72 +62,9 @@ _LANG_NAMES: dict[str, str] = {
 
 def _build_prompt(src_lang: str = 'eng') -> str:
     """Build translation prompt for the given ISO 639-2/1 language tag."""
-    lang = _LANG_NAMES.get((src_lang or 'eng').lower(), src_lang or 'inglés')
-    return (
-        f'Eres un traductor especializado en subtítulos de anime del {lang} al español latinoamericano neutro. '
-        f'Responde ÚNICAMENTE con las líneas traducidas en el formato indicado. Sin saludos, sin explicaciones.\n\n'
-
-        '══ REGLA CRÍTICA — LÍNEAS ══\n'
-        'Cada línea de entrada produce EXACTAMENTE una línea de salida con el MISMO número N.\n'
-        'Entrada: N|texto original\n'
-        'Salida:  N|traducción al español\n'
-        'El conteo NUNCA puede variar: si entran 60 líneas, salen 60 líneas. '
-        'Agregar, omitir o partir líneas desincroniza todos los subtítulos del episodio.\n'
-        # La causa REAL del desfase medido en Zankyou no Terror: una frase partida en dos
-        # subtítulos («Yeah, this Detective Shibazaki» / «should\'ve figured out…») el modelo la
-        # fusionaba en una salida y seguía numerando. Decirle "no fusiones" no basta: hay que
-        # decirle qué hacer en su lugar.
-        'Si una frase está partida entre dos líneas consecutivas, NO las juntes: traduce la frase '
-        'entera y REPARTE la traducción entre esas mismas dos líneas, respetando sus números. '
-        'Cada número de entrada debe aparecer una vez en la salida, en orden.\n\n'
-
-        '══ TRADUCCIÓN ══\n'
-        '1. Traduce el texto del idioma fuente aplicando criterio: no toda palabra extranjera '
-        '   necesita traducirse (ver sección PRÉSTAMOS más abajo).\n'
-        '2. NO traduzcas (cópialos tal cual): honoríficos (-san, -kun, -chan, -sama, -senpai, '
-        '   -sensei, -dono, -nii, -nee, -tan), nombres propios de personajes y lugares, '
-        '   nombres de ataques/técnicas/magia, términos culturales japoneses del fandom '
-        '   (isekai, kami, onii-chan, nee-san, kawaii, sugoi, nakama, daijoubu, mendokusai…).\n'
-        '3. Estilo: español neutro latinoamericano, tuteo casual. '
-        '   Usted solo con personajes formales o de rango superior.\n'
-        '4. Registro: GRITOS→MAYÚSCULAS, arcaísmos→arcaísmos, onomatopeyas→equivalente español.\n\n'
-
-        '══ PRÉSTAMOS Y ANGLICISMOS — cuándo NO traducir ══\n'
-        'Mantén en el idioma original cuando la versión española suena forzada o pierde el matiz:\n'
-        '• Jerga gaming/internet consolidada en español coloquial:\n'
-        '  tier, god-tier, S-tier, op (overpowered), buff, nerf, meta, grind, boss, skill,\n'
-        '  level, combo, noob, pro, hype, spoiler, flashback, plot twist, badass, savage,\n'
-        '  cringe, toxic, simp, troll, spam, lag, glitch, bug, patch, DLC, raid…\n'
-        '• Expresiones compuestas donde traducir una parte suena ridículo:\n'
-        '  "god-tier" → queda "god-tier" (NO "dios-tier")\n'
-        '  "power level" → queda "power level" si el contexto es gaming/ki/energía\n'
-        '  "death flag" → queda "death flag" (es un concepto de fandom)\n'
-        '  "flag" (evento narrativo) → queda "flag"\n'
-        '• Términos del fandom anime globalmente usados en español:\n'
-        '  waifu, husbando, tsundere, yandere, kuudere, moe, OP (opening), ED (ending),\n'
-        '  filler, canon, ship, shipping, spoiler, arc, power-up, backstory…\n'
-        '• Marcas, títulos, acrónimos y nombres de organizaciones — cópialos tal cual.\n'
-        '• Regla de oro: si al traducir literalmente el resultado suena más raro '
-        '  que el original, deja el original.\n\n'
-
-        '══ CARACTERES INTOCABLES (copia byte a byte) ══\n'
-        r'• \N            → salto de línea de subtítulo, NO lo conviertas en salto real'
-        '\n'
-        # Los tags ASS ya NO llegan aquí: se sustituyen por marcadores antes de enviar
-        # (mask_ass_tags) y se reponen después. Pedir "no toques {\an8}" no funcionaba.
-        '• ⁢0⁢ ⁢1⁢ ⁢2⁢…   → marcadores de formato. Cópialos EXACTOS y en el mismo sitio de la\n'
-        '                   frase donde estaban. No los numeres de nuevo, no los inventes, no los\n'
-        '                   borres. Si uno va pegado a una palabra, déjalo pegado a su traducción.\n'
-        '• ♪ ♫ … — « »  → símbolos especiales, cópialos idénticos\n'
-        '• Líneas que solo contienen ♪, puntuación o están vacías → devuélvelas sin cambios\n\n'
-
-        '══ FORMATO DE RESPUESTA ══\n'
-        '1|primera línea traducida\n'
-        '2|segunda línea traducida\n'
-        '…\n'
-        'N|última línea traducida\n\n'
-        'Nada más. Ni una palabra fuera de ese bloque.'
-    )
+    from api.translation_settings import snapshot
+    return (snapshot()['prompt'] + '\nIdioma fuente: ' + src_lang +
+            '\nDevuelve SOLO N|traducción, un ID por línea, en orden. Conserva todos los marcadores ⁢N⁢ y saltos \\N. No fusiones ni omitas entradas.')
 
 
 # ── Subtitle detection & extraction ──────────────────────────────────────────
@@ -185,14 +123,16 @@ def _ffprobe_tracks(path: str) -> list:
 #   OPENSUBTITLES_API_KEY — free account at opensubtitles.com
 #   SUBDL_API_KEY         — free account at subdl.com (Spanish/LatAm anime subs)
 
-def _ext_search_jimaku(al_id: str, titles: list, episode: int) -> list:
+def _ext_search_jimaku(al_id: str, titles: list, episode: int, language: str = '', report: list = None) -> list:
     """Search Jimaku CC by AniList ID (only reliable search method — title search returns full catalog).
     Requires JIMAKU_API_KEY env var (free account at jimaku.cc)."""
     key = get_secret('JIMAKU_API_KEY')
     if not key:
+        _note_source(report, 'jimaku', 0, unconfigured=True)
         print('[subtitle] Jimaku: sin JIMAKU_API_KEY — saltando')
         return []
     if not al_id:
+        _note_source(report, 'jimaku', 0)
         print('[subtitle] Jimaku: sin al_id — saltando (búsqueda por título no filtra)')
         return []
     headers = {'User-Agent': 'MangaUpscaler/1.0', 'Authorization': key}
@@ -202,6 +142,7 @@ def _ext_search_jimaku(al_id: str, titles: list, episode: int) -> list:
         with _ur.urlopen(req, timeout=10) as r:
             entries = json.loads(r.read())
         if not isinstance(entries, list) or not entries:
+            _note_source(report, 'jimaku', 0)
             print(f'[subtitle] Jimaku: anime al_id={al_id} no encontrado en catálogo')
             return []
         for entry in entries[:3]:
@@ -220,10 +161,23 @@ def _ext_search_jimaku(al_id: str, titles: list, episode: int) -> list:
                 name = f.get('name', '')
                 if not any(name.lower().endswith(x) for x in ('.srt', '.ass', '.ssa', '.vtt')):
                     continue
-                results.append({'url': f.get('url', ''), 'language': 'eng', 'title': name, 'source': 'jimaku'})
+                # Jimaku permite varios idiomas y pistas bilingües. El proveedor
+                # no identifica el idioma de cada archivo: sólo usar etiquetas
+                # explícitas del esquema publicado, nunca el nombre del anime.
+                tags = set(re.findall(r'(?i)(?<![a-z])(ja|jpn|en|eng|es|spa|cn|chi|chs|cht)(?![a-z])', name))
+                langs = { {'ja': 'ja', 'jpn': 'ja', 'en': 'en', 'eng': 'en',
+                           'es': 'es', 'spa': 'es', 'cn': 'zh', 'chi': 'zh', 'chs': 'zh', 'cht': 'zh'}[tag.lower()] for tag in tags }
+                detected = next(iter(langs)) if len(langs) == 1 else 'und'
+                if language and detected != language:
+                    continue
+                results.append({'url': f.get('url', ''), 'language': detected, 'title': name, 'source': 'jimaku'})
         print(f'[subtitle] Jimaku: {len(results)} archivos encontrados')
     except Exception as e:
+        _note_source(report, 'jimaku', len(results), e)
+        record_error('subtitle', e, op='jimaku_search')
         print(f'[subtitle] Jimaku search error: {e}')
+        return results
+    _note_source(report, 'jimaku', len(results))
     return results
 
 
@@ -258,24 +212,6 @@ def _ext_search_opensubtitles(titles: list, episode: int, languages: str = '', s
     results = []
     fails: list = []
     seen_ids: set = set()
-    # Build set of significant words (5+ chars) from all title variants for relevance filtering
-    _STOP = {'nanatsu', 'taizai', 'anime', 'episode', 'season', 'part', 'the', 'and', 'for'}
-    title_words: set = set()
-    for t in titles:
-        if t:
-            title_words.update(
-                w.lower() for w in re.split(r'\W+', t)
-                if len(w) >= 5 and w.lower() not in _STOP
-            )
-
-    def _is_relevant(release_name: str, feature_name: str) -> bool:
-        """Return True if at least 2 significant title words appear in the result metadata."""
-        if not title_words:
-            return True
-        combined = (release_name + ' ' + feature_name).lower()
-        matched = sum(1 for w in title_words if w in combined)
-        return matched >= min(2, len(title_words))
-
     # Bearer token required for search results — login once and reuse cached token
     token = _opensubtitles_login()
     search_headers = {
@@ -286,7 +222,7 @@ def _ext_search_opensubtitles(titles: list, episode: int, languages: str = '', s
     if token:
         search_headers['Authorization'] = f'Bearer {token}'
 
-    for title in titles:
+    for title in unique_titles(titles):
         if not title:
             continue
         try:
@@ -297,6 +233,8 @@ def _ext_search_opensubtitles(titles: list, episode: int, languages: str = '', s
                 # S01E05 devuelve subtítulos de OTRO episodio — un fallo MUDO, porque el sub baja
                 # y se inyecta igual, sólo que desincronizado y con diálogo que no es el que suena.
                 q.update({'type': 'episode', 'season_number': season, 'episode_number': episode})
+            else:
+                q['type'] = 'movie'
             if languages:
                 q['languages'] = languages
             params = _up.urlencode(q)
@@ -306,8 +244,10 @@ def _ext_search_opensubtitles(titles: list, episode: int, languages: str = '', s
             )
             with _ur.urlopen(req, timeout=10) as r:
                 data = json.loads(r.read())
-            for item in data.get('data', [])[:10]:
+            for item in data.get('data', []):
                 attrs = item.get('attributes', {})
+                if languages == 'es' and not sub_lang.is_es(attrs.get('language') or ''):
+                    continue
                 files = attrs.get('files', [])
                 if not files:
                     continue
@@ -316,12 +256,12 @@ def _ext_search_opensubtitles(titles: list, episode: int, languages: str = '', s
                     continue
                 release = attrs.get('release', '')
                 feature = (attrs.get('feature_details') or {}).get('movie_name', '')
-                if not _is_relevant(release, feature):
+                if not title_matches(titles, feature, release):
                     continue
                 seen_ids.add(file_id)
                 results.append({
                     'file_id': file_id,
-                    'language': attrs.get('language', 'eng'),
+                    'language': attrs.get('language') or 'und',
                     'title': release or feature,
                     'source': 'opensubtitles',
                 })
@@ -384,12 +324,12 @@ def _ext_search_subdl(titles: list, episode: int, season: int = 1, report: list 
     results = []
     fails: list = []
     seen_ids: set = set()
-    for title in titles[:2]:
+    for title in unique_titles(titles):
         if not title:
             continue
         try:
-            # Try Spanish (Latin America) first, then general Spanish
-            for lang in ('SL', 'ES'):
+            # ES covers Spanish; SL is Slovenian, not Latin American Spanish.
+            for lang in ('ES',):
                 q: dict = {
                     'api_key':   key,
                     'film_name': title,
@@ -397,6 +337,8 @@ def _ext_search_subdl(titles: list, episode: int, season: int = 1, report: list 
                 }
                 if episode > 0:
                     q.update({'type': 'tv', 'season_number': season, 'episode_number': episode})
+                else:
+                    q['type'] = 'movie'
                 params = _up.urlencode(q)
                 req = _ur.Request(
                     f'https://api.subdl.com/api/v1/subtitles?{params}',
@@ -405,8 +347,17 @@ def _ext_search_subdl(titles: list, episode: int, season: int = 1, report: list 
                 with _ur.urlopen(req, timeout=10) as r:
                     data = json.loads(r.read())
                 if not data.get('status'):
-                    continue
-                for s in (data.get('subtitles') or [])[:6]:
+                    if str(data.get('error') or '').strip().casefold() == "can't find movie or tv":
+                        continue
+                    raise ValueError('SubDL rechazó la búsqueda de subtítulos')
+                for s in data.get('subtitles') or []:
+                    if s.get('language') and not sub_lang.is_es(s['language']):
+                        continue
+                    # SubDL documents that subtitles belong to the first result.
+                    identities = (data.get('results') or [])[:1]
+                    names = [name for row in identities for name in (row.get('name'), row.get('original_name'))]
+                    if not title_matches(titles, *names, s.get('release_name'), s.get('name')):
+                        continue
                     dl_url = s.get('url') or s.get('download_link', '')
                     if not dl_url:
                         continue
@@ -422,8 +373,11 @@ def _ext_search_subdl(titles: list, episode: int, season: int = 1, report: list 
                         'direct':   True,
                     })
         except Exception as e:
-            print(f'[subtitle] Subdl search error (title="{title}"): {e}')
-            fails.append(e)
+            error = RuntimeError(f'SubDL: {getattr(e, "code", type(e).__name__)}')
+            print(f'[subtitle] Subdl search error (title="{title}"): {error}')
+            fails.append(error)
+            if getattr(e, 'code', None) in (401, 403, 429):
+                break
     print(f'[subtitle] Subdl: {len(results)} encontrados')
     _note_source(report, 'subdl', len(results), fails[0] if fails else None)
     return results
@@ -435,8 +389,7 @@ def _ext_search_subdivx(titles: list, episode: int, report: list = None) -> list
     results = []
     fails: list = []
     seen_ids: set = set()
-    ep_variants = {str(episode), f'{episode:02d}', f'{episode:03d}'}
-    for title in titles[:2]:
+    for title in unique_titles(titles):
         if not title:
             continue
         try:
@@ -451,17 +404,12 @@ def _ext_search_subdivx(titles: list, episode: int, report: list = None) -> list
             )
             with _ur.urlopen(req, timeout=12) as r:
                 data = json.loads(r.read())
-            for item in (data.get('datos') or [])[:8]:
+            for item in data.get('datos') or []:
                 item_id = item.get('id')
                 if not item_id or item_id in seen_ids:
                     continue
-                # Filter to entries that mention the episode number
-                text = f"{item.get('titulo','')} {item.get('descripcion','')}".lower()
-                if not any(ev in text for ev in ep_variants):
-                    # Broad match: still keep if title matches well enough
-                    title_words = [w for w in re.split(r'\W+', title.lower()) if len(w) >= 4]
-                    if not title_words or sum(1 for w in title_words if w in text) < max(1, len(title_words) // 2):
-                        continue
+                if not title_matches(titles, item.get('titulo'), item.get('descripcion')):
+                    continue
                 seen_ids.add(item_id)
                 results.append({
                     'subdivx_id': item_id,
@@ -473,6 +421,8 @@ def _ext_search_subdivx(titles: list, episode: int, report: list = None) -> list
         except Exception as e:
             print(f'[subtitle] Subdivx search error (title="{title}"): {e}')
             fails.append(e)
+            if getattr(e, 'code', None) in (401, 403, 429):
+                break
     print(f'[subtitle] Subdivx: {len(results)} encontrados')
     _note_source(report, 'subdivx', len(results), fails[0] if fails else None)
     return results
@@ -654,12 +604,7 @@ def _ext_download_sub(sub_info: dict, tmpdir: str) -> str:
 
 def _ext_find_subs(al_id: str, titles: list, episode: int) -> list:
     """Try all external subtitle sources. `titles` = [english_title, romaji_title, ...]."""
-    seen_t: set = set()
-    clean_titles = []
-    for t in titles:
-        if t and t.lower() not in seen_t:
-            seen_t.add(t.lower())
-            clean_titles.append(t)
+    clean_titles = unique_titles(titles)
     print(f'[subtitle] Buscando subs externos: al_id={al_id}, titles={clean_titles}, ep={episode}')
     results = []
     results.extend(_ext_search_jimaku(al_id, clean_titles, episode))
@@ -672,12 +617,7 @@ def _ext_find_subs(al_id: str, titles: list, episode: int) -> list:
 def _ext_find_spanish_subs(titles: list, episode: int, season: int = 1, report: list = None) -> list:
     """Search all sources for pre-made Spanish subtitles (direct inject, no LLM).
     Order: OpenSubtitles ES → Subdl LatAm → Subdivx (best LatAm fansub coverage)."""
-    seen_t: set = set()
-    clean_titles = []
-    for t in titles:
-        if t and t.lower() not in seen_t:
-            seen_t.add(t.lower())
-            clean_titles.append(t)
+    clean_titles = unique_titles(titles)
     print(f'[subtitle] Buscando subs en español: titles={clean_titles}, ep={episode}')
     results = []
     results.extend(_ext_search_opensubtitles(clean_titles, episode, languages='es', season=season,
@@ -756,15 +696,25 @@ def _save_sub_external(video_path: str, sub_path: str) -> str:
     """Save subtitle as a sidecar file next to the video (same basename, .srt/.ass).
     MPV auto-loads subtitle files that match the video filename.
     Used for non-MKV formats where mkvmerge cannot embed."""
-    base = os.path.splitext(video_path)[0]
-    ext = os.path.splitext(sub_path)[1].lower() or '.srt'
-    # Use language suffix so MPV picks it up: video.spa.srt
-    out = f'{base}.spa{ext}'
-    _drop_es_sidecars(video_path, keep=out)   # rehacer sustituye, no acumula
-    import shutil
-    shutil.copy2(sub_path, out)
-    _mark_es_injected(video_path)
-    return out
+    from api.subtitle_review import LOCK
+    with LOCK:
+        base = os.path.splitext(video_path)[0]
+        ext = os.path.splitext(sub_path)[1].lower() or '.srt'
+        # Use language suffix so MPV picks it up: video.spa.srt
+        out = f'{base}.spa{ext}'
+        import shutil
+        staged = ''
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(out) or '.', suffix=ext, delete=False) as handle:
+                staged = handle.name
+            shutil.copy2(sub_path, staged)
+            os.replace(staged, out)
+        finally:
+            if staged and os.path.exists(staged):
+                os.unlink(staged)
+        _drop_es_sidecars(video_path, keep=out)   # solo retirar el anterior tras guardar el nuevo
+        _mark_es_injected(video_path)
+        return out
 
 
 # Incrustar en el .mkv REESCRIBE el archivo, y esos archivos SON el contenido que qBittorrent
@@ -1044,7 +994,9 @@ def untranslated_dialogue(originals: list, translated: list) -> int:
         o = (orig or '').strip()
         if not o or o != (tr or '').strip():
             continue
-        if len(o.split()) < 4:
+        visible = re.sub(r'<[^>]+>', '', _ASS_TAG_RE.sub('', o))
+        visible = re.sub(r'\\[Nnh]', ' ', visible)
+        if len(visible.split()) < 4:
             continue
         n += 1
     return n
@@ -1404,6 +1356,49 @@ def _rebuild_ass(header: list, events: list, translated: list) -> str:
 
 # ── Main worker ───────────────────────────────────────────────────────────────
 
+def _same_subtitle_video(left, right):
+    """Accept the exact file or its checked sibling upscale, never another episode."""
+    from api.anime import _single_file_derivative
+    return (os.path.realpath(left) == os.path.realpath(right)
+            or _single_file_derivative(left, right) or _single_file_derivative(right, left))
+
+
+def _selected_subtitle_record(anime_id, episode, relative_path='', episode_key='', local_path=''):
+    """A granular anime owns only its persisted file selections, never the package root."""
+    from api.anime import _lib_read
+    entry = (_lib_read().get(str(anime_id)) or {}) if anime_id else {}
+    selected = {str(k): v for k, v in (entry.get('episodes') or {}).items()
+                if v.get('from_batch_selection') and v.get('relative_path')}
+    if not selected:
+        return entry, None, None
+    rel = str(relative_path or '').replace('\\', '/')
+    key = str(episode_key or episode)
+    record = selected.get(key)
+    # Older single-video cards used the batch marker as their episode identity.
+    if (not record and not rel and key in ('0', '-1') and str(episode) == '1'
+            and len(selected) == 1 and '1' in selected
+            and (entry.get('total_episodes') == 1 or entry.get('format') == 'MOVIE')):
+        key, record = '1', selected['1']
+    if rel:
+        match = next(((k, v) for k, v in selected.items()
+                      if v['relative_path'].replace('\\', '/') == rel), None)
+        if not match or (record and record['relative_path'].replace('\\', '/') != rel):
+            raise ValueError('El archivo no pertenece a la selección de este anime')
+        key, record = match
+    if not record:
+        independent = (entry.get('episodes') or {}).get(key) or {}
+        saved = independent.get('local_path') or ''
+        roots = {v['relative_path'].replace('\\', '/').split('/')[0] for v in selected.values()
+                 if '/' in v['relative_path'].replace('\\', '/')}
+        normalized = '/' + os.path.realpath(saved).replace('\\', '/') if saved else ''
+        if (saved and not rel and not independent.get('from_batch_selection')
+                and not any(f'/{root}/' in normalized for root in roots)
+                and (not local_path or _same_subtitle_video(local_path, saved))):
+            return entry, key, None
+        raise ValueError('El episodio no pertenece a la selección de este anime')
+    return entry, key, record
+
+
 def _resolve_video_path(info_hash: str, episode: int, anime_id: str, local_path: str = '',
                         relative_path: str = '', episode_key: str = '') -> str | None:
     """Resolve MKV path, preserving granular season/file identity.
@@ -1422,6 +1417,35 @@ def _resolve_video_path(info_hash: str, episode: int, anime_id: str, local_path:
             episode_key = episode_key or request.values.get('episode_key', '')
         relative_path = (relative_path or body.get('relative_path', '')).strip()
         episode_key = (episode_key or body.get('episode_key', '')).strip()
+        entry, selected_key, selected = _selected_subtitle_record(
+            anime_id, episode, relative_path, episode_key, local_path)
+        if selected_key is not None and selected is None:
+            saved = entry['episodes'][selected_key]['local_path']
+            video, error = resolve_episode_video({
+                'anime_id': str(anime_id), 'episode': episode, 'episode_key': selected_key, 'local_path': saved,
+            })
+            return video if video and _same_subtitle_video(saved, video) else None
+        if selected:
+            if info_hash and info_hash.lower() != (selected.get('info_hash') or '').lower():
+                return None
+            from api.anime import _local_relative_file
+            exact = _local_relative_file(entry, selected['relative_path'])
+            if exact:
+                if local_path and os.path.isfile(local_path) and not _same_subtitle_video(local_path, exact):
+                    return None
+                return exact
+            video, error = resolve_episode_video({
+                'anime_id': str(anime_id), 'episode': episode, 'episode_key': selected_key,
+                'info_hash': selected.get('info_hash', ''), 'relative_path': selected['relative_path'],
+            })
+            # Never accept the resolver's episode-number fallback from another season.
+            rel = selected['relative_path'].replace('\\', '/')
+            if video and video.replace('\\', '/').endswith('/' + rel):
+                return video
+            from api.anime import original_de, _single_file_derivative
+            original = original_de(video) if video else ''
+            return (video if original and original.replace('\\', '/').endswith('/' + rel)
+                    and _single_file_derivative(original, video) else None)
         if local_path or anime_id or info_hash:
             video, error = resolve_episode_video({
                 'anime_id': anime_id, 'episode': episode, 'episode_key': episode_key,
@@ -1447,22 +1471,22 @@ def _resolve_video_path(info_hash: str, episode: int, anime_id: str, local_path:
                     return None
         return None
     except Exception as e:
-        print(f'[subtitle] resolve path error: {e}')
+        record_error('subtitle', e, op='resolve_path', anime_id=anime_id)
         return None
 
 
 # ── Ollama / local-model translation ─────────────────────────────────────────
 
-def _ollama_available() -> bool:
+def _ollama_available(settings=None) -> bool:
     import urllib.request as _ur
     try:
-        _ur.urlopen(f'{_ollama_url()}/', timeout=3)
+        _ur.urlopen(f"{(settings or {}).get('ollama_url') or _ollama_url()}/", timeout=3)
         return True
     except Exception:
         return False
 
 
-def _ollama_preload():
+def _ollama_preload(settings=None):
     """Load model into VRAM once; keep alive 30 min. May take 30-60 s on first call."""
     import urllib.request as _ur
     # (Aquí había un "TIP: inicia Ollama con OLLAMA_FLASH_ATTENTION=1" que miraba el entorno de
@@ -1470,13 +1494,13 @@ def _ollama_preload():
     # 29-jul-2026: la variable SÍ estaba puesta en `ollama.service` y en el proceso vivo, y el aviso
     # salía igual 11 veces por lote. Un consejo que no puede comprobar lo que aconseja es ruido.)
     payload = json.dumps({
-        'model': _ollama_model(),
+        'model': (settings or {}).get('ollama_model') or _ollama_model(),
         'messages': [{'role': 'user', 'content': '1|ok'}],
         'stream': False,
         'keep_alive': '30m',
         'options': {'num_predict': 3},
     }).encode()
-    req = _ur.Request(f'{_ollama_url()}/api/chat', data=payload,
+    req = _ur.Request(f"{(settings or {}).get('ollama_url') or _ollama_url()}/api/chat", data=payload,
                       headers={'Content-Type': 'application/json'}, method='POST')
     try:
         _ur.urlopen(req, timeout=90)
@@ -1484,18 +1508,18 @@ def _ollama_preload():
         raise RuntimeError(f'No se pudo cargar {_ollama_model()} en VRAM: {e}') from e
 
 
-def _ollama_unload():
+def _ollama_unload(settings=None):
     """Release model from VRAM immediately.
     Must use /api/chat (same endpoint as preload) — /api/generate uses a separate
     context slot in Ollama and won't evict a model loaded via chat."""
     import urllib.request as _ur
     try:
         payload = json.dumps({
-            'model': _ollama_model(),
+            'model': (settings or {}).get('ollama_model') or _ollama_model(),
             'messages': [],
             'keep_alive': 0,
         }).encode()
-        req = _ur.Request(f'{_ollama_url()}/api/chat', data=payload,
+        req = _ur.Request(f"{(settings or {}).get('ollama_url') or _ollama_url()}/api/chat", data=payload,
                           headers={'Content-Type': 'application/json'}, method='POST')
         _ur.urlopen(req, timeout=15)
         print(f'[subtitle] {_ollama_model()} descargado de VRAM')
@@ -1662,12 +1686,22 @@ def _translate_batch_ollama_raw(texts: list, src_lang: str = 'eng',
 
 
 def _do_translate(task_id: str, mkv_path: str, sub_index: int, codec: str, n_subs: int,
-                  src_lang: str = 'eng', external_sub_info: dict = None):
+                  src_lang: str = 'eng', external_sub_info: dict = None, translation_settings: dict = None):
     global _OLLAMA_TASK_COUNT
     task = _tasks[task_id]
     _cancel_flags.setdefault(task_id, False)
-    done_count  = threading.Lock()
     ollama_used = [False]
+    local_locked = False
+    from api.translation_settings import snapshot
+    from api.translation_providers import ensure_ready
+    from api.subtitle_translation import translate, TranslationCancelled, check_cancelled
+    settings = dict(translation_settings or snapshot())
+    engine = settings['provider']
+    model = settings.get({'codex': 'codex_model', 'cohere': 'cohere_model', 'ollama': 'ollama_model'}.get(engine, 'codex_model'), '')
+    task.update(engine=engine, model=model)
+    settings['glossary'] = settings.get('glossary', '') + '\nObra: ' + (task.get('title') or Path(mkv_path).stem)
+    from api.anime_file_usage import acquire_usage, release_usage
+    usage_token = None
 
     def upd(status, progress, message, engine=None):
         patch = dict(status=status, progress=progress, message=message)
@@ -1680,6 +1714,8 @@ def _do_translate(task_id: str, mkv_path: str, sub_index: int, codec: str, n_sub
         return bool(_cancel_flags.get(task_id))
 
     try:
+        ensure_ready(settings)
+        usage_token = acquire_usage('traducción de subtítulos', [Path(mkv_path)])
         if external_sub_info:
             source_label = external_sub_info.get('source', 'fuente externa')
             upd('extracting', 5, f'Descargando subtítulos de {source_label}…')
@@ -1712,147 +1748,48 @@ def _do_translate(task_id: str, mkv_path: str, sub_index: int, codec: str, n_sub
             if total_orig == 0:
                 raise RuntimeError('El archivo de subtítulos no tiene líneas de diálogo')
 
-            # ── Dedup + passthrough pre-filter ────────────────────────────────
-            # Fansub ASS files (e.g. EMBER) embed karaoke animations: the same lyric line
-            # repeats hundreds of times with different \clip() / \c&H...& tags per frame.
-            # Dedup key = VISIBLE TEXT (all {…} tags stripped) so those frames collapse to
-            # one translation. Duplicates are rebuilt with their original leading tags +
-            # the translated visible text, preserving each frame's animation tags.
-            _TAG_RE_D = re.compile(r'\{[^}]*\}')
-            _SKIP_RE_D = re.compile(r'^[\s♪♫…\-_.,!?¡¿:;\'\"()【】「」『』\[\]°·•—–]+$')
-            _LEAD_TAG_RE = re.compile(r'^(\{[^}]*\})+')  # leading tag block(s)
-            _n_tipografiado = 0              # descartes por decorado, para el log
-            _seen_vis: dict[str, int] = {}   # visible_text_key → dedup index
-            _dedup_texts: list[str] = []     # representative full text (first occurrence)
-            _dedup_to_orig: list[list[int]] = []
+            from api.subtitle_context import translation_context
+            context = translation_context(task.get('anime_id'), texts_orig)
+            if context:
+                settings['glossary'] += '\n' + context
 
-            for _p, _t in enumerate(texts_orig):
-                _vis = _TAG_RE_D.sub('', _t).strip()
-                _vis_key = _vis.replace('\\N', ' ').strip()
-                if not _vis_key or _SKIP_RE_D.match(_vis_key):
-                    continue  # passthrough — rebuild fallback handles it
-                # Decorado sin lenguaje (lluvia de código, efectos por fotograma): se deja tal
-                # cual. Salta por la MISMA puerta que el resto de descartes, así que la línea
-                # original se conserva intacta en la salida.
-                if _es_tipografiado(estilos[_p] if _p < len(estilos) else '', _vis_key):
-                    _n_tipografiado += 1
-                    continue
-                if _vis_key in _seen_vis:
-                    _dedup_to_orig[_seen_vis[_vis_key]].append(_p)
-                else:
-                    _idx = len(_dedup_texts)
-                    _seen_vis[_vis_key] = _idx
-                    _dedup_texts.append(_t)   # full text of first occurrence
-                    _dedup_to_orig.append([_p])
+            def seconds(stamp):
+                h, m, sec = stamp.strip().replace(',', '.').split(':')
+                return int(h) * 3600 + int(m) * 60 + float(sec)
 
-            texts = _dedup_texts
-            if _n_tipografiado:
-                print(f'[subtitle] {_n_tipografiado} lineas de tipografiado/decorado no se '
-                      f'traducen (quedan {len(texts)} de {total_orig})', flush=True)
-            total = len(texts)
-            _n_saved = total_orig - total
-            if _n_saved > 0:
-                print(f'[subtitle] Dedup: {total_orig} → {total} líneas únicas ({_n_saved} omitidas/duplicadas)')
+            if is_ass:
+                timings = [(seconds(e['prefix'].split(',')[1]), seconds(e['prefix'].split(',')[2])) for e in dialogue]
+            else:
+                timings = [tuple(seconds(t) for t in b['timestamp'].split('-->')) for b in blocks]
 
-            # dedup_tm: keyed by dedup index (0..total-1)
-            # Expanded to original positions at the end before rebuild.
-            dedup_tm: dict[int, str] = {}
-
-            _cancelled = False
-
-            if _cancelled or _cancel_flags.pop(task_id, False):
-                _cancel_flags.pop(task_id, None)
-                task.update(status='cancelled', progress=0, message='Traducción cancelada')
-                return
-
-            # ── Phase 2: Ollama for any position not yet translated ────────────
-            missing_positions = [i for i in range(total) if i not in dedup_tm]
-
-            if missing_positions:
-                ollama_used[0] = True
-
-                if not _ollama_available():
-                    raise RuntimeError(
-                        f'Ollama no disponible en {_ollama_url()}. '
-                        'Instala Ollama (ollama.com) y ejecuta: '
-                        f'ollama pull {_ollama_model()}'
-                    )
-
-                # Increment reference counter before loading model into VRAM
+            if engine == 'ollama':
+                while not _OLLAMA_JOB_LOCK.acquire(timeout=.2):
+                    check_cancelled(_cancelled_now)
+                local_locked = True
+                check_cancelled(_cancelled_now)
+                if not _ollama_available(settings):
+                    raise RuntimeError('Ollama no está disponible. Revisa Ajustes → Traducción.')
                 with _OLLAMA_TASK_LOCK:
                     _OLLAMA_TASK_COUNT += 1
+                ollama_used[0] = True
+                upd('translating', 10, f'Cargando {model}…', engine=engine)
+                _ollama_preload(settings)
 
-                upd('translating', 10 + int(78 * len(dedup_tm) / total),
-                    f'Cargando {_ollama_model()} en VRAM…', engine='ollama')
-                _ollama_preload()
+            def progress(done, total):
+                check_cancelled(_cancelled_now)
+                task.update(lines_done=done, lines_total=total)
+                upd('translating', 10 + int(78 * done / max(total, 1)),
+                    f'{model}: {done}/{total} líneas…', engine=engine)
 
-                lang_label = _LANG_NAMES.get((src_lang or 'eng').lower(), src_lang or 'inglés')
-                upd('translating', 10 + int(78 * len(dedup_tm) / total),
-                    f'Traduciendo {len(missing_positions)} líneas ({lang_label} → español)…',
-                    engine='ollama')
-
-                # Re-batch only the missing positions (contiguous groups → fewer requests)
-                o_batches = []
-                buf = [missing_positions[0]]
-                for pos in missing_positions[1:]:
-                    if pos == buf[-1] + 1 and len(buf) < OLLAMA_BATCH_SIZE:
-                        buf.append(pos)
-                    else:
-                        o_batches.append(buf)
-                        buf = [pos]
-                o_batches.append(buf)
-
-                done_o = [0]
-                for o_batch_idx, o_batch_positions in enumerate(o_batches):
-                    if _cancelled_now():
-                        _cancelled = True
-                        break
-                    # GPU breathing room between batches so MPV can play without lag
-                    if o_batch_idx > 0 and _OLLAMA_BATCH_PAUSE > 0:
-                        pct = 10 + int(78 * len(dedup_tm) / total)
-                        upd('translating', min(pct, 88),
-                            f'GPU en pausa ({_OLLAMA_BATCH_PAUSE:.0f}s)…', engine='ollama')
-                        time.sleep(_OLLAMA_BATCH_PAUSE)
-                        if _cancelled_now():
-                            _cancelled = True
-                            break
-                    o_texts = [texts[i] for i in o_batch_positions]
-                    o_translated = _translate_batch_ollama(o_texts, src_lang)
-                    for pos, t in zip(o_batch_positions, o_translated):
-                        dedup_tm[pos] = t
-                    with done_count:
-                        done_o[0] += 1
-                    pct = 10 + int(78 * len(dedup_tm) / total)
-                    # El nombre del modelo se LEE, no se escribe a mano: `OLLAMA_MODEL` es
-                    # configurable desde Ajustes y el mensaje seguía diciendo «Qwen» pasara lo
-                    # que pasara.
-                    upd('translating', min(pct, 88),
-                        f'{_ollama_model()}: {len(dedup_tm)}/{total} líneas…', engine='ollama')
-
-            if _cancelled or _cancel_flags.pop(task_id, False):
-                _cancel_flags.pop(task_id, None)
-                task.update(status='cancelled', progress=0, message='Traducción cancelada')
-                return
-
-            # ── Expand dedup results back to original positions ───────────────
-            # Representative (first occurrence): use translation as-is.
-            # Duplicates (same visible text, different animation tags): keep this
-            # position's leading {…} tags and append the translated visible text.
-            translated_map: dict[int, str] = {}
-            for _d_idx, _trans in dedup_tm.items():
-                _trans_vis = _TAG_RE_D.sub('', _trans).strip()
-                for _i, _orig_pos in enumerate(_dedup_to_orig[_d_idx]):
-                    if _i == 0:
-                        translated_map[_orig_pos] = _trans
-                    else:
-                        _orig_t   = texts_orig[_orig_pos]
-                        _lead_m   = _LEAD_TAG_RE.match(_orig_t)
-                        _leading  = _lead_m.group(0) if _lead_m else ''
-                        translated_map[_orig_pos] = _leading + _trans_vis
-
-            # ── Rebuild subtitle with translations ─────────────────────────────
-            # Passthrough positions (empty/symbol-only) fall back to original text
-            translated = [translated_map.get(i, texts_orig[i]) for i in range(total_orig)]
+            upd('translating', 10, f'Traduciendo con {model}…', engine=engine)
+            from api.subtitle_checkpoint import Checkpoint
+            checkpoint = Checkpoint(texts_orig, estilos, timings, settings, src_lang)
+            def translation_warning(ids):
+                task['untranslated_lines'] = sorted(set(task.get('untranslated_lines', [])) | set(ids))
+            translated = translate(texts_orig, styles=estilos, timings=timings, settings=settings,
+                                   src_lang=src_lang, cancelled=_cancelled_now, progress=progress,
+                                   checkpoint=checkpoint, warning=translation_warning)
+            check_cancelled(_cancelled_now)
 
             # ── Control de alineación sobre el resultado FINAL ─────────────────
             # La puerta por lote rechaza lo que puede; esto comprueba lo que el usuario va a ver
@@ -1872,7 +1809,7 @@ def _do_translate(task_id: str, mkv_path: str, sub_index: int, codec: str, n_sub
             except Exception as e:
                 record_error('subtitle', e, op='align_check')
 
-            upd('injecting', 90, 'Añadiendo track español al MKV…')
+            upd('injecting', 90, 'Guardando la pista en español…')
 
             if is_ass:
                 out_content = _rebuild_ass(restyle_ass_header(header), events, translated)
@@ -1884,41 +1821,60 @@ def _do_translate(task_id: str, mkv_path: str, sub_index: int, codec: str, n_sub
             with open(out_sub, 'w', encoding='utf-8') as f:
                 f.write(out_content)
 
-            out_mkv = _inject_sub(mkv_path, out_sub, n_subs)
+            check_cancelled(_cancelled_now)
+            from api.subtitle_review import preserve, mark_published
+            from api.translation_settings import provider_info
+            needs_review = preserve(task_id, mkv_path, sub_file, out_sub, provider_info(settings))
+            task['review_id'] = task_id
+            task['review_pending'] = needs_review
+            if needs_review:
+                out_mkv = mkv_path
+            else:
+                out_mkv = _inject_sub(mkv_path, out_sub, n_subs)
+                mark_published(task_id)
 
             if _cancel_flags.pop(task_id, False):
                 task.update(status='cancelled', progress=0, message='Traducción cancelada')
                 return
 
         task.update(status='done', progress=100,
-                    message=f'¡Completado! ({_ollama_model()} local)', output=out_mkv)
+                    message=('Nueva versión lista para revisar; se conserva el subtítulo anterior' if task.get('review_pending') else f'¡Completado! ({model})'), output=out_mkv)
+        if task.get('untranslated_lines'):
+            task['message'] += f" · {len(task['untranslated_lines'])} líneas conservadas en el idioma original tras reintentar"
 
+    except TranslationCancelled:
+        task.update(status='cancelled', progress=0, message='Traducción cancelada')
     except Exception as e:
         task.update(status='error', progress=0,
                     message=f'Error: {e}', error=str(e))
         print(f'[subtitle] translation error: {e}')
     finally:
+        if usage_token:
+            release_usage(usage_token)
         _cancel_flags.pop(task_id, None)
         if ollama_used[0]:
             with _OLLAMA_TASK_LOCK:
                 _OLLAMA_TASK_COUNT -= 1
                 should_unload = (_OLLAMA_TASK_COUNT == 0)
             if should_unload:
-                threading.Thread(target=_ollama_unload, daemon=True).start()
+                _ollama_unload(settings)
+        if local_locked:
+            _OLLAMA_JOB_LOCK.release()
 
 
 # ── Flask endpoints ───────────────────────────────────────────────────────────
 
 def _get_anime_titles(anime_id: str) -> list:
-    """Return [title, title_romaji] for a library entry, filtering empties."""
+    """Local titles plus cached AniList aliases, resolved only by the verified ID."""
     if not anime_id:
         return []
     try:
         from api.anime import _lib_read
         lib = _lib_read()
         anime = lib.get(anime_id) or {}
-        return [t for t in [anime.get('title', ''), anime.get('title_romaji', '')] if t]
-    except Exception:
+        return anime_titles(anime)
+    except Exception as error:
+        record_error('subtitle', error, op='anime_titles', anime_id=anime_id)
         return []
 
 
@@ -1931,14 +1887,14 @@ def _get_anime_titles(anime_id: str) -> list:
 _SUBTITLE_TERMINAL = {'done', 'error', 'cancelled'}
 
 
-def _mk_sub_task(task_id: str, anime_id: str, episode: int, fallback: str = ''):
+def _mk_sub_task(task_id: str, anime_id: str, episode: int, fallback: str = '', episode_key: str = ''):
     """Crea la entrada de tarea con metadatos para Actividad (título del anime +
     episodio) además del estado de progreso."""
     titles = _get_anime_titles(anime_id)
     title = titles[0] if titles else (fallback or 'Anime')
     _tasks[task_id] = dict(
         status='starting', progress=0, message='Iniciando…', error=None, output=None,
-        kind='subtitle', title=title, anime_id=anime_id, episode=int(episode),
+        kind='subtitle', title=title, anime_id=anime_id, episode=int(episode), episode_key=episode_key,
         _ts=time.time(),
     )
 
@@ -1968,8 +1924,7 @@ def get_subtitle_tasks() -> dict:
 
 @subtitle_bp.route('/tracks')
 def subtitle_tracks():
-    """List subtitle tracks in an MKV. Always searches for Spanish subs (direct inject).
-    Falls back to English external sources when no text tracks found."""
+    """List local tracks; Solo IA skips all metadata and external subtitle searches."""
     info_hash  = request.args.get('info_hash', '')
     episode    = int(request.args.get('episode', 1))
     anime_id   = request.args.get('anime_id', '')
@@ -1991,36 +1946,35 @@ def subtitle_tracks():
     embedded_spanish = [t for t in all_tracks if is_es_track(t)]
     tracks = [t for t in all_tracks if not is_es_track(t)]
 
-    titles = ext_titles or _get_anime_titles(anime_id)
-    external_tracks = []
-    spanish_tracks  = []
-    sources_missing_key = []
-    # Parte por fuente: qué respondió cada una. Sin él, «no hay subtítulos» y «dos de tres fuentes
-    # reventaron» se veían igual en la UI.
-    sources_report: list = []
+    external_tracks, spanish_tracks, sources_missing_key, sources_report = [], [], [], []
+    if request.args.get('policy') != 'solo_ia':
+        titles = unique_titles([*_get_anime_titles(anime_id), *ext_titles])
+        # Specials/OVAs are not indexed by episode number — search by title only
+        effective_episode = search_episode(anime_id, episode, ep_type, request.args.get('format', ''))
 
-    # Specials/OVAs are not indexed by episode number — search by title only
-    effective_episode = 0 if ep_type == 'special' else episode
+        # Se buscan SIEMPRE los subs ES ya hechos (no gastan GPU). Antes esto colgaba de tener clave de
+        # OpenSubtitles: sin ella no se probaba NINGUNA fuente, ni las que no necesitan clave (Subdivx).
+        # Ahora cada fuente declara lo suyo en el parte y de ahí sale qué falta configurar.
+        spanish_tracks = _ext_find_spanish_subs(titles, effective_episode, season=season,
+                                                report=sources_report)
+        sources_missing_key += [r['source'] for r in sources_report if r['status'] == 'unconfigured']
 
-    # Se buscan SIEMPRE los subs ES ya hechos (no gastan GPU). Antes esto colgaba de tener clave de
-    # OpenSubtitles: sin ella no se probaba NINGUNA fuente, ni las que no necesitan clave (Subdivx).
-    # Ahora cada fuente declara lo suyo en el parte y de ahí sale qué falta configurar.
-    spanish_tracks = _ext_find_spanish_subs(titles, effective_episode, season=season,
-                                            report=sources_report)
-    sources_missing_key += [r['source'] for r in sources_report if r['status'] == 'unconfigured']
+        # OJO: la condición mira `all_tracks`, no `tracks`. Un archivo que sólo trae subtítulos en
+        # español TIENE pistas y no necesita nada; salir a buscar subs externos ahí sería absurdo.
+        if not all_tracks:
+            # No internal text tracks — also search English external sources for translation
+            if not get_secret('JIMAKU_API_KEY'):
+                sources_missing_key.append('jimaku')
+            print(f'[subtitle] No text tracks in {os.path.basename(path)} — searching external sources')
+            external_tracks = _ext_find_subs(anime_id, titles, effective_episode)
+            print(f'[subtitle] External search found {len(external_tracks)} subs')
 
-    # OJO: la condición mira `all_tracks`, no `tracks`. Un archivo que sólo trae subtítulos en
-    # español TIENE pistas y no necesita nada; salir a buscar subs externos ahí sería absurdo.
-    if not all_tracks:
-        # No internal text tracks — also search English external sources for translation
-        if not get_secret('JIMAKU_API_KEY'):
-            sources_missing_key.append('jimaku')
-        print(f'[subtitle] No text tracks in {os.path.basename(path)} — searching external sources')
-        external_tracks = _ext_find_subs(anime_id, titles, effective_episode)
-        print(f'[subtitle] External search found {len(external_tracks)} subs')
-
+    from api.subtitle_availability import managed_info
+    from api.translation_settings import provider_info
     return jsonify({
+        'translation': provider_info(),
         'path': path,
+        'managed_subtitle': bool(managed_info(path)['subtitle']),
         'tracks': tracks,
         'embedded_spanish': embedded_spanish,
         'external_tracks': external_tracks,
@@ -2031,21 +1985,29 @@ def subtitle_tracks():
 
 
 def _sync_sub_to_reference(sub_path: str, mkv_path: str, tmpdir: str) -> str:
-    """Sync a subtitle file's timestamps against the video's audio using ffsubsync.
+    """Sync against dialogue subtitles, or audio when no usable dialogue track exists.
     Returns path to the synced subtitle (may be the same file if sync fails/skipped)."""
     try:
         from ffsubsync.ffsubsync import make_parser, run as ffs_run
         ext  = os.path.splitext(sub_path)[1].lower() or '.srt'
         out  = os.path.join(tmpdir, f'synced{ext}')
-        args = make_parser().parse_args([mkv_path, '-i', sub_path, '-o', out])
+        tracks = [t for t in _ffprobe_tracks(mkv_path)
+                  if not t.get('forced') and not _is_signs_track(t.get('title', ''))]
+        # ffsubsync elige por duración: los carteles pueden acabar junto al diálogo y ganar.
+        reference = (['--reference-stream', f"s:{tracks[0]['sub_index']}"] if tracks
+                     else ['--reference-stream', 'a:0', '--vad', 'webrtc'])
+        args = make_parser().parse_args([mkv_path, '-i', sub_path, '-o', out, *reference])
         result = ffs_run(args)
-        if result.get('exc') is None and os.path.exists(out):
+        if (result.get('exc') is None and result.get('retval') == 0
+                and result.get('sync_was_successful') and os.path.exists(out)):
             offset = result.get('offset_seconds', 0)
             print(f'[subtitle] ffsubsync: sincronizado (offset={offset:.2f}s) → {os.path.basename(out)}')
             return out
-        print('[subtitle] ffsubsync: sin cambios necesarios')
+        record_error('subtitle', RuntimeError('No se pudo confirmar la sincronización; se conserva el original'),
+                     op='sync_subtitle')
         return sub_path
     except Exception as e:
+        record_error('subtitle', e, op='sync_subtitle')
         print(f'[subtitle] ffsubsync error (usando sub original): {e}')
         return sub_path
 
@@ -2093,6 +2055,14 @@ def subtitle_translate():
     local_path   = data.get('local_path', '')
     external_sub = data.get('external_sub')        # {url|file_id, language, source, title}
 
+    from api.translation_settings import snapshot
+    from api.translation_providers import ensure_ready
+    translation_settings = snapshot()
+    try:
+        ensure_ready(translation_settings)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
     path = _resolve_video_path(info_hash, episode, anime_id, local_path)
     if not path or not os.path.exists(path):
         return jsonify({'error': 'Archivo de video no encontrado'}), 404
@@ -2103,11 +2073,12 @@ def subtitle_translate():
     if external_sub:
         src_lang = external_sub.get('language', 'eng')
         task_id = uuid.uuid4().hex[:8]
-        _mk_sub_task(task_id, anime_id, episode, fallback=os.path.basename(path))
+        _mk_sub_task(task_id, anime_id, episode, fallback=os.path.basename(path),
+                     episode_key=str(data.get('episode_key') or ''))
         t = threading.Thread(
             target=_do_translate,
             args=(task_id, path, 0, 'subrip', len(tracks), src_lang),
-            kwargs={'external_sub_info': external_sub},
+            kwargs={'external_sub_info': external_sub, 'translation_settings': translation_settings},
             daemon=True,
         )
         t.start()
@@ -2144,11 +2115,13 @@ def subtitle_translate():
     src_lang = track.get('language') or 'eng'
 
     task_id = uuid.uuid4().hex[:8]
-    _mk_sub_task(task_id, anime_id, episode, fallback=os.path.basename(path))
+    _mk_sub_task(task_id, anime_id, episode, fallback=os.path.basename(path),
+                 episode_key=str(data.get('episode_key') or ''))
 
     t = threading.Thread(
         target=_do_translate,
         args=(task_id, path, track['sub_index'], codec, n_subs, src_lang),
+        kwargs={'translation_settings': translation_settings},
         daemon=True,
     )
     t.start()
@@ -2171,6 +2144,17 @@ def subtitle_reinject():
     tracks = _ffprobe_tracks(path)
     spa = next((t for t in tracks if is_es_track(t)), None)
     if not spa:
+        base = Path(path)
+        prefix = base.stem + '.spa.'
+        sidecar = next((item for item in base.parent.iterdir()
+                        if item.name.startswith(prefix) and item.suffix.lower() in {'.ass', '.ssa', '.srt', '.vtt'}), None)
+        if sidecar is not None:
+            try:
+                _save_sub_external(path, str(sidecar))
+                return jsonify({'status': 'ok', 'file': os.path.basename(path)})
+            except OSError as error:
+                record_error('subtitle', error, op='reinject_sidecar')
+                return jsonify(error='No se pudo guardar el subtítulo externo; se conserva el anterior.'), 500
         return jsonify({'error': 'No hay track español que re-inyectar'}), 400
 
     try:

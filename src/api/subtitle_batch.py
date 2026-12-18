@@ -5,7 +5,7 @@ Traducción/búsqueda de subtítulos POR LOTES — orquestador sobre el pipeline
 `subtitle.py` ya sabe hacerlo todo para un episodio (detectar pistas, buscar ES premade, traducir
 con IA, dejar el sidecar `.spa.ass` sin tocar el MKV). Este módulo NO reimplementa nada de eso:
 enumera episodios y aplica esas primitivas en serie. Va aparte porque `subtitle.py` ya pasa de
-2000 líneas; el procesamiento por lotes tiene su propio módulo.
+2000 líneas.
 
 F1 (este commit): SOLO el escaneo de idiomas — el inventario por episodio que alimenta la tabla de
 la UI. El worker serial (start/status/cancel) llega en F2.
@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, jsonify, request
 
 from api.observability import record_error
+from api.subtitle_identity import unique_titles, search_episode
 from api.subtitle import (
     _is_signs_track,
     _ffprobe_tracks, is_es_track, _resolve_video_path,
@@ -45,7 +46,7 @@ def _resolve_item_path(item: dict):
     """Ruta del vídeo de un item del lote. `path` directo (series/pelis de Sonarr/Radarr) o
     resolución por info_hash/local_path/anime (anime de la biblioteca). None si no se encuentra."""
     p = (item.get("path") or "").strip()
-    if p:
+    if p and not item.get("anime_id"):
         if not item.get("_trusted_direct_path"):
             return None
         return p if os.path.exists(p) else None
@@ -53,7 +54,7 @@ def _resolve_item_path(item: dict):
         item.get("info_hash", "") or "",
         int(item.get("episode", 1) or 1),
         item.get("anime_id", "") or "",
-        item.get("local_path", "") or "",
+        item.get("local_path", "") or p,
         item.get("relative_path", "") or "",
         item.get("episode_key", "") or "",
     )
@@ -64,6 +65,7 @@ def _prepare_request_items(raw_items):
     from api.auth import peticion_local
     local = peticion_local()
     prepared = []
+    seen = set()
     for raw in raw_items:
         if not isinstance(raw, dict):
             return None, ("cada item debe ser un objeto", 400)
@@ -74,8 +76,42 @@ def _prepare_request_items(raw_items):
             item["_trusted_direct_path"] = True
         elif item.get("local_path") and not item.get("anime_id") and not local:
             return None, ("un cliente remoto necesita anime_id", 403)
+        from api.subtitle import _selected_subtitle_record, _same_subtitle_video
+        try:
+            entry, selected_key, selected = _selected_subtitle_record(
+                item.get('anime_id'), item.get('episode'), item.get('relative_path'), item.get('episode_key'),
+                item.get('path') or item.get('local_path') or '')
+        except ValueError:
+            continue  # Stale library rows must not reintroduce omitted package files.
+        if selected_key is not None and selected is None:
+            item.update(local_path=entry['episodes'][selected_key]['local_path'], info_hash='')
+        if selected:
+            if item.get('info_hash') and item['info_hash'].lower() != (selected.get('info_hash') or '').lower():
+                continue
+            item.update(relative_path=selected['relative_path'], info_hash=selected.get('info_hash', ''),
+                        file_index=selected.get('file_index'), episode_key=selected_key,
+                        episode=selected.get('episode', item.get('episode')),
+                        ep_type=selected.get('ep_type', item.get('ep_type', 'episode')))
+        direct = item.get('path') or item.get('local_path')
+        if selected:
+            from api.anime import _local_relative_file
+            exact = _local_relative_file(entry, selected['relative_path'])
+            if direct and os.path.isfile(direct) and exact and not _same_subtitle_video(direct, exact):
+                continue
+            direct = exact
+        if direct and (item.get('path') or os.path.isfile(direct)):
+            identity = ('file', os.path.realpath(direct))
+        elif item.get('relative_path'):
+            identity = ('relative', item.get('info_hash', '').lower(),
+                        item['relative_path'].replace('\\', '/'))
+        else:
+            identity = ('episode', str(item.get('anime_id') or ''), item.get('info_hash'), direct,
+                        item.get('season'), item.get('episode_key') or item.get('episode'))
+        if identity in seen:
+            continue
+        seen.add(identity)
         prepared.append(item)
-    return prepared, None
+    return (prepared, None) if prepared else (None, ("No hay archivos de esta selección", 400))
 
 
 def _classify(path: str) -> dict:
@@ -131,7 +167,7 @@ def _classify(path: str) -> dict:
 
 def _scan_one(item: dict) -> dict:
     ep = item.get("episode")
-    base = {"episode": ep, "season": item.get("season"), "title": item.get("title") or ""}
+    base = {"episode": ep, "season": item.get("season"), "episode_key": item.get("episode_key"), "ep_type": item.get("ep_type"), "title": item.get("title") or ""}
     path = _resolve_item_path(item)
     if not path:
         # Sin archivo NO es lo mismo que "sin subtítulos": se dice aparte (regla falló≠no-había).
@@ -172,12 +208,14 @@ def scan():
         "to_process": sum(1 for e in episodes if e["recommended"] == "process"),
         "missing_file": sum(1 for e in episodes if not e["file_present"]),
     }
-    return jsonify({"episodes": episodes, "summary": summary})
+    from api.translation_settings import provider_info
+    return jsonify({"episodes": episodes, "items": [{k: v for k, v in item.items() if not k.startswith("_")} for item in items],
+                    "summary": summary, "translation": provider_info()})
 
 
 # ── Worker serial ──────────────────────────────────────────────────────────────
 # Un episodio a la vez (lo pidió el usuario y lo exige el hardware: un solo GPU para Ollama, y el
-# disco 9p no quiere N remux a la vez). El motor IA es SIEMPRE Ollama (Gemini retirado); premade
+# disco 9p no quiere N remux a la vez). El proveedor IA se fija al iniciar el lote; premade
 # primero. Los estados por episodio + el agregado viven aquí; cada traducción IA crea además su
 # child task en `_tasks` (tag `batch_id`) → el Centro de Actividad la ve sin código extra.
 _batches: dict = {}
@@ -199,9 +237,15 @@ def _state_path():
 def _save_batches() -> None:
     from api.runtime import write_json_atomic
     try:
-        write_json_atomic(_state_path(),
-                          {bid: _batch_public(b) for bid, b in _batches.items()},
-                          durable=False)
+        from api.translation_settings import DEFAULTS
+        saved = {}
+        for bid, batch in _batches.items():
+            profile = batch.get('_translation_settings') or {}
+            saved[bid] = {**_batch_public(batch), '_resume': {
+                'items': batch.get('_items', []),
+                'profile': {k: profile[k] for k in (*DEFAULTS, 'ollama_model', 'ollama_pause') if k in profile},
+            }}
+        write_json_atomic(_state_path(), saved, durable=False)
     except Exception as e:                      # persistir es comodidad: nunca tumba el lote
         record_error("subbatch", e, op="save_state")
 
@@ -224,17 +268,22 @@ def load_batches() -> None:
                 if it.get('status') in ('processing', 'pending'):
                     it['status'] = 'cancelled'
                     it['message'] = 'interrumpido por el reinicio'
-        b['_items'] = []                        # sin los items originales no se reanuda: sólo se lee
+        resume = b.pop('_resume', {})
+        resume = resume if isinstance(resume, dict) else {}
+        items = resume.get('items', [])
+        b['_items'] = items if isinstance(items, list) and all(isinstance(i, dict) for i in items) else []
+        if b['_items'] and isinstance(resume.get('profile'), dict) and resume['profile']:
+            from api.translation_settings import snapshot, DEFAULTS
+            profile = {k: v for k, v in resume['profile'].items() if k in (*DEFAULTS, 'ollama_model', 'ollama_pause')}
+            b['_translation_settings'] = {**snapshot(), **profile}
         _batches[bid] = b
         _batch_cancel[bid] = False
 
 
 def _titles_of(item: dict) -> list:
     ts = [t for t in (item.get("titles") or []) if t and t.strip()]
-    if ts:
-        return ts
     from api.subtitle import _get_anime_titles
-    return _get_anime_titles(item.get("anime_id", "") or "")
+    return unique_titles([*_get_anime_titles(item.get("anime_id", "") or ""), *ts])
 
 
 def _pick_source_track(tracks: list):
@@ -265,16 +314,17 @@ def _use_premade(path: str, tracks: list, info: dict, label: str) -> dict:
 
 def _translate_with(batch: dict, item: dict, path: str, tracks: list, sub_index: int,
                     codec: str, src_lang: str, external: dict = None) -> dict:
-    """Traduce con IA (Ollama) una pista concreta o un subtítulo externo, como child task."""
+    """Traduce con el proveedor elegido una pista concreta o un subtítulo externo, como child task."""
     ep = item.get("episode")
     child_id = uuid.uuid4().hex[:8]
     _mk_sub_task(child_id, item.get("anime_id", "") or "", int(ep or 1), fallback=os.path.basename(path))
     _tasks[child_id]["batch_id"] = batch["batch_id"]
     _do_translate(child_id, path, sub_index, codec, len(tracks), src_lang,
-                  external_sub_info=external)
+                  external_sub_info=external, translation_settings=batch.get("_translation_settings"))
     st = _tasks.get(child_id, {}).get("status")
     if st == "done":
-        return {"status": "done", "method": "ia", "message": "traducido con IA"}
+        return {"status": "done", "method": "ia", "message": _tasks[child_id].get('message') or "traducido con IA",
+                "review_id": _tasks[child_id].get('review_id'), "review_pending": _tasks[child_id].get('review_pending', False)}
     if st == "cancelled":
         return {"status": "cancelled", "method": "ia", "message": "cancelado"}
     return {"status": "error", "method": "ia",
@@ -322,6 +372,8 @@ def _process_episode(batch: dict, item: dict, policy: str, target_lang: str, for
     if not force and not choice and (any(is_es_track(t) for t in tracks) or _es_sub_injected(path)):
         return {"status": "skipped", "method": "skip", "message": "ya tiene español"}
 
+    if policy == "solo_ia" and choice and choice.get('kind') != 'track':
+        return {"status": "error", "method": None, "message": "Solo IA requiere una pista incrustada"}
     if choice:
         try:
             return _do_choice(batch, item, path, tracks, choice)
@@ -334,7 +386,8 @@ def _process_episode(batch: dict, item: dict, policy: str, target_lang: str, for
         titles = _titles_of(item)
         report: list = []
         try:
-            found = _ext_find_spanish_subs(titles, int(ep or 1), season=int(item.get("season", 1) or 1),
+            effective_episode = search_episode(item.get('anime_id'), int(ep or 1), item.get('ep_type', 'episode'), item.get('format', ''))
+            found = _ext_find_spanish_subs(titles, effective_episode, season=int(item.get("season", 1) or 1),
                                            report=report)
         except Exception as e:
             record_error("subbatch", e, op="find_premade", episode=ep)
@@ -370,13 +423,15 @@ def _run_batch(batch_id: str):
     batch = _batches[batch_id]
     policy = batch["policy"]; target_lang = batch["target_lang"]; force = batch["force"]
     try:
-        for it in batch["_items"]:
+        for index, it in enumerate(batch["_items"]):
             if _batch_cancel.get(batch_id):
                 break
             ep = it.get("episode")
-            item_state = next(x for x in batch["items"] if x["episode"] == ep)
+            item_state = batch["items"][index]
             item_state["status"] = "processing"
             batch["current_episode"] = ep
+            batch["current_season"] = it.get("season")
+            batch["current_episode_key"] = it.get("episode_key")
             res = _process_episode(batch, it, policy, target_lang, force)
             item_state.update(res)
             batch["done"] += 1
@@ -387,14 +442,20 @@ def _run_batch(batch_id: str):
         batch["status"] = "error"
         batch["error"] = str(e)[:200]
     finally:
+        if batch['status'] == 'cancelled':
+            for item in batch['items']:
+                if item['status'] == 'pending':
+                    item.update(status='cancelled', message='No se inició: trabajo detenido')
         batch["current_episode"] = None
+        batch["current_season"] = None
+        batch["current_episode_key"] = None
         batch["ended_at"] = time.time()
         _save_batches()
 
 
 @subbatch_bp.route("/start", methods=["POST"])
 def start():
-    """Arranca un lote serial. Motor IA = Ollama (fijo). `policy`: buscar_o_traducir (def) /
+    """Arranca un lote serial. Motor IA elegido en Ajustes. `policy`: buscar_o_traducir (def) /
     solo_buscar / solo_ia. `items` = los episodios elegidos (misma forma que /scan)."""
     body = request.get_json(silent=True) or {}
     items = body.get("items") or []
@@ -413,23 +474,26 @@ def start():
             if b["status"] == "running":
                 return jsonify({"error": "Ya hay un lote en curso", "batch_id": b["batch_id"]}), 409
 
-    batch_id = uuid.uuid4().hex[:8]
-    batch = {
-        "batch_id": batch_id, "kind": "subtitle_batch", "status": "running",
-        "title": body.get("title") or "Subtítulos",   # para el Centro de Actividad
-        "policy": policy, "engine": "ollama", "target_lang": body.get("target_lang") or "spa",
-        "force": bool(body.get("force")), "done": 0, "total": len(items), "current_episode": None,
-        "started_at": time.time(),
-        "items": [{"episode": it.get("episode"), "season": it.get("season"),
-                   "title": it.get("title") or "", "status": "pending", "method": None, "message": ""}
-                  for it in items],
-        "_items": items,
-    }
-    _batches[batch_id] = batch
-    _batch_cancel[batch_id] = False
-    _save_batches()
+        batch_id = uuid.uuid4().hex[:8]
+        from api.translation_settings import snapshot, provider_info
+        translation_settings = snapshot()
+        batch = {
+            "batch_id": batch_id, "kind": "subtitle_batch", "status": "running",
+            "title": body.get("title") or "Subtítulos",   # para el Centro de Actividad
+            "policy": policy, "engine": translation_settings["provider"], "target_lang": body.get("target_lang") or "spa",
+            "force": bool(body.get("force")), "done": 0, "total": len(items), "current_episode": None,
+            "started_at": time.time(),
+            "items": [{"episode": it.get("episode"), "season": it.get("season"), "episode_key": it.get("episode_key"), "ep_type": it.get("ep_type"),
+                       "title": it.get("title") or "", "status": "pending", "method": None, "message": ""}
+                      for it in items],
+            "translation": provider_info(translation_settings),
+            "_items": items, "_translation_settings": translation_settings,
+        }
+        _batches[batch_id] = batch
+        _batch_cancel[batch_id] = False
+        _save_batches()
     threading.Thread(target=_run_batch, args=(batch_id,), daemon=True).start()
-    return jsonify({"batch_id": batch_id})
+    return jsonify({"batch_id": batch_id, "batch": _batch_public(batch)})
 
 
 def _batch_public(b: dict) -> dict:
@@ -441,8 +505,17 @@ def _batch_public(b: dict) -> dict:
     que es lo que consultan tanto el modal como el Centro de Actividad.
     """
     out = {k: v for k, v in b.items() if not k.startswith("_")}
+    inputs = b.get('_items', [])
+    if len(inputs) == len(out.get('items', [])):
+        out['items'] = [
+            {**state, **{key: item[key] for key in ('anime_id', 'series_id', 'episode_id') if key in item}}
+            for state, item in zip(out.get('items', []), inputs)
+        ]
+    out['can_retry'] = (b.get('status') != 'running' and bool(b.get('_translation_settings'))
+                        and len(b.get('_items', [])) == len(b.get('items', []))
+                        and any(i.get('status') in ('error', 'cancelled', 'pending') for i in b.get('items', [])))
     bid = b.get("batch_id")
-    for t in _tasks.values():
+    for t in list(_tasks.values()):
         if isinstance(t, dict) and t.get("batch_id") == bid and t.get("status") not in (
                 "done", "error", "cancelled"):
             out["current_progress"] = t.get("progress") or 0
@@ -465,9 +538,11 @@ def batch_cancel(batch_id):
     if not b:
         return jsonify({"error": "lote no encontrado"}), 404
     _batch_cancel[batch_id] = True
+    b["cancel_requested"] = "now" if (request.get_json(silent=True) or {}).get("hard") else "after_episode"
+    _save_batches()
     # `hard`: además cancela la traducción IA del episodio en curso (si la hay).
     if (request.get_json(silent=True) or {}).get("hard"):
-        for tid, t in _tasks.items():
+        for tid, t in list(_tasks.items()):
             if isinstance(t, dict) and t.get("batch_id") == batch_id and t.get("status") not in (
                     "done", "error", "cancelled"):
                 from api.subtitle import _cancel_flags
@@ -491,3 +566,32 @@ def get_batch_tasks() -> dict:
     if stale:
         _save_batches()
     return out
+
+
+@subbatch_bp.post('/<batch_id>/retry')
+def retry_failed(batch_id):
+    """Retry only unfinished items while their original server-side inputs still exist."""
+    with _batch_lock:
+        previous = _batches.get(batch_id)
+        if not previous:
+            return jsonify(error='Lote no encontrado'), 404
+        if any(b.get('status') == 'running' for b in _batches.values()):
+            return jsonify(error='Ya hay un lote en curso'), 409
+        originals = previous.get('_items', [])
+        states = previous.get('items', [])
+        indices = [i for i, item in enumerate(states) if item.get('status') in ('error', 'cancelled', 'pending')]
+        if not indices or len(originals) != len(states) or not previous.get('_translation_settings'):
+            return jsonify(error='No se conservan los datos necesarios. Prepara los episodios desde su ficha.'), 409
+        new_id = uuid.uuid4().hex[:8]
+        batch = {k: previous[k] for k in ('title', 'policy', 'engine', 'target_lang', 'force', 'translation')}
+        batch.update(batch_id=new_id, kind='subtitle_batch', status='running', done=0, total=len(indices),
+                     current_episode=None, started_at=time.time(),
+                     items=[{**{k: states[i].get(k) for k in ('episode','season','episode_key','ep_type','title')},
+                             'status':'pending','method':None,'message':''} for i in indices],
+                     _items=[dict(originals[i]) for i in indices],
+                     _translation_settings=dict(previous['_translation_settings']))
+        _batches[new_id] = batch
+        _batch_cancel[new_id] = False
+        _save_batches()
+    threading.Thread(target=_run_batch, args=(new_id,), daemon=True).start()
+    return jsonify(batch_id=new_id, batch=_batch_public(batch))

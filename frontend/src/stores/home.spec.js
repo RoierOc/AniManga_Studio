@@ -5,7 +5,7 @@
  * hace un año gana a un episodio visto hace un minuto por un factor de 1000 — y la fila parece
  * "aleatoria" sin que nada falle a la vista.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
 import { useHomeStore, _secs, _hace } from './home'
@@ -13,8 +13,10 @@ import { useAnimeStore } from './anime'
 import { useMangaStore } from './manga'
 import { useMediaStore } from './media'
 import { useNovelsStore } from './novels'
+import { api } from '@/lib/api'
 
 const AHORA = Math.floor(Date.now() / 1000)
+afterEach(() => vi.restoreAllMocks())
 /* Mediodía de HOY en hora local. «Hace una hora» parece un instante de hoy, pero a las 00:30 cae en
    AYER y el test de «Emitido hoy» fallaba solo, una vez al día, sin que nada se hubiera roto.
    El caso que se quiere probar es «el mismo día de calendario», así que se escribe ASÍ. */
@@ -34,6 +36,44 @@ function mangaVisible(home, ...titulos) {
   home._mangaVisible = new Set(titulos)
 }
 
+describe('capítulos nuevos de manga según lectura', () => {
+  it('muestra atrasados de una obra avanzada y los retira al marcarlos como leídos', () => {
+    const home = useHomeStore(), manga = useMangaStore()
+    mangaVisible(home, 'Obra')
+    home.novedades = [{ title: 'Obra', manga_id: 'uuid', available_chapters: Array.from({ length: 10 }, (_, i) => String(i + 1)), latest_available: '10' }]
+    manga.progress = { Obra: { read: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [String(i + 1), true])) } }
+    expect(home.capitulosNuevos[0].raw.new_chapters).toEqual(['9', '10'])
+    expect(home.isEmpty).toBe(false)
+    manga.progress.Obra.read['9'] = true
+    expect(home.capitulosNuevos[0].meta).toBe('Nuevo capítulo · sin leer')
+    manga.progress.Obra.read['10'] = true
+    expect(home.capitulosNuevos).toEqual([])
+  })
+
+  it('no muestra obras ocultas aunque tengan lectura suficiente', () => {
+    const home = useHomeStore()
+    mangaVisible(home, 'Visible')
+    home.novedades = [{ title: 'Oculta', available_chapters: ['1', '2'], read_chapters: ['2'] }]
+    expect(home.capitulosNuevos).toEqual([])
+  })
+
+  it('usa la biblioteca completa, incluyendo mangas seguidos sin descarga', async () => {
+    const home = useHomeStore()
+    const get = vi.spyOn(api, 'get').mockResolvedValue([{ name: 'Solo online' }])
+    await home._cargarMangaVisible()
+    expect(get).toHaveBeenCalledWith('/api/library/overview')
+    expect(home._mangaVisible.has('Solo online')).toBe(true)
+  })
+
+  it('consulta el catálogo por lectura y expone un fallo parcial', async () => {
+    const home = useHomeStore()
+    vi.spyOn(api, 'get').mockResolvedValue({ items: [], errors: 1 })
+    await home.cargarNovedades()
+    expect(api.get).toHaveBeenCalledWith('/api/md_updates/home')
+    expect(home.novedadesError).toContain('1 manga(s)')
+  })
+})
+
 /** Un anime con un episodio a medias, en la forma que devuelve /api/anime/library. */
 function anime({ id = 'a', title = 'Serie', at = AHORA, banner = 'https://image.tmdb.org/t/p/original/b.jpg' } = {}) {
   return {
@@ -46,6 +86,13 @@ function anime({ id = 'a', title = 'Serie', at = AHORA, banner = 'https://image.
 }
 
 describe('la fila «Continuar» cruza los dominios', () => {
+  it('limita la fila a dieciséis y mantiene la lista completa de iniciados aparte', () => {
+    const home = useHomeStore()
+    useAnimeStore().library = Array.from({ length: 40 }, (_, i) => anime({ id: String(i), at: AHORA - (30 + i) * 86400 }))
+    expect(home.continuarReciente.filter(item => item.kind === 'anime')).toHaveLength(16)
+    expect(useAnimeStore().continueWatching).toHaveLength(40)
+    expect(home.dejadoAMedias.filter(item => item.kind === 'anime')).toHaveLength(0)
+  })
   it('EL FALLO: ms y segundos mezclados ponían el manga siempre primero', () => {
     const home = useHomeStore()
     mangaVisible(home, 'Obra')
@@ -112,6 +159,13 @@ describe('el hero exige arte ancho', () => {
     expect(home.heroItems).toEqual([])       // hay fila, no hay hero
   })
 
+  it('el póster vertical se queda en Continuar cuando falta el banner', () => {
+    const home = useHomeStore()
+    useAnimeStore().library = [anime({ banner: '' })]
+    expect(home.continueAll).toHaveLength(1)
+    expect(home.heroItems).toEqual([])
+  })
+
   it('un anime con banner sí manda el hero', () => {
     const home = useHomeStore()
     useAnimeStore().library = [anime()]
@@ -134,7 +188,7 @@ describe('progreso y etiquetas', () => {
     const home = useHomeStore()
     useAnimeStore().library = [anime()]           // 700 de 1400
     expect(home.continueAll[0].pct).toBe(50)
-    expect(home.continueAll[0].restante).toBe(12) // (1400-700)/60
+    expect(home.continueAll[0].restante).toBe('12 min restantes') // (1400-700)/60
   })
 
   it('sin duración conocida no se inventa un porcentaje', () => {
@@ -308,4 +362,103 @@ describe('riel «Emitido hoy»', () => {
     a.airing = { 1: { last_episode: 5, last_aired_at: Math.min(HOY_MEDIODIA, AHORA - 60) } }
     expect(home.emitidoHoy[0].meta).toBe('sin descargar')
   })
+})
+
+it('comparte solo las cargas simultáneas de Inicio y vuelve a consultar después de terminar', async () => {
+  const home = useHomeStore(), anime = useAnimeStore(), media = useMediaStore(), novels = useNovelsStore()
+  vi.spyOn(anime, 'loadLibrary').mockResolvedValue()
+  vi.spyOn(media, 'init').mockResolvedValue()
+  vi.spyOn(novels, 'loadLibrary').mockResolvedValue()
+  vi.spyOn(anime, 'loadAiring').mockResolvedValue()
+  vi.spyOn(home, 'cargarNovedades').mockResolvedValue()
+  let finish
+  const visible = vi.spyOn(home, '_cargarMangaVisible').mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValue()
+  const pending = [home.init(), home.init(), home.init()]
+  expect(visible).toHaveBeenCalledTimes(1)
+  expect(home.loading).toBe(true)
+  finish()
+  await Promise.all(pending)
+  expect(home.loading).toBe(false)
+  await home.init()
+  expect(visible).toHaveBeenCalledTimes(2)
+})
+
+it('libera la carga compartida también después de un fallo para permitir el reintento', async () => {
+  const home = useHomeStore()
+  vi.spyOn(useAnimeStore(), 'loadLibrary').mockResolvedValue()
+  vi.spyOn(useMediaStore(), 'init').mockResolvedValue()
+  vi.spyOn(useNovelsStore(), 'loadLibrary').mockResolvedValue()
+  vi.spyOn(useAnimeStore(), 'loadAiring').mockResolvedValue()
+  vi.spyOn(home, 'cargarNovedades').mockResolvedValue()
+  const visible = vi.spyOn(home, '_cargarMangaVisible').mockRejectedValueOnce(new Error('offline')).mockResolvedValue()
+  await Promise.all([home.init(), home.init()])
+  expect(home.loading).toBe(false)
+  expect(visible).toHaveBeenCalledTimes(1)
+  await home.init()
+  expect(visible).toHaveBeenCalledTimes(2)
+})
+
+it('ignora una respuesta de visibilidad que pertenece a otro modo de biblioteca', async () => {
+  const { useUiStore } = await import('./ui')
+  const home = useHomeStore(), ui = useUiStore()
+  let finish
+  vi.spyOn(api, 'get').mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  ui.hiddenModeActive = false
+  const pending = home._cargarMangaVisible()
+  ui.hiddenModeActive = true
+  finish([{ name: 'Previous scope' }])
+  await pending
+  expect(home._mangaVisible).toBeNull()
+})
+
+it('separa cambios de modo y no deja que una carga antigua cierre el indicador de la nueva', async () => {
+  const { useUiStore } = await import('./ui')
+  const home = useHomeStore(), ui = useUiStore()
+  vi.spyOn(useAnimeStore(), 'loadLibrary').mockResolvedValue()
+  vi.spyOn(useMediaStore(), 'init').mockResolvedValue()
+  vi.spyOn(useNovelsStore(), 'loadLibrary').mockResolvedValue()
+  vi.spyOn(useAnimeStore(), 'loadAiring').mockResolvedValue()
+  vi.spyOn(home, 'cargarNovedades').mockResolvedValue()
+  const finish = []
+  const visible = vi.spyOn(home, '_cargarMangaVisible').mockImplementation(() => new Promise(resolve => finish.push(resolve)))
+  const old = home.init()
+  ui.hiddenModeActive = true
+  const current = home.init()
+  expect(visible).toHaveBeenCalledTimes(2)
+  finish[0]()
+  await old
+  expect(home.loading).toBe(true)
+  finish[1]()
+  await current
+  expect(home.loading).toBe(false)
+})
+
+it('comparte la consulta de Inicio y Buscar solo mientras está en curso y permite reintentar', async () => {
+  const home = useHomeStore()
+  const get = vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([{ name: 'Serie' }])
+  await Promise.all([home._cargarMangaVisible(), home._cargarMangaVisible()])
+  expect(get).toHaveBeenCalledTimes(1)
+  expect(home._mangaVisible).toBeNull()
+  expect(home.mangaError).toBe('offline')
+  await home._cargarMangaVisible()
+  expect(get).toHaveBeenCalledTimes(2)
+  expect(home._mangaVisible.has('Serie')).toBe(true)
+  expect(home.mangaError).toBe('')
+})
+
+it('Inicio conserva el logo y el fondo de Cine cuando llega el arte y al refrescar la biblioteca', async () => {
+  const media = useMediaStore(), home = useHomeStore()
+  media.continueItems = [{ kind: 'movie', movie_id: 7, banner: 'base', at: AHORA }]
+  const movie = { kind: 'movie', id: 7, banner: 'base' }
+  media.movies = [{ ...movie }]
+  expect(home._deCine[0].art).toBe('base')
+  vi.spyOn(api, 'get').mockImplementation(async path => ({
+    '/api/media/art': { art: { 'movie:7': { logo: 'logo', banner: '4k' }, 'series:7': { logo: 'otro' } } },
+    '/api/media/library': { movies: [{ ...movie }], series: [] },
+  })[path] || {})
+  await media.loadArt()
+  await media.load()
+  expect(home._deCine[0]).toMatchObject({ art: '4k', logo: 'logo' })
+  expect(media.movies[0].logo).toBe('logo')
 })

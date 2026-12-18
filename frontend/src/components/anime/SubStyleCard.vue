@@ -14,6 +14,9 @@ import Select from '@/components/ui/Select.vue'
 
 const store = useAnimeStore()
 const s = computed(() => store.nativeSubStyle)
+const background = ref('dark')
+const twoLines = ref(true)
+const enlarged = ref(true)
 
 onMounted(() => store.loadSubFonts())
 
@@ -30,16 +33,18 @@ const backdrop = computed(() => {
 })
 
 const previewStyle = computed(() => {
-  const px = Math.max(12, Number(s.value.size || 26))
-  const o = Number(s.value.outline || 0)
-  const sh = Number(s.value.shadow || 0)
+  const px = Number(s.value.size || 26) / 7.2 * (enlarged.value ? 2 : 1)
+  const o = Number(s.value.outline || 0) * (enlarged.value ? 2 : 1)
+  const sh = Number(s.value.shadow || 0) * (enlarged.value ? 2 : 1)
   const shadows = []
-  if (sh > 0) shadows.push(`${sh}px ${sh}px ${sh * 1.5}px rgba(0,0,0,.9)`)
+  if (sh > 0) shadows.push(`${sh / 7.2}cqh ${sh / 7.2}cqh ${sh * 1.5 / 7.2}cqh rgba(0,0,0,.9)`)
   return {
     ...famStyle(s.value.font),
-    fontSize: `${px}px`,
+    fontSize: `${px}cqh`,
+    top: `${s.value.position || 100}%`,
+    transform: `translateY(-${s.value.position || 100}%)`,
     fontWeight: s.value.bold === '-1' ? 700 : 400,
-    WebkitTextStroke: o > 0 ? `${o}px rgba(0,0,0,.92)` : 'none',
+    WebkitTextStroke: o > 0 ? `${o / 7.2}cqh rgba(0,0,0,.92)` : 'none',
     paintOrder: 'stroke fill',
     textShadow: shadows.join(', ') || 'none',
   }
@@ -87,6 +92,7 @@ const famStyle = (fam) => ({ fontFamily: fam ? `"${fam}", sans-serif` : 'inherit
           <input type="range" min="0" max="4" step="1" :value="s.shadow || 0" @input="set('shadow', $event.target.value)" />
         </label>
 
+        <label class="fld"><span>Posición vertical <em>· {{ s.position ?? 100 }}%</em></span><input aria-label="Posición vertical de subtítulos" type="range" min="0" max="100" :value="s.position ?? 100" @input="set('position', $event.target.value)" /></label>
         <div class="ss__row">
           <button class="btn" :class="{ 'btn--accent': s.bold === '-1' }"
                   @click="set('bold', s.bold === '-1' ? '0' : '-1')">
@@ -98,10 +104,13 @@ const famStyle = (fam) => ({ fontFamily: fam ? `"${fam}", sans-serif` : 'inherit
         </div>
       </div>
 
-      <div class="ss__prev">
-        <div v-if="backdrop" class="ss__bg" :style="{ backgroundImage: `url('${backdrop}')` }" />
-        <div class="ss__scrim" />
-        <p class="ss__line" :style="previewStyle">Vaya, qué frío hace hoy…</p>
+      <div class="ss__preview-area">
+        <div class="ss__preview-tools" role="group" aria-label="Escena de muestra"><button v-for="[key,label] in [['dark','Oscuro'],['light','Claro'],['image','Imagen']]" :key="key" :aria-pressed="background===key" @click="background=key">{{ label }}</button><button :aria-pressed="twoLines" @click="twoLines=!twoLines">Dos líneas</button><button :aria-pressed="enlarged" @click="enlarged=!enlarged">Muestra ×2</button></div>
+        <div class="ss__prev" :class="`ss__prev--${background}`">
+          <div v-if="background==='image' && backdrop" class="ss__bg" :style="{ backgroundImage: `url('${backdrop}')` }" />
+          <div v-if="background==='image'" class="ss__scrim" />
+          <div class="ss__text-area"><p class="ss__line" :style="previewStyle">Vaya, qué frío hace hoy…<template v-if="twoLines"><br />Volvamos antes de que anochezca.</template></p></div>
+        </div>
       </div>
     </div>
 
@@ -136,11 +145,15 @@ const famStyle = (fam) => ({ fontFamily: fam ? `"${fam}", sans-serif` : 'inherit
 .ss__ctrls { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
 .ss__row { display: flex; gap: var(--s-2); flex-wrap: wrap; }
 .ss__prev { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-md); overflow: hidden;
-            border: 1px solid var(--line-2); display: grid; place-items: end center; padding-bottom: 8%;
+            border: 1px solid var(--line-2); container-type: size;
             background: #05070d; }
 .ss__bg { position: absolute; inset: -6%; background-size: cover; background-position: center; filter: blur(10px) saturate(1.1); }
 .ss__scrim { position: absolute; inset: 0; background: linear-gradient(0deg, rgba(5,7,13,.72) 0%, rgba(5,7,13,.28) 55%, rgba(5,7,13,.42) 100%); }
-.ss__line { position: relative; margin: 0; padding: 0 var(--s-4); color: #fff; text-align: center; line-height: 1.25;
-            transition: font-size var(--t-fast); }
+.ss__preview-tools { display:flex; flex-wrap:wrap; gap:var(--s-2); margin-bottom:var(--s-3); }
+.ss__preview-tools button { color:var(--ink-soft); font-size:var(--fs-xs); border:1px solid var(--line); padding:var(--s-2); border-radius:var(--r-sm); }
+.ss__preview-tools [aria-pressed="true"] { color:var(--azure-bright); background:var(--azure-haze); }
+.ss__prev--light { background:#ededed; }
+.ss__text-area { position:absolute; inset:5% 4%; }
+.ss__line { position:absolute; left:0; right:0; margin:0; color:#fff; text-align:center; line-height:1.25; }
 .hint--warn { color: var(--warn); }
 </style>

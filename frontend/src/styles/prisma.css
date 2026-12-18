@@ -1,0 +1,140 @@
+/* Navegación horizontal. En ventana estrecha sigue disponible el cajón original. */
+.topbar.is-prisma {
+  --edge: clamp(1.25rem, 3.4vw, 4rem);
+  padding-inline: var(--edge);
+  gap: clamp(.5rem, 1vw, 1rem);
+  background: var(--base);
+  box-shadow: none;
+  color: var(--ink);
+  .pr-brand, .pr-nav, .pr-destination, .pr-link, .pr-tools, .pr-connection {
+    display: flex;
+    align-items: center;
+  }
+  .pr-brand { margin-right: 2vw; flex-shrink: 0; }
+  .pr-nav { gap: clamp(.6rem, 1.6vw, 2rem); }
+  .pr-destination { position: relative; color: var(--ink-soft); }
+  .pr-destination:is(:hover,:focus-within) { color: white; }
+  .pr-destination.is-active, .pr-tool.is-active { color: var(--prisma-accent); }
+  .pr-destination .pr-indicator {
+    pointer-events: none; position: absolute; inset: auto 0 0; height: .14rem;
+    background: var(--prisma-accent); transform: scaleX(0); border-radius: var(--r-pill);
+  }
+  .pr-destination.is-active .pr-indicator { transform: scaleX(1); }
+  .pr-link { gap: .45rem; min-height: 2.7rem; font-size: var(--fs-md); font-weight: 600; }
+  .pr-tool, .pr-options { display: grid; place-items: center; width: 2.375rem; height: 2.375rem; }
+  .pr-options { width: 1.5rem; }
+  .pr-options svg { transform: rotate(90deg); }
+  .pr-options[aria-expanded=true] svg { transform: rotate(-90deg); }
+  .pr-options:hover, .pr-tool:hover { color: white; background: #ffffff14; border-radius: var(--r-sm); }
+  .pr-tools { margin-left: auto; gap: .2rem; }
+  .pr-connection { gap: .5rem; font-size: var(--fs-xs); margin-right: .65rem; white-space: nowrap; }
+  .topbar__actions { margin-left: 0; gap: .2rem; }
+  .topbar__gear { color: var(--ink-soft); }
+  button:focus-visible { outline: .125rem solid var(--prisma-accent); outline-offset: .1rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .topbar.is-prisma .pr-destination .pr-indicator, .topbar.is-prisma .pr-options svg {
+    transition: transform var(--t-base) var(--ease-silk);
+  }
+}
+@media (max-width: 72rem) {
+  .topbar.is-prisma {
+    padding-inline: var(--s-4); gap: var(--s-2);
+    .pr-brand { margin-right: var(--s-2); }
+    .pr-nav { gap: .7rem; }
+    .pr-link svg { display: none; }
+    .pr-tools, .topbar__actions { gap: 0; }
+    .pr-connection { margin-right: .2rem; }
+  }
+}
+@media (min-width: 861px) {
+  :root[data-theme="prisma"] {
+    .shell__main:has(.home .hero__art,.alib__hero .hero,:is(.studio,.mstudio) .dhero) .topbar.is-prisma {
+      background: linear-gradient(#040812fa, #040812d9 55%, #04081288);
+      backdrop-filter: none;
+      text-shadow: 0 .12rem .35rem #000;
+    }
+    .topbar.is-prisma :is(.pr-tool,.topbar__gear,.pr-link,.pr-options) svg {
+      filter: drop-shadow(0 .08rem .15rem #000);
+    }
+    :is(.studio,.mstudio) .subnav {
+      padding: 0 5vw .6rem;
+      margin: 0;
+      border: none;
+      --domain-accent: var(--prisma-accent);
+      --domain-accent-soft: var(--prisma-haze);
+    }
+    .alib { --alib-pad: 5vw; }
+    :is(.studio,.mstudio):has(.alib__hero .hero) {
+      --pr-tabs: 3.25rem;
+      .subnav {
+        position: relative; z-index: 3; min-height: var(--pr-tabs);
+        background: transparent;
+      }
+      .subnav__tab { color: var(--ink); text-shadow: 0 .08rem .2rem #000; }
+      .subnav__tab.is-active { color: var(--prisma-accent); background: #040812a6; }
+      .alib__hero { margin-top: calc(-1 * (var(--topbar-h) + var(--pr-tabs))); }
+    }
+  }
+}
+
+/* Los menús y avisos se montan en body, fuera del árbol de la ficha. */
+:root[data-theme="prisma"] {
+  :is(.cm,.usel,.usel__menu,.cdlg,.toast,.cp,.dens,.skel,.task-progress,.spinner) {
+    --azure: var(--prisma-accent);
+    --azure-bright: var(--prisma-light);
+    --azure-haze: var(--prisma-haze);
+    --azure-glow: var(--prisma-halo);
+  }
+  :is(.cm,.usel__menu,.cdlg,.toast,.cp) {
+    background: linear-gradient(130deg,var(--prisma-haze),transparent 64%),var(--prisma-deep);
+    border: .0625rem solid color-mix(in srgb,var(--prisma-light) 19%,transparent);
+    box-shadow: 0 1rem 3rem #0008, inset 0 .0625rem #ffffff08;
+    --ink-faint: #b9bfcd;
+  }
+  :is(.cm__it:not(.is-danger,.is-disabled),.usel__opt):is(:hover,:focus-visible,.is-active) {
+    color: var(--prisma-light); background: var(--prisma-haze);
+  }
+  .usel__opt.is-sel .usel__ck { color: var(--prisma-contrast); }
+  .cdlg__btn--go:not(.is-danger) { color: var(--ink-on-accent); background: var(--prisma-accent); }
+  .task-progress--active:not(.is-indeterminate) .task-progress__fill {
+    background: linear-gradient(90deg,var(--tone,var(--prisma-accent)),var(--prisma-light));
+  }
+  .skel { --surface: var(--prisma-panel); --surface-2: color-mix(in srgb,var(--prisma-panel),var(--prisma-light) 12%); }
+}
+
+/* Se conserva la zona de arrastre y el área de los botones de Windows. */
+:root[data-theme="prisma"].native-shell:not(.native-fs) {
+  .tb {
+    background: var(--base);
+    border: none;
+    box-shadow: none;
+  }
+  .tb__btn { color: var(--ink-soft); }
+  .tb__btn:not(.tb__btn--close):is(:hover,:focus-visible) {
+    color: var(--prisma-light);
+    background: var(--prisma-haze);
+  }
+  @media (min-width: 861px) {
+    &:has(.topbar.is-prisma .pr-brand) .tb__brand { display: none; }
+    &:has(.home .hero__art,.alib__hero .hero,.studio .dhero,.mstudio .dhero) {
+      .tb {
+        background: linear-gradient(180deg, #03071580, transparent);
+        background-color: var(--base);
+        @supports (animation-timeline: scroll(root)) {
+          animation: prisma-detail-header linear both;
+          animation-timeline: scroll(root);
+          animation-range: 0 12rem;
+        }
+      }
+      .tb__btn { color: white; text-shadow: 0 0 .3rem black; }
+      .tb__btn svg { filter: drop-shadow(0 .06rem .12rem #000); }
+      .home:has(.hero__art) { margin-top: calc(-1 * (var(--overlay) + var(--titlebar-h))); }
+      .alib__hero:has(.hero) { margin-top: calc(-1 * (var(--topbar-h) + var(--pr-tabs) + var(--titlebar-h))); }
+      .home .hero, .alib .hero.is-bleed {
+        padding-top: var(--titlebar-h);
+      }
+      :is(.studio,.mstudio) .detail .dhero__bg { top: calc(-1 * var(--titlebar-h)); }
+    }
+  }
+}

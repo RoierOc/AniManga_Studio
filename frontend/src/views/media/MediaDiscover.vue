@@ -9,6 +9,7 @@ import Spinner from '@/components/ui/Spinner.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
+import Select from '@/components/ui/Select.vue'
 import { useInfiniteScroll } from '@/lib/useInfiniteScroll'
 
 const store = useMediaStore()
@@ -28,7 +29,10 @@ function pickKind(k) {
   // ser válido, así que se resetea a "Todos".
   store.discoverKind = k; store.discoverGenre = ''; store.loadDiscover()
 }
-function pickGenre(id) { store.discoverGenre = store.discoverGenre === id ? '' : id; store.loadDiscover() }
+const years = [{ value: '', label: 'Cualquier año' }, ...Array.from({ length: new Date().getFullYear() - 1894 }, (_, i) => {
+  const year = String(new Date().getFullYear() + 1 - i)
+  return { value: year, label: year }
+})]
 
 const sentinel = useInfiniteScroll(
   () => store.loadMoreDiscover(),
@@ -61,11 +65,10 @@ const add = (it) => store.addFromTmdb(it, store.discoverKind)
 
     <!-- Géneros: la segunda dimensión de descubrimiento. "Todos" respeta la lista de arriba;
          un género la convierte en un /discover ordenado por ese mismo criterio. -->
-    <div v-if="store.genres[store.discoverKind]?.length" class="mdisc__genres">
-      <button class="gpill" :class="{ 'is-active': !store.discoverGenre }" @click="pickGenre('')">Todos</button>
-      <button v-for="g in store.genres[store.discoverKind]" :key="g.id"
-              class="gpill" :class="{ 'is-active': store.discoverGenre === String(g.id) }"
-              @click="pickGenre(String(g.id))">{{ g.name }}</button>
+    <div class="mdisc__genres">
+      <Select v-model="store.discoverGenre" aria-label="Género" :options="[{ value: '', label: 'Todos los géneros' }, ...(store.genres[store.discoverKind] || []).map(g => ({ value: String(g.id), label: g.name }))]" @change="store.loadDiscover()" />
+      <Select v-model="store.discoverYear" aria-label="Año de estreno" :options="years" @change="store.loadDiscover()" />
+      <Select v-model="store.discoverScore" aria-label="Nota mínima" :options="[{ value: 0, label: 'Cualquier nota' }, ...[6, 7, 8, 9].map(n => ({ value: n, label: `${n} o más` }))]" @change="store.loadDiscover()" />
     </div>
 
     <p v-if="store.discoverSkipped" class="mdisc__note">
@@ -79,6 +82,7 @@ const add = (it) => store.addFromTmdb(it, store.discoverKind)
                 @retry="store.loadDiscover()" />
 
     <template v-else>
+      <EmptyState v-if="!store.discover.length" icon="search" title="Sin coincidencias" hint="Prueba con otro género, año o nota mínima." />
       <div class="grid mdisc__grid stagger">
         <MediaCard v-for="d in store.discover" :key="d.tmdb_id"
                    :cover="d.poster" :title="d.title"
@@ -90,7 +94,7 @@ const add = (it) => store.addFromTmdb(it, store.discoverKind)
                    :play-icon="d.already ? 'check' : (store.adding === d.tmdb_id ? 'refresh' : 'plus')"
                    :play-done="!!d.already" :play-busy="store.adding === d.tmdb_id"
                    alt-label=""
-                   @open="add(d)" @play="add(d)" />
+                   @open="store.openCatalog(d, store.discoverKind)" @play="add(d)" />
       </div>
       <!-- Centinela: al asomar por el borde, pide la página siguiente sola. El botón queda de
            respaldo si no hay IntersectionObserver o si una página falló. -->

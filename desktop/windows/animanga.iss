@@ -13,7 +13,7 @@
   #define Distro "archlinux"
 #endif
 #ifndef LinuxPath
-  #define LinuxPath "/Manga_Upscaler_project/workspace/manga-upscaler"
+  #define LinuxPath "/home/animanga/AniMangaStudio"
 #endif
 
 #define AppName "AniManga Studio"
@@ -50,6 +50,7 @@ Name: "enginesetup"; Description: "Preparar el motor: WSL2, dependencias, biblio
 [Files]
 Source: "{#Staging}\{#AppExe}";        DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Staging}\libmpv-2.dll";     DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Staging}\shaders\*";        DestDir: "{app}\shaders"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Staging}\animanga.ico";     DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Staging}\config.json";      DestDir: "{localappdata}\AniMangaStudio"; Flags: ignoreversion
 ; Aprovisionamiento del motor (Fase 2): orquestador Windows + bootstrap in-distro.

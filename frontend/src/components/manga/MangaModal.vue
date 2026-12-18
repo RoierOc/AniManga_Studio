@@ -1,5 +1,14 @@
 <script setup>
-import { computed, nextTick, ref, watch, onUnmounted } from 'vue'
+import { vtGo, supportsVT } from '@/lib/vt'
+import { lazyView } from '@/lib/lazyView'
+import { buildVolumeExportPlan } from '@/lib/volumeExport'
+import { usePrisma } from '@/lib/usePrisma'
+import { tintArtwork } from '@/lib/prismaPalette'
+import { contextualRef, rememberedRef, viewPositions, viewMemoryKey } from '@/lib/viewMemory'
+import TaskProgress from '@/components/ui/TaskProgress.vue'
+import ContentPanel from '@/components/ui/ContentPanel.vue'
+import { computed, nextTick, ref, watch, onUnmounted, onMounted } from 'vue'
+import { useWorkshopStore } from '@/stores/workshop'
 import { useRootsStore } from '@/stores/roots'
 import { useMangaStore } from '@/stores/manga'
 import { formatChapter, MANGA_STATUS, pageUrl } from '@/lib/manga'
@@ -9,11 +18,22 @@ import { coverRGB, vivid } from '@/lib/coverColor'
 import { api } from '@/lib/api'
 import { useUiStore } from '@/stores/ui'
 import Icon from '@/components/ui/Icon.vue'
+import MangaImportPanel from '@/components/manga/MangaImportPanel.vue'
+import { chapterSelection } from '@/lib/chapterSelection'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
+import FolderPicker from '@/components/ui/FolderPicker.vue'
+import MangaDestinationPicker from '@/components/manga/MangaDestinationPicker.vue'
+const TranslationResultPreview = lazyView(() => import('@/components/manga/TranslationResultPreview.vue'))
+const SourceComparison = lazyView(() => import('@/components/manga/SourceComparison.vue'))
+const VolumeResultPreview = lazyView(() => import('@/components/manga/VolumeResultPreview.vue'))
+import VolumeExportSelector from '@/components/manga/VolumeExportSelector.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import { useVersionsStore } from '@/stores/versions'
 import { useDiscoveryStore } from '@/stores/discovery'
-import VersionsCoverageGrid from '@/components/manga/VersionsCoverageGrid.vue'
+const VersionsCoverageGrid = lazyView(() => import('@/components/manga/VersionsCoverageGrid.vue'))
+const MangaUpscaleSettings = lazyView(() => import('@/components/manga/MangaUpscaleSettings.vue'))
+import { useMangaUpscaleProfileStore } from '@/stores/mangaUpscaleProfile'
 import MangaRecRail from '@/components/manga/MangaRecRail.vue'
 import CounterpartRow from '@/components/media/CounterpartRow.vue'
 import Select from '@/components/ui/Select.vue'
@@ -24,24 +44,18 @@ import { genero, idioma } from '@/lib/etiquetas'
 import { EXPORT_PROFILES, exportProfileValues } from '@/lib/exportProfiles'
 
 const store = useMangaStore()
+const upscaleProfile = useMangaUpscaleProfileStore()
 
 /* Carpeta (disco) donde caen las descargas y los escalados de este lote.
  *
  * Vacío = automático, y es el valor correcto casi siempre: el backend manda lo nuevo al disco
  * donde la obra YA vive, así que elegir a mano sólo hace falta cuando ese disco se llenó. Por
  * eso el desplegable no aparece hasta que hay un segundo disco configurado. */
+const downloadDisks = computed(() => [...new Set(Object.values(store.downloads)
+  .filter(task => task.title === store.current?.id && task.storage_disk &&
+    ['starting', 'started', 'downloading'].includes(task.status))
+  .map(task => task.storage_disk))].sort())
 const roots = useRootsStore()
-roots.load()
-const rootOptions = computed(() => [
-  { value: '', label: 'Descargar en: automático', hint: 'donde ya vive la obra' },
-  // Un disco que no está no se ofrece: elegirlo sólo serviría para que la descarga fallara.
-  ...roots.list.filter(r => r.online).map(r => ({
-    value: r.id,
-    label: `Descargar en: ${r.label}`,
-    // El espacio libre es el dato por el que se elige un disco; sin él la elección es a ciegas.
-    hint: `${formatBytes(r.free)} libres`,
-  })),
-])
 const ui = useUiStore()
 
 /* Cruza al otro lado de la app: del manga a su anime. `openRec` del store de anime ya decide
@@ -70,15 +84,20 @@ const libWork = computed(() => {
 const canAddToLib = computed(() => !!store.current && (store.current.trackedOnly || store.current.mdOnly))
 const inLib = computed(() => !!libWork.value && disco.inLibrary(libWork.value))
 const addingLib = computed(() => !!libWork.value && disco.isAdding(libWork.value))
-function addToLib() { if (libWork.value) disco.addToLibrary(libWork.value) }
-// The X / overlay just closes the modal and stays on the current view — it must NOT
-// navigate browser history (that was jumping to the previous page, sometimes Mi Anime).
-// replaceNav updates the current history entry to "closed"; the browser back/forward
-// buttons still reopen/close via the snapshot model.
-// Retrocede en vez de reescribir la entrada: así "adelante" reabre el manga y el siguiente
-// "atrás" no se salta un escalón. Ver ui.back(fallback).
-function closeModal() { ui.back(() => store.close()) }
+async function addToLib() {
+  const current = store.current
+  if (!current || !libWork.value) return
+  const trackedId = await disco.addToLibrary(libWork.value, current.trackedId || current.name)
+  if (trackedId && store.current === current) current.trackedId = trackedId
+}
+// Cerrar la ficha no debe reabrir un capítulo visitado mediante el historial.
+function closeModal() {
+  const id = store.current?.id
+  const y = viewPositions.get(viewMemoryKey({ ...ui.snapshot(), manga: null }))?.scroll
+  return vtGo(() => { store.close(); ui.pushNav() }, id, y)
+}
 const m = computed(() => store.current)
+const prisma = usePrisma()
 
 /* Ficha de la obra: la cabecera tenía un hueco de ~400x230 px a la derecha del título mientras
    la ficha del ANIME cuenta sinopsis, autor, géneros y año. Aquí se rellena con lo mismo.
@@ -94,11 +113,9 @@ const sinopsisAbierta = ref(false)
 const hasColorModel = computed(() => Object.values(store.modelsColor).includes(true))
 const colorModelKeys = computed(() => Object.keys(store.modelsColor).filter(k => store.modelsColor[k]))
 const colorModelLabel = computed(() => {
-  const k = (store.colorModel && colorModelKeys.value.includes(store.colorModel)) ? store.colorModel : colorModelKeys.value[0]
+  const k = store._effectiveColorModel()
   return store.models[k] || 'el modelo a color'
 })
-const modelEntries = computed(() =>
-  Object.entries(store.models).map(([key, label]) => ({ key, label, color: !!store.modelsColor[key] })))
 
 const colorPickerSelCount = computed(() => {
   const cp = store.colorPicker
@@ -132,23 +149,25 @@ const coverStyle = computed(() => coverArt.value
 
 // Tamaño en disco de esta serie (original vs 4K) — se muestra en el panel Gestionar.
 const seriesSize = ref(null)
-watch(() => store.current?.id, async (id) => {
+watch(() => store.current, (current) => {
   seriesSize.value = null
-  if (!id) return
+  if (!current) return
+  roots.load()
+  const id = current.id
   // Si la ficha se abre para una Obra no descargada (desde Descubrir) y aún no sabemos qué hay en
   // la biblioteca, cárgalo → el botón "Añadir a biblioteca" refleja el estado real desde el inicio.
   if (canAddToLib.value && !disco.libraryTitles.length) disco.loadLibrary()
   // Recomendados por esta serie (AniList, resuelto por título en el backend).
   store.loadRecs(store.current?.name || id)
   store.loadWorkInfo(store.current?.al_id, store.mdId || store.current?.trackedId)
-  try { seriesSize.value = await api.get(`/api/storage/series?title=${encodeURIComponent(id)}`) } catch (_) {}
 }, { immediate: true })
 
 // Liberar espacio: borra del disco el 4K (regenerable) o los originales descargados,
 // como en el anime. No quita el manga de la biblioteca (se puede re-descargar/re-escalar).
 const freeing = ref('')
 async function freeSpace(scope) {
-  const id = store.current?.id
+  const current = store.current
+  const id = current?.id
   if (!id || freeing.value) return
   const label = scope === 'upscaled' ? 'la copia 4K' : scope === 'original' ? 'los archivos originales descargados' : 'TODOS los archivos (4K + originales)'
   if (!await ui.confirm({ title: 'Liberar espacio', danger: true, confirmLabel: 'Borrar',
@@ -156,8 +175,10 @@ async function freeSpace(scope) {
   freeing.value = scope
   try {
     const r = await api.post('/api/storage/series/delete', { title: id, scope })
-    try { seriesSize.value = await api.get(`/api/storage/series?title=${encodeURIComponent(id)}`) } catch (_) {}
-    if (scope !== 'original') store._refreshUpscaled()   // 4K borrado → refresca badges
+    if (store.current === current) {
+      await loadSeriesSize()
+      if (scope !== 'original') store._refreshUpscaled()
+    }   // 4K borrado → refresca badges
     ui.toast(`Liberados ${formatBytes(r.freed || 0)}`, 'ok')
   } catch (_) {
     ui.toast('No se pudo liberar el espacio', 'error')
@@ -180,8 +201,9 @@ const coverage = computed(() => {
 })
 
 // Capítulo por el que vas ahora mismo (filo azul + "pág. N" en su fila).
+const resumeInfo = computed(() => store.continueInfo())
 function isCurrent(ch) {
-  const i = store.continueInfo()
+  const i = resumeInfo.value
   return !!i && String(i.chapter) === String(ch)
 }
 
@@ -192,14 +214,14 @@ function isCurrent(ch) {
 const nowThumb = ref('')
 watch(
   () => {
-    const i = store.continueInfo()
+    const i = resumeInfo.value
     // `chapters.length` entra en la clave a propósito: al abrir el modal la lista aún no ha
     // llegado, y sin esto la comprobación de «¿está descargado?» fallaba una vez y no reintentaba.
     return [store.current?.id, i?.chapter, i?.page, store.chapters?.length || 0].join('|')
   },
   async () => {
     nowThumb.value = ''
-    const i = store.continueInfo()
+    const i = resumeInfo.value
     const title = store.current?.id
     if (!i || !title) return
     if (!store.chapters?.some(c => String(c.chapter) === String(i.chapter))) return   // no descargado
@@ -215,7 +237,8 @@ watch(
 
 // Progreso de lectura de la serie, para la barra de la cabecera.
 const chapterTotal = computed(() => store.collectionChapters.length)
-const readTotal = computed(() => store.collectionChapters.filter(c => store.isChapterRead(c.chapter)).length)
+const readMarks = computed(() => store.progress[store.current?.id]?.read || {})
+const readTotal = computed(() => store.collectionChapters.filter(c => readMarks.value[c.chapter]).length)
 const readPct = computed(() => (chapterTotal.value ? (readTotal.value / chapterTotal.value) * 100 : 0))
 // Primer capítulo descargado, para "Empezar a leer" cuando no hay progreso.
 const firstChapter = computed(() => {
@@ -238,19 +261,32 @@ const clearBatch = _ms.clear
 const batchDown = _ms.down
 const batchOver = _ms.over
 // De lo marcado: cuántos son locales (escalables) vs remotos (descargables).
-const batchStats = computed(() => {
-  let local = 0, remote = 0
-  for (const c of store.collectionChapters) {
-    if (!batchSel.value.has(String(c.chapter))) continue
-    if (!c._sourceId && !c._mdChapterId && !c._covMulti) local++
-    else remote++
-  }
-  return { local, remote }
-})
+const batchScope = computed(() => chapterSelection(store.collectionChapters, batchSel.value))
+const batchStats = computed(() => ({ local: batchScope.value.local.length, remote: batchScope.value.remote.length }))
+const batchMenu = ref({ open: false, x: 0, y: 0 })
+const batchMenuItems = computed(() => [
+  { label: 'Marcar como no leídos', action: () => markBatch(false) },
+  ...(batchStats.value.local ? [
+    { label: 'Escalar páginas a color', icon: 'palette', action: batchColor },
+    { sep: true }, { label: `Borrar ${batchStats.value.local} capítulos descargados`, icon: 'trash', danger: true, action: deleteBatch },
+  ] : []),
+])
+function openBatchMenu(event) { const r = event.currentTarget.getBoundingClientRect(); batchMenu.value = { open: true, x: r.left, y: r.top } }
+const batchUpscalable = computed(() => batchScope.value.local.filter(ch => store.upscaled[ch] !== true))
+const batchModelLabel = computed(() => store.models?.[upscaleProfile.profile?.model || store.activeModel] || upscaleProfile.profile?.model || store.activeModel)
+async function deleteBatch() {
+  const chapters = [...batchScope.value.local], title = store.current?.id
+  if (!chapters.length || !await ui.confirm({ title: `Borrar ${chapters.length} capítulos descargados`, danger: true,
+    body: `Se eliminarán los archivos originales y escalados de los capítulos ${chapters.join(', ')}. Esta acción no elimina la ficha del manga.`, confirmLabel: 'Borrar archivos' })) return
+  if (store.current?.id !== title) return
+  const failed = await store.deleteChapters(chapters)
+  if (store.current?.id === title) batchSel.value = new Set(failed)
+}
+function markBatch(read) { store.setChaptersRead(batchScope.value.all, read); clearBatch() }
 // Descargar es sólo el primer paso: el flujo normal se registra en el backend y la variante con
 // traducción conserva su cadena de dos fuentes; ambas avanzan con el SSE aunque cierres el modal.
 async function batchDownload() {
-  const sel = [...batchSel.value]
+  const sel = [...batchScope.value.remote]
   clearBatch()
   // La cadena se arma con lo que downloadChapters ARRANCÓ de verdad, no con lo marcado: los ya
   // locales o ya en curso no generan tarea, y esperarlos dejaría la cadena colgada.
@@ -277,7 +313,7 @@ const chainLabel = computed(() => {
 })
 function batchUpscale() {
   const excludePages = store.current?.source_meta?.imported ? store.excludedPages : []
-  store.upscaleChapters([...batchSel.value], { excludePages }); clearBatch()
+  store.upscaleChapters([...batchUpscalable.value], { excludePages }); clearBatch()
 }
 // El escalado 4K usa el modelo B&N y SALTA las páginas a color (se copian tal cual), así que
 // éstas necesitan su propia pasada con el modelo de color. Antes sólo se podía lanzar sobre el
@@ -294,22 +330,43 @@ function toggleAllBatch() {
 function detectColors() { store.loadColorPages([...sel.value]) }
 
 // modal tabs + tomo export form
-const tab = ref('chapters')
-const sel = ref(new Set())
-const volName = ref('')
-const fmt = ref('cbz')
-const quality = ref(92)
-const codec = ref('jpeg')
-const downscale = ref(false)
-const exportProfile = ref('manual')
-watch(exportProfile, (name) => {
+const tab = contextualRef(() => `manga:${m.value?.id}`, 'tab', 'chapters')
+async function importDroppedFiles(event) {
+  if (!store.current) return
+  tab.value = 'import'
+  await nextTick()
+  useWorkshopStore().analyzeFiles(event.detail, store.current.name || store.current.id)
+}
+onMounted(() => window.addEventListener('manga-import-files', importDroppedFiles))
+onUnmounted(() => window.removeEventListener('manga-import-files', importDroppedFiles))
+const exportDraftKey = () => `manga:export:${ui.hiddenModeActive ? 'hidden' : 'normal'}:${m.value?.id || ''}`
+const labVolumes = window.prismaVolumeExamples
+const volumeSelector = ref(null)
+const multiDraft = contextualRef(exportDraftKey, 'exportMany', false)
+const multi = computed(() => prisma.value && multiDraft.value)
+function chooseExportMode(many) {
+  multiDraft.value = many
+  if (many && !labVolumes && !store.mdex.volumes.length) {
+    store.loadMdexVolumes()
+    store.loadMdexCovers()
+  }
+}
+const sel = contextualRef(exportDraftKey, 'exportChapters', () => new Set())
+const translationPreviewChapter = ref('')
+const volName = contextualRef(exportDraftKey, 'exportName', () => m.value?.name || '')
+const fmt = contextualRef(exportDraftKey, 'exportFormat', 'cbz')
+const quality = contextualRef(exportDraftKey, 'exportQuality', 92)
+const codec = contextualRef(exportDraftKey, 'exportCodec', 'jpeg')
+const downscale = contextualRef(exportDraftKey, 'exportDownscale', false)
+const exportProfile = contextualRef(exportDraftKey, 'exportProfile', 'manual')
+function applyExportProfile(name) {
   const values = exportProfileValues(name)
   if (!values) return
   fmt.value = values.format
   codec.value = values.codec
   quality.value = values.quality
   downscale.value = values.downscaleHalf
-})
+}
 // WebP holds up at lower quality than JPEG (no ringing on text), so its slider floor is lower.
 const qMin = computed(() => codec.value === 'webp' ? 70 : 85)
 // Keep quality within the codec's valid range when switching codecs.
@@ -343,6 +400,32 @@ const covPrevMeta = computed(() => {
 
 // management panel
 const showManage = ref(false)
+function openScaling() {
+  showManage.value = false
+  tab.value = 'scaling'
+}
+watch(prisma, enabled => {
+  if (!enabled && tab.value === 'scaling') tab.value = 'chapters'
+})
+const seriesSizeStatus = ref('')
+let sizeRequest = 0
+async function loadSeriesSize() {
+  const current = store.current
+  if (!current || !showManage.value) return
+  const request = ++sizeRequest
+  seriesSizeStatus.value = 'loading'
+  const applies = () => store.current === current && showManage.value && request === sizeRequest
+  try {
+    const data = await api.get(`/api/storage/series?title=${encodeURIComponent(current.id)}`)
+    if (applies()) { seriesSize.value = data; seriesSizeStatus.value = 'ready' }
+  } catch (_) {
+    if (applies()) { seriesSize.value = null; seriesSizeStatus.value = 'error' }
+  }
+}
+watch(showManage, open => {
+  if (open) loadSeriesSize()
+  else { sizeRequest++; seriesSizeStatus.value = ''; seriesSize.value = null }
+})
 const renameVal = ref('')
 const tomoCover = ref('')      // b64 cover for the exported tomo
 
@@ -389,6 +472,24 @@ const tpRunPct = computed(() => {
 
 // Versiones (ranking de calidad)
 const ver = computed(() => store.ver)
+const versionView = contextualRef(() => `manga:${m.value?.id}`, 'versionView', 'quality')
+const editionSwitch = ref(null)
+function changeEditionView(view) {
+  versionView.value = view
+  editionSwitch.value.closest('.modal__body').scrollTop = 0
+}
+const labMeasurements = computed(() => window.prismaMeasurements ? window.prismaMeasurements[m.value?.id] || [] : null)
+const coverageLang = contextualRef(() => `manga:${m.value?.id}`, 'coverageLang', '')
+const coverageLangs = computed(() => [...new Set(vg.sources.map(s => s.sourceLang).filter(Boolean))])
+const coverageSources = computed(() => vg.sources.filter(s => !coverageLang.value || s.sourceLang === coverageLang.value))
+const visibleChapters = computed(() => {
+  const numbers = new Set()
+  for (const source of coverageSources.value) {
+    for (const chapter of source.chapters || []) numbers.add(chapter)
+  }
+  return numbers.size
+})
+watch(coverageLang, () => { rangePanel.value = null })
 const verLangs = computed(() => Object.keys(store.ver.byLang || {}))
 const verList = computed(() => {
   const f = store.ver.langFilter
@@ -516,8 +617,9 @@ function submitManualSplit() {
 watch(m, (v) => {
   // Pestaña inicial: normalmente Capítulos, pero una apertura desde Descubrir pide Versiones
   // (proponer la «mejor versión» al instante). `pendingTab` es de un solo uso.
-  tab.value = store.pendingTab || 'chapters'; store.pendingTab = null
-  sel.value = new Set(); volName.value = v?.name || ''
+  if (store.pendingTab) tab.value = store.pendingTab
+  store.pendingTab = null
+  translationPreviewChapter.value = ''
   showManage.value = false; renameVal.value = v?.name || ''
   tomoCover.value = ''; clearBatch(); tpSel.value = new Set()
   // NO tocar `vg` aquí: su ciclo de vida (resetForManga + loadAssignedMap) lo gestiona
@@ -527,20 +629,38 @@ watch(m, (v) => {
   store.verReset(); rangePanel.value = null; showFreshness.value = false; reassignOpen.value = null
   if (v) { store.resetMdex(); store.loadHealth(); store.colorPages = []; store.excludedPages = []; store.exportPreview = { pages: 0, est_mb: 0, upscaled_pages: 0, original_pages: 0 } }
   if (v && !Object.keys(store.models).length) store.loadModels()
-  if (v) { store.loadDestinations(); store.loadColorStatus() }
+  if (v) store.loadColorStatus()
 }, { immediate: true })
 
 // Live tomo estimate: recompute whenever the selection, quality or exclusions change
 // while the export tab is open.
-watch([sel, quality, codec, tab, () => store.excludedPages.length], () => {
-  if (tab.value === 'tomo') store.loadExportPreview([...sel.value], quality.value, codec.value)
+watch(() => [store.modalLoading, store.chapters], ([loading, chapters]) => {
+  if (loading || !chapters.length || !sel.value.size) return
+  const available = new Set(chapters.map(c => String(c.chapter)))
+  const valid = [...sel.value].filter(ch => available.has(String(ch)))
+  if (valid.length !== sel.value.size) sel.value = new Set(valid)
 })
+
+function estimateTomo() {
+  if (labVolumes) return
+  store.loadExportPreview(!multi.value && tab.value === 'tomo' ? [...sel.value] : [], quality.value, codec.value)
+}
+watch([sel, quality, codec, tab, multi, () => store.excludedPages, () => store.current], estimateTomo)
 
 // Dónde aterrizan los tomos. Se enseña ANTES de exportar: un archivo que aparece sin decir dónde
 // es exactamente la sensación de navegador que estamos quitando.
 const tomosDir = ref({ dir: '', display: '' })
-watch(tab, (t) => {
-  if (t === 'tomo' && !tomosDir.value.display) api.get('/api/export/dir').then(d => { if (d?.dir) tomosDir.value = d }).catch(() => {})
+const exportDestinationBrowse = ref(false)
+async function chooseExportDestination({ path }) {
+  try {
+    await api.post('/api/config/prefs', { export_dir: path })
+    tomosDir.value = await api.get('/api/export/dir')
+  } catch (e) { ui.toast(`No se pudo cambiar el destino: ${e.message}`, 'error') }
+}
+watch([tab, () => store.current], ([t, current]) => {
+  if (labVolumes) return
+  if (current && t === 'tomo') store.loadDestinations()
+  if (current && t === 'tomo' && !tomosDir.value.display) api.get('/api/export/dir').then(d => { if (d?.dir) tomosDir.value = d }).catch(() => {})
 }, { immediate: true })
 
 function applyVol(vol) {
@@ -549,17 +669,19 @@ function applyVol(vol) {
 }
 
 // Auto-organizar todos los tomos según MangaDex (un CBZ por volumen)
-const autoVolCover = ref(true)
 const exportingAll = ref(false)
-const volPlan = computed(() => store.mdex.volumes.length ? store.volumePlan() : [])
-const volPlanChapters = computed(() => volPlan.value.reduce((n, t) => n + t.chapters.length, 0))
-async function exportAllTomos() {
+const volPlan = computed(() => {
+  if (!labVolumes) return store.volumePlan(true)
+  const chapters = store.chapters.map(c => String(c.chapter))
+  return buildVolumeExportPlan(labVolumes(chapters), chapters, v => store._tomoName(v))
+})
+async function exportAllTomos(selection) {
   if (exportingAll.value) return
   exportingAll.value = true
   try {
     await store.exportAllVolumes({
       format: fmt.value, quality: quality.value, codec: codec.value,
-      downscaleHalf: downscale.value, profile: exportProfile.value, coverPerVolume: autoVolCover.value,
+      downscaleHalf: downscale.value, profile: exportProfile.value, ...selection,
     })
   } finally { exportingAll.value = false }
 }
@@ -615,34 +737,83 @@ const estadoPorTomo = computed(() => {
 const volEstado = (v) => estadoPorTomo.value.get(store._tomoName(v)) || null
 
 async function doExport(toDrive = false) {
-  if (!sel.value.size) return
-  const chapters = [...sel.value].sort((a, b) => parseFloat(a) - parseFloat(b))
+  const draftKey = exportDraftKey()
+  const available = new Set(store.chapters.map(c => String(c.chapter)))
+  const chapters = [...sel.value].filter(ch => available.has(String(ch))).sort((a, b) => parseFloat(a) - parseFloat(b))
+  if (!chapters.length || store.modalLoading) return
+  // Normalize before capturing the draft so the pending watcher cannot replace its identity.
+  if (chapters.length !== sel.value.size) sel.value = new Set(chapters)
+  const selected = sel.value
   const id = await store.exportTomo({ chapters, volumeName: volName.value, format: fmt.value, quality: quality.value, codec: codec.value, downscaleHalf: downscale.value, profile: exportProfile.value, coverB64: tomoCover.value || store.mdex.coverB64, toDrive })
   // Encolado: el formulario queda libre para preparar el siguiente tomo mientras éste se
   // exporta. Sin esto la selección anterior seguía marcada y el segundo tomo salía con los
   // capítulos del primero dentro. Los ajustes (formato, calidad, códec) se conservan a propósito:
   // en una tanda de tomos son siempre los mismos.
-  if (id && !toDrive) { sel.value = new Set(); clearTomoCover() }
+  if (id && !toDrive) {
+    const currentDraft = exportDraftKey() === draftKey
+    const selection = currentDraft ? sel : rememberedRef(`${draftKey}:exportChapters`)
+    if (selection.value !== selected) return
+    selection.value = new Set()
+    if (currentDraft) clearTomoCover()
+  }
 }
 
+watch(() => ui.taskTarget, async (target) => {
+  if (target?.view !== 'manga' || target.id !== m.value?.id) return
+  ui.taskTarget = null
+  tab.value = target.kind === 'export' ? 'tomo' : 'chapters'
+  if (target.chapter == null) return
+  await nextTick()
+  locateChapter(target.chapter)
+}, { flush: 'post' })
+
 // Escape cierra, el foco no se escapa por detrás y el fondo no scrollea.
+function revealSelection(bar) {
+  if (!prisma.value || batchSel.value.size !== 1) return
+  const row = modalEl.value?.querySelector('.chap--sel')
+  if (!row) return
+  const bounds = row.getBoundingClientRect()
+  const top = bar.getBoundingClientRect().top
+  if (bounds.bottom > top && bounds.top < bar.getBoundingClientRect().bottom) {
+    bar.closest('.modal__body').scrollTop += bounds.bottom - top
+  }
+}
+
+function locateChapter(chapter) {
+  const row = modalEl.value?.querySelector(`[data-manga-chapter="${CSS.escape(String(chapter))}"]`)
+  if (!row) { ui.toast('No se pudo localizar el capítulo en la ficha.', 'info'); return }
+  row.scrollIntoView({ block: 'center' })
+  row.focus({ preventScroll: true })
+}
+
+const chapterQuery = ref('')
+watch(() => m.value?.id, () => { chapterQuery.value = '' })
+function jumpToChapter() {
+  const query = chapterQuery.value.trim().replace(',', '.')
+  if (!query) return
+  const target = store.collectionChapters.find(c => String(c.chapter) === query)
+  if (!target) { ui.toast('Ese capítulo no aparece en la lista.', 'info'); return }
+  locateChapter(target.chapter)
+  chapterQuery.value = ''
+}
+
 const modalEl = ref(null)
-useModal(() => !!m.value, closeModal, modalEl)
+useModal(() => !!m.value && !store.reader, closeModal, modalEl)
 </script>
 
 <template>
   <Teleport to="body">
-    <Transition name="modal">
+    <Transition name="modal" :css="!supportsVT">
       <div v-if="m" class="ov" @click.self="closeModal">
         <!-- Ancho POR PESTAÑA: «Capítulos» está cómoda estrecha, pero «Versiones» mete nueve
              datos en una fila y «Exportar Tomo» es un grid de dos columnas — ahogados en 45rem.
              La transición hace que el ensanchado se lea como intencionado, no como un salto. -->
-        <div ref="modalEl" class="modal" :class="[{ 'modal--art': !!coverArt }, `modal--${tab}`]" :style="coverStyle">
-          <button class="modal__x" @click="closeModal"><Icon name="close" :size="18" /></button>
+        <div ref="modalEl" data-artwork class="modal manga-sheet" :class="[{ 'modal--art': !!coverArt, 'modal--manage': showManage }, `modal--${tab}`]" :style="coverStyle">
+          <button class="modal__x" aria-label="Cerrar ficha" @click="closeModal"><Icon name="close" :size="18" /></button>
 
           <header class="modal__head">
             <div class="modal__ambient" aria-hidden="true" />
-            <img v-if="m.cover" :src="imgProxy(m.cover, 180)" class="modal__cover" :alt="m.name" />
+            <img v-if="m.cover" :src="imgProxy(m.cover, prisma ? 480 : 180)" class="modal__cover" @load="tintArtwork" :alt="m.name" />
             <div v-else class="modal__cover modal__cover--ph"><Icon name="library" :size="30" /></div>
             <div class="modal__info">
               <h2 class="modal__title">{{ m.name }}</h2>
@@ -652,7 +823,11 @@ useModal(() => !!m.value, closeModal, modalEl)
                    visual, y el ojo no sabía dónde aterrizar. La leyenda desapareció: los badges
                    de la lista ya dicen "4K"/"PARCIAL" con palabras. -->
               <p class="modal__meta">
-                <span>{{ chapters?.length || store.chapters.length }} capítulos</span>
+                <span>{{ store.collectionChapters.length }} capítulos</span>
+                <span v-if="store.storageDisks.length" class="modal__dot" />
+                <span v-if="store.storageDisks.length">En {{ store.storageDisks.join(' y ') }}</span>
+                <span v-if="downloadDisks.length" class="modal__dot" />
+                <span v-if="downloadDisks.length">Descargando en {{ downloadDisks.join(' y ') }}</span>
                 <span v-if="readTotal" class="modal__dot" />
                 <span v-if="readTotal" class="modal__read">{{ readTotal }} leídos</span>
                 <span v-if="coverage?.full" class="modal__dot" />
@@ -666,7 +841,7 @@ useModal(() => !!m.value, closeModal, modalEl)
 
               <!-- Progreso de lectura de la SERIE: con 250 capítulos, un punto por fila no deja
                    ver el patrón; esta barra sí. -->
-              <div v-if="readTotal && chapterTotal" class="modal__prog" :data-tip="`${readTotal} de ${chapterTotal} capítulos leídos`">
+              <div v-if="readTotal && chapterTotal" class="modal__prog" role="progressbar" aria-label="Capítulos leídos" :aria-valuenow="readTotal" :aria-valuemax="chapterTotal" :data-tip="`${readTotal} de ${chapterTotal} capítulos leídos`">
                 <span class="modal__prog-fill" :style="{ width: readPct + '%' }" />
               </div>
 
@@ -688,10 +863,10 @@ useModal(() => !!m.value, closeModal, modalEl)
                    scrolleable, debajo de las pestañas: con la lista desplazada, lo que haces el
                    90% de las veces no estaba ni en pantalla. -->
               <div class="modal__hacts">
-                <button v-if="store.continueInfo()" class="hgo" @click="store.resumeCurrent()">
+                <button v-if="resumeInfo" class="hgo" @click="store.resumeCurrent()">
                   <Icon name="play" :size="15" />
-                  <span>Continuar · {{ formatChapter(store.continueInfo().chapter) }}</span>
-                  <em v-if="store.continueInfo().total">pág. {{ store.continueInfo().page + 1 }}/{{ store.continueInfo().total }}</em>
+                  <span>Continuar · {{ formatChapter(resumeInfo.chapter) }}</span>
+                  <em v-if="resumeInfo.total">pág. {{ resumeInfo.page + 1 }}/{{ resumeInfo.total }}</em>
                 </button>
                 <button v-else-if="firstChapter != null" class="hgo" @click="store.read(firstChapter)">
                   <Icon name="play" :size="15" /> <span>Empezar a leer</span>
@@ -715,21 +890,13 @@ useModal(() => !!m.value, closeModal, modalEl)
             <div v-if="showManage" class="manage">
               <section class="manage__sect">
                 <span class="manage__label">Información del manga</span>
-                <div v-if="seriesSize" class="manage__size">
+                <p v-if="seriesSizeStatus === 'loading'" class="muted" role="status">Calculando espacio en disco…</p>
+                <button v-else-if="seriesSizeStatus === 'error'" class="btn-xs" @click="loadSeriesSize">Reintentar cálculo de espacio</button>
+                <div v-else-if="seriesSize" class="manage__size">
                   <Icon name="folder" :size="13" />
                   <span><b>{{ formatBytes(seriesSize.original_bytes) }}</b> original</span>
                   <span v-if="seriesSize.upscaled_bytes" class="manage__size-4k">· <b>{{ formatBytes(seriesSize.upscaled_bytes) }}</b> 4K</span>
                   <span class="manage__size-tot">· {{ formatBytes(seriesSize.original_bytes + seriesSize.upscaled_bytes) }} en total · {{ seriesSize.original_chapters }} cap.</span>
-                </div>
-                <!-- Liberar espacio en disco (como el anime): borra 4K u originales -->
-                <div v-if="seriesSize && (seriesSize.upscaled_bytes || seriesSize.original_bytes)" class="manage__free">
-                  <span class="manage__free-lbl"><Icon name="trash" :size="12" /> Liberar espacio</span>
-                  <button v-if="seriesSize.upscaled_bytes" class="freebtn" :disabled="!!freeing" @click="freeSpace('upscaled')">
-                    {{ freeing === 'upscaled' ? 'Borrando…' : `Borrar 4K (${formatBytes(seriesSize.upscaled_bytes)})` }}
-                  </button>
-                  <button v-if="seriesSize.original_bytes" class="freebtn" :disabled="!!freeing" @click="freeSpace('original')">
-                    {{ freeing === 'original' ? 'Borrando…' : `Borrar descargados (${formatBytes(seriesSize.original_bytes)})` }}
-                  </button>
                 </div>
                 <div class="manage__row">
                   <label class="mf"><span>Renombrar</span><input v-model="renameVal" type="text" /></label>
@@ -774,26 +941,26 @@ useModal(() => !!m.value, closeModal, modalEl)
                 </div>
               </section>
               <section class="manage__sect manage__sect--up">
-                <span class="manage__label">Escalado 4K <em>· se aplica al instante</em></span>
-                <div class="manage__row">
-                  <div class="mf">
-                    <span>Modelo</span>
-                    <!-- Mismo desplegable que el resto de la app; la etiqueta Color/B&N viaja como
-                         `hint`, igual que en Ajustes. Antes esto era un menú propio de ~100 líneas
-                         que reimplementaba teletransporte, colocación, clic fuera y Escape. -->
-                    <Select block :model-value="store.activeModel" aria-label="Modelo de escalado"
-                            :options="modelEntries.map(e => ({ value: e.key, label: e.label, hint: e.color ? 'Color' : 'B&N' }))"
-                            @change="store.setModel($event)" />
-                  </div>
-                  <label class="mf mf--chk"><span>Modo eco <em>(deja correr MPV al escalar)</em></span>
-                    <input type="checkbox" :checked="store.eco" @change="store.setEco($event.target.checked)" />
-                  </label>
-                </div>
+                <span class="manage__label">Modelo de escalado</span>
+                <button v-if="prisma" class="hbtn" @click="openScaling"><Icon name="spark" :size="14" /> Comparar modelos y ajustar perfil</button>
+                <MangaUpscaleSettings v-else :key="m.id" />
                 <div class="manage__row manage__row--color" v-if="hasColorModel">
                   <button class="colorbtn" @click="store.openColorPickerAll()" data-tip="Muestra las páginas a color de todo el manga para que elijas cuáles escalar con el modelo a color">
                     <Icon name="palette" :size="13" /> Escalar páginas a color
                   </button>
                   <span class="manage__hint">Detecta las páginas a color de todo el manga y te deja elegir cuáles escalar con el modelo a color. El progreso sale en Actividad.</span>
+                </div>
+              </section>
+              <section v-if="seriesSize && (seriesSize.upscaled_bytes || seriesSize.original_bytes)" class="manage__sect manage__sect--files"><span class="manage__label">Archivos y espacio en disco</span>
+                <!-- Liberar espacio en disco (como el anime): borra 4K u originales -->
+                <div v-if="seriesSize && (seriesSize.upscaled_bytes || seriesSize.original_bytes)" class="manage__free">
+                  <span class="manage__free-lbl"><Icon name="trash" :size="12" /> Liberar espacio</span>
+                  <button v-if="seriesSize.upscaled_bytes" class="freebtn" :disabled="!!freeing" @click="freeSpace('upscaled')">
+                    {{ freeing === 'upscaled' ? 'Borrando…' : `Borrar 4K (${formatBytes(seriesSize.upscaled_bytes)})` }}
+                  </button>
+                  <button v-if="seriesSize.original_bytes" class="freebtn" :disabled="!!freeing" @click="freeSpace('original')">
+                    {{ freeing === 'original' ? 'Borrando…' : `Borrar descargados (${formatBytes(seriesSize.original_bytes)})` }}
+                  </button>
                 </div>
               </section>
             </div>
@@ -804,18 +971,22 @@ useModal(() => !!m.value, closeModal, modalEl)
               <Icon name="book" :size="13" /> Capítulos
             </button>
             <button class="mtab" :class="{ 'is-active': tab === 'versions' }" @click="tab = 'versions'"><Icon name="spark" :size="13" /> Versiones</button>
+            <button v-if="prisma" class="mtab" :class="{ 'is-active': tab === 'scaling' }" @click="openScaling"><Icon name="palette" :size="13" /> Escalado</button>
             <button class="mtab" :class="{ 'is-active': tab === 'translate' }" @click="tab = 'translate'"><Icon name="globe" :size="13" /> Traducir
               <span v-if="store.current?.transplant_meta?.translated?.length" class="mtab__badge">ES</span>
             </button>
             <button class="mtab" :class="{ 'is-active': tab === 'tomo' }" @click="tab = 'tomo'"><Icon name="library" :size="13" /> Exportar Tomo</button>
             <button class="mtab" :class="{ 'is-active': tab === 'recs' }" @click="tab = 'recs'"><Icon name="spark" :size="13" /> Recomendados</button>
+            <button class="mtab" :class="{ 'is-active': tab === 'import' }" @click="tab = 'import'"><Icon name="upload" :size="13" /> Importar CBR/CBZ</button>
           </div>
 
           <div class="modal__body">
+            <ContentPanel :view-key="tab">
             <!-- Carga: esqueleto con FORMA de lista de capítulos (no un spinner pelado) para que
                  la apertura se sienta como contenido llegando. La cabecera (portada/título) ya se
                  pintó al instante desde store.current; esto solo cubre el cuerpo. -->
-            <div v-if="store.modalLoading" class="modal__skel">
+            <MangaImportPanel v-if="tab === 'import'" :key="m.id" :target="m.name || m.id" :source-meta="m.source_meta" @imported="tab = 'chapters'" />
+            <div v-else-if="store.modalLoading" class="modal__skel">
               <Skeleton variant="line" width="40%" height="1rem" />
               <div class="modal__skel-rows">
                 <div v-for="i in 8" :key="i" class="modal__skel-row">
@@ -824,15 +995,16 @@ useModal(() => !!m.value, closeModal, modalEl)
                 </div>
               </div>
             </div>
-            <div v-else-if="!store.chapters.length && !store.hasSourceMeta && !vg.hasAssignments && tab !== 'recs'" class="empty">Sin capítulos descargados.</div>
+            <MangaUpscaleSettings v-else-if="prisma && tab === 'scaling'" :key="m.id" />
+            <div v-else-if="!store.chapters.length && !store.hasSourceMeta && !vg.hasAssignments && tab !== 'recs' && tab !== 'versions'" class="empty">Sin capítulos descargados.</div>
 
             <!-- RECOMENDADOS -->
             <div v-else-if="tab === 'recs'" class="recs">
               <!-- Antes que «parecidos»: si esta obra tiene anime, eso interesa más que otra
                    serie del mismo género — y encima puede que ya la tengas. Ver src/api/bridge.py. -->
               <CounterpartRow :al-id="store.current?.al_id" from="manga" @open="abrirAnime" />
-              <MangaRecRail v-if="store.recsLoading || store.recs.length"
-                            :items="store.recs" :loading="store.recsLoading"
+              <MangaRecRail v-if="store.recsLoading || store.visibleRecs.length"
+                            :items="store.visibleRecs" :loading="store.recsLoading"
                             layout="grid" title="Similares a este"
                             subtitle="Otras series que gustan a lectores de esta"
                             @select="store.discoverRec" />
@@ -841,10 +1013,26 @@ useModal(() => !!m.value, closeModal, modalEl)
 
             <!-- TOMO EXPORT -->
             <div v-else-if="tab === 'tomo'" class="tomo">
+              <div v-if="prisma" class="tomo-mode" role="group" aria-label="Modo de exportación">
+                <button :aria-pressed="!multi" @click="chooseExportMode(false)"><Icon name="book" :size="15" /> Un tomo</button>
+                <button :aria-pressed="multi" @click="chooseExportMode(true)"><Icon name="library" :size="15" /> Varios tomos</button>
+                <span v-if="labVolumes">Simulación · Sin escritura en disco</span>
+              </div>
               <div class="tomo__form">
+                <section v-if="multi" class="volume-result" aria-live="polite">
+                  <div class="volume-result__cover"><Icon name="library" :size="26" /></div>
+                  <div>
+                    <h4>{{ volumeSelector?.chosen.length || 0 }} {{ volumeSelector?.chosen.length === 1 ? 'archivo' : 'archivos' }} {{ fmt.toUpperCase() }}</h4>
+                    <p>{{ volumeSelector?.chapters.length || 0 }} capítulos · {{ codec.toUpperCase() }} · Calidad {{ quality }}</p>
+                    <p>{{ downscale ? 'Resolución reducida a la mitad' : 'Sin reducir resolución' }}</p>
+                  </div>
+                </section>
+                <template v-if="!multi">
+                <VolumeResultPreview :name="volName || store.current?.name" :cover="tomoCover || store.mdex.selectedCover?.url || ''" :format="fmt" :codec="codec" :quality="quality" :reduced="downscale" :chapters="[...sel]" :excluded="store.excludedPages.length" />
                 <label class="fld"><span>Nombre del tomo</span><input v-model="volName" type="text" placeholder="Volumen 1" /></label>
+                </template>
                 <label class="fld"><span>Perfil de exportación</span>
-                  <Select block v-model="exportProfile" aria-label="Perfil de exportación" :options="EXPORT_PROFILES" />
+                  <Select block v-model="exportProfile" @change="applyExportProfile" aria-label="Perfil de exportación" :options="EXPORT_PROFILES" />
                 </label>
                 <div class="fld-row">
                   <label class="fld"><span>Formato</span>
@@ -858,8 +1046,9 @@ useModal(() => !!m.value, closeModal, modalEl)
                   </label>
                   <label class="fld"><span>Calidad: {{ quality }}</span><input v-model.number="quality" type="range" :min="qMin" max="100" /></label>
                 </div>
-                <p v-if="codec === 'webp'" class="codec-hint">WebP pesa menos a calidad equivalente y conserva mejor el texto al comprimir. Requiere que tu lector lo soporte (la mayoría de los modernos sí).</p>
+                <p v-if="codec === 'webp'" class="codec-hint">WebP reduce el tamaño. Comprueba que tu lector sea compatible.</p>
                 <label class="chk"><input v-model="downscale" type="checkbox" /> Reducir a la mitad (menor tamaño)</label>
+                <template v-if="!multi">
                 <div class="tcov">
                   <label class="upbtn"><Icon name="library" :size="13" /> {{ tomoCover ? 'Portada elegida ✓' : 'Portada del tomo (opcional)' }}<input type="file" accept="image/*" @change="onTomoCover" hidden /></label>
                   <template v-if="tomoCover">
@@ -868,18 +1057,24 @@ useModal(() => !!m.value, closeModal, modalEl)
                     <button class="btn-xs" @click="clearTomoCover">Quitar</button>
                   </template>
                 </div>
-                <div v-if="sel.size && store.exportPreview.pages" class="tprev">
+                <p v-if="store.exportPreviewStatus === 'loading'" class="muted" role="status">Calculando estimación…</p>
+                <div v-else-if="store.exportPreviewStatus === 'error'" class="tprev" role="status">
+                  <span>No se pudo calcular la estimación.</span>
+                  <button class="btn-xs" @click="estimateTomo">Reintentar</button>
+                </div>
+                <div v-else-if="sel.size && store.exportPreviewStatus === 'ready'" class="tprev" role="status">
                   <span class="tprev__main">{{ store.exportPreview.pages }} págs · ~{{ store.exportPreview.est_mb }} MB</span>
                   <span v-if="store.exportPreview.upscaled_pages" class="tprev__tag tprev__tag--4k">{{ store.exportPreview.upscaled_pages }} en 4K</span>
                   <span v-if="store.exportPreview.original_pages" class="tprev__tag">{{ store.exportPreview.original_pages }} original</span>
                 </div>
-                <button class="exportbtn" :disabled="!sel.size" @click="doExport(false)">
+                <button v-if="!labVolumes" class="exportbtn" :disabled="!sel.size || store.modalLoading" @click="doExport(false)">
                   <Icon name="download" :size="15" /> Exportar {{ sel.size }} {{ sel.size === 1 ? 'capítulo' : 'capítulos' }}
                 </button>
-                <button v-if="store.drive.connected" class="exportbtn exportbtn--drive" :disabled="!sel.size" @click="doExport(true)">
+                <button v-if="store.drive.connected" class="exportbtn exportbtn--drive" :disabled="!sel.size || store.modalLoading" @click="doExport(true)">
                   <Icon name="globe" :size="15" /> Exportar a Google Drive
                 </button>
-                <p v-if="sel.size" class="qhint">Al exportar, el formulario queda libre para preparar el siguiente tomo. Se procesan 3 a la vez; el resto espera en cola.</p>
+                </template>
+                <p v-if="!labVolumes && !multi && sel.size" class="qhint">Al exportar, el formulario queda libre para preparar el siguiente tomo. Se procesan 3 a la vez; el resto espera en cola.</p>
 
                 <div v-if="misExports.length" class="xjobs">
                   <div v-for="t in misExports" :key="t.id" class="xjob" :class="{ 'is-err': t.status === 'error', 'is-done': t.status === 'done' }">
@@ -890,7 +1085,7 @@ useModal(() => !!m.value, closeModal, modalEl)
                       <span class="xjob__pct">{{ t.status === 'error' ? 'Falló' : t.status === 'done' ? 'Listo' : t.status === 'queued' ? 'En cola' : t.pct + '%' }}</span>
                       <span v-if="etaTarea(t)" class="xjob__eta">{{ etaTarea(t) }}</span>
                     </div>
-                    <div v-if="t.status !== 'done'" class="xjob__bar"><span :style="{ width: t.pct + '%' }" /></div>
+                    <TaskProgress v-if="t.status !== 'done'" class="xjob__bar" :value="t.pct" :state="t.status === 'error' ? 'error' : 'active'" :indeterminate="t.indeterminate" label="Exportación del tomo" />
                     <div v-if="t.msg && t.msg !== t.label" class="xjob__msg">{{ t.msg }}</div>
                     <div class="xjob__acts">
                       <button v-if="t.status === 'done'" class="dlink" @click="store.saveExportFile(t.id, { volume_name: t.label })">Guardar en Tomos</button>
@@ -903,17 +1098,18 @@ useModal(() => !!m.value, closeModal, modalEl)
 
                 <div v-if="tomosDir.display" class="dests">
                   <span class="dok">Se guardan en {{ tomosDir.display }}</span>
+                  <button class="dlink" @click="exportDestinationBrowse = true">Cambiar destino</button>
                   <button class="dlink" @click="api.post('/api/export/reveal', {})">Abrir carpeta</button>
                 </div>
 
-                <div class="dests">
+                <div v-if="!labVolumes" class="dests">
                   <button v-if="!store.drive.connected" class="dlink" @click="store.connectDrive()">Conectar Google Drive</button>
                   <template v-else><span class="dok">Drive: {{ store.drive.email }}</span><button class="dlink" @click="store.disconnectDrive()">Desconectar</button></template>
                   <a v-if="store.webdav.localUrl" :href="store.webdav.localUrl" target="_blank" class="dlink">Biblioteca móvil (PC) ↗</a>
                 </div>
 
                 <!-- color pages exclusion -->
-                <div class="colors">
+                <div v-if="!multi && !labVolumes" class="colors">
                   <button class="btn-xs" :disabled="store.colorLoading || !sel.size" @click="detectColors">
                     <Spinner v-if="store.colorLoading" :size="11" />Detectar páginas a color
                   </button>
@@ -929,13 +1125,21 @@ useModal(() => !!m.value, closeModal, modalEl)
                 </div>
               </div>
               <!-- MangaDex volumes + covers -->
-              <div class="mdex">
+              <div v-show="!labVolumes || multi || !prisma" class="mdex" :class="{ 'mdex--many': multi }">
+                <p v-if="labVolumes" class="colors__hint">Grupos de prueba de hasta 8 capítulos. No representan los tomos oficiales.</p>
+                <template v-else>
                 <div class="mdex__head">
-                  <span>Tomos y portadas de MangaDex</span>
+                  <span>Tomos y portadas</span>
                   <button class="btn-xs" :disabled="store.mdex.volumesLoading" @click="store.loadMdexVolumes(); store.loadMdexCovers()">
                     <Spinner v-if="store.mdex.volumesLoading" :size="11" />{{ store.mdex.volumes.length ? 'Recargar' : 'Cargar' }}
                   </button>
                 </div>
+                <p v-if="store.mdex.evidenceStatus === 'loading'" class="colors__hint" role="status">Consultando MangaDex y MangaUpdates…</p>
+                <p v-else-if="store.mdex.evidenceError" class="colors__hint" role="alert">{{ store.mdex.evidenceError }}</p>
+                <p v-else-if="store.mdex.evidenceStatus === 'unmatched'" class="colors__hint">MangaUpdates: no se encontró una coincidencia exacta. No se usan resultados aproximados.</p>
+                <p v-else-if="store.mdex.evidenceStatus === 'empty'" class="colors__hint">MangaUpdates no tiene publicaciones registradas para esta obra.</p>
+                <p v-else-if="store.mdex.evidenceStatus === 'no_associations'" class="colors__hint">Las publicaciones de MangaUpdates no indican asociaciones entre tomos y capítulos para esta obra.</p>
+                <p v-else-if="store.mdex.evidenceStatus === 'ok'" class="colors__hint">MangaUpdates aporta asociaciones parciales, no un índice completo de tomos.<template v-if="store.mdex.evidenceSource?.truncated"> Consulta acotada: no se ha revisado todo el historial.</template></p>
                 <!-- Coincidencia activa + corrección manual (la auto-resolución puede acertar
                      aproximado; el buscador permite fijar la obra correcta y sus portadas). -->
                 <p v-if="store.mdex.mdManga" class="mdex__match" :class="{ 'is-approx': store.mdex.approx }">
@@ -955,7 +1159,7 @@ useModal(() => !!m.value, closeModal, modalEl)
                     <span class="mdres__t">{{ r.title }}<small v-if="r.year"> · {{ r.year }}</small></span>
                   </button>
                 </div>
-                <div v-if="store.mdex.volumes.length" class="mdex__vols">
+                <div v-if="!multi && store.mdex.volumes.length" class="mdex__vols">
                   <button v-for="v in store.mdex.volumes" :key="v.volume" class="volchip"
                           :class="volEstado(v) ? 'is-' + volEstado(v).status : ''" @click="applyVol(v)">
                     <Spinner v-if="volEstado(v)?.status === 'running'" :size="10" />
@@ -966,16 +1170,9 @@ useModal(() => !!m.value, closeModal, modalEl)
                     <span v-if="volEstado(v)?.status === 'running'" class="volchip__pct">{{ volEstado(v).pct }}%</span>
                   </button>
                 </div>
+                </template>
                 <!-- Auto-organizar: un CBZ por cada tomo, con los caps descargados que le tocan -->
-                <div v-if="volPlan.length" class="mdex__auto">
-                  <div class="mdex__auto-info">
-                    <strong>{{ volPlan.length }}</strong> tomo(s) · <strong>{{ volPlanChapters }}</strong> caps descargados se organizarán automáticamente
-                  </div>
-                  <label class="mdex__auto-cov"><input type="checkbox" v-model="autoVolCover" /> Portada por tomo</label>
-                  <button class="exportbtn exportbtn--auto" :disabled="exportingAll" @click="exportAllTomos">
-                    <Spinner v-if="exportingAll" :size="11" /><Icon v-else name="library" :size="13" /> Exportar todos los tomos
-                  </button>
-                </div>
+                <VolumeExportSelector ref="volumeSelector" v-show="!prisma || multi" :simulation="!!labVolumes" v-if="volPlan.length && !store.mdex.volumesLoading" :key="store.current.id" :plan="volPlan" :title-id="store.current.id" :busy="exportingAll" :format="fmt" @export="exportAllTomos" />
                 <p v-if="store.mdex.coversHidden" class="mdex__covhint">
                   {{ store.mdex.covers.length }} portadas en inglés, japonés y español
                   · {{ store.mdex.coversHidden }} en otros idiomas ocultas
@@ -1001,10 +1198,11 @@ useModal(() => !!m.value, closeModal, modalEl)
                 </div>
               </div>
 
-              <div class="tomo__pick">
+              <div v-if="!multi" class="tomo__pick">
+                <h4 v-if="prisma" aria-live="polite">Capítulos <small>{{ sel.size }} de {{ store.sortedChapters.length }}</small></h4>
                 <button class="selall" @click="selectAll">{{ allSelected ? 'Ninguno' : 'Todos' }}</button>
                 <ul class="picklist">
-                  <li v-for="c in store.sortedChapters" :key="c.chapter" class="pick" :class="{ 'is-sel': sel.has(c.chapter) }" @click="toggleSel(c.chapter)">
+                  <li v-for="c in store.sortedChapters" :key="c.chapter" class="pick" role="checkbox" tabindex="0" :aria-checked="sel.has(c.chapter)" @keydown.space.prevent="toggleSel(c.chapter)" @keydown.enter.prevent="toggleSel(c.chapter)" :class="{ 'is-sel': sel.has(c.chapter) }" @click="toggleSel(c.chapter)">
                     <span class="pick__box"><Icon v-if="sel.has(c.chapter)" name="check" :size="12" /></span>
                     <span class="pick__num">Cap. {{ c.chapter }}</span>
                     <span v-if="upState(c.chapter) === true" class="pick__4k">4K</span>
@@ -1015,7 +1213,17 @@ useModal(() => !!m.value, closeModal, modalEl)
 
             <!-- VERSIONES (ranking de calidad de imagen) -->
             <div v-if="tab === 'versions' && !store.modalLoading" class="vr">
-              <p class="vr__lead">Busca todas las versiones de este manga en las fuentes y compáralas por calidad de imagen (resolución nativa × nitidez). Tu versión local aparece como referencia.</p>
+              <div v-if="prisma" ref="editionSwitch" class="edition-switch" role="group" aria-label="Comparar versiones">
+                <button :aria-pressed="versionView === 'quality'" @click="changeEditionView('quality')">
+                  <Icon name="spark" :size="15" /> Calidad <small v-if="ver.phase === 'ready'">{{ verList.length }}</small>
+                </button>
+                <button :aria-pressed="versionView === 'coverage'" @click="changeEditionView('coverage')">
+                  <Icon name="grid" :size="15" /> Cobertura <small v-if="vg.phase === 'ready'">{{ coverageSources.length }}</small>
+                </button>
+                <span v-if="labMeasurements">Datos locales · Solo lectura</span>
+              </div>
+              <section v-show="!prisma || versionView === 'quality'">
+              <p class="vr__lead">Compara resolución y nitidez con tu versión local.</p>
 
               <!-- Referencia de completitud: cuántos capítulos hay AHORA del manga -->
               <div v-if="refChapters" class="vr__ref">
@@ -1032,9 +1240,10 @@ useModal(() => !!m.value, closeModal, modalEl)
 
               <!-- aún sin buscar -->
               <div v-else-if="ver.phase !== 'ready'" class="vr__cta">
-                <button class="hbtn hbtn--accent" @click="store.verDiscover()"><Icon name="spark" :size="14" /> Buscar versiones</button>
+                <button v-if="!labMeasurements || labMeasurements.includes('versions')" class="hbtn hbtn--accent" @click="store.verDiscover()"><Icon name="spark" :size="14" /> Buscar versiones</button>
+                <span v-else class="vr__hint">Sin mediciones de calidad guardadas para esta obra.</span>
                 <span v-if="ver.phase === 'error'" class="tl__err">No se encontraron fuentes. ¿Suwayomi en línea?</span>
-                <span v-else class="vr__hint">Requiere Suwayomi en línea.</span>
+                <span v-else-if="!labMeasurements" class="vr__hint">Requiere Suwayomi en línea.</span>
               </div>
 
               <!-- resultados -->
@@ -1047,7 +1256,7 @@ useModal(() => !!m.value, closeModal, modalEl)
                       ...verLangs.map(l => ({ value: l, label: `${flag(l)} ${idioma(l)}`, hint: String(ver.byLang[l].length) }))]"
                       @change="store.verSetLangFilter($event)" />
                   </div>
-                  <button class="btn-xs" @click="store.verDiscover(true)" data-tip="Volver a buscar (ignora la caché)">↻ Buscar de nuevo</button>
+                  <button v-if="!labMeasurements" class="btn-xs" @click="store.verDiscover(true)" data-tip="Volver a buscar (ignora la caché)">↻ Buscar de nuevo</button>
                 </div>
 
                 <!-- versión principal fijada -->
@@ -1069,6 +1278,8 @@ useModal(() => !!m.value, closeModal, modalEl)
                   </button>
                 </div>
 
+                <SourceComparison v-if="ver.cmpSel.length === 2" :title="store.current.id" :sources="ver.cmpSel" />
+
                 <!-- descarga de versión en curso -->
                 <div v-if="ver.dl" class="vr__dl">
                   <Spinner :size="14" />
@@ -1079,11 +1290,11 @@ useModal(() => !!m.value, closeModal, modalEl)
                 <div v-if="ver.local" class="vr__row vr__row--local" :class="{ 'vr__row--cmp': isInCompare(localCand) }">
                   <div class="vr__main">
                     <span class="vr__src"><Icon name="library" :size="13" /> Tu versión local <span class="vr__badge vr__badge--actual">ACTUAL</span></span>
-                    <span class="vr__q">{{ ver.local.height }}px · score {{ ver.local.score }}<template v-if="ver.local.totalChapters"> · <strong class="vr__caps">{{ ver.local.totalChapters }} cap.</strong></template></span>
+                    <span class="vr__q">{{ ver.local.height }} px · Calidad {{ ver.local.score }}<template v-if="ver.local.totalChapters"> · <strong class="vr__caps">{{ ver.local.totalChapters }} cap.</strong></template></span>
                     <span v-if="isUpToDate(localCand)" class="vr__complete">✓ al día</span>
                     <span v-else-if="chaptersBehind(localCand)" class="vr__behind">faltan {{ chaptersBehind(localCand) }}</span>
                   </div>
-                  <div class="vr__acts">
+                  <div class="vr__acts" :inert="!!labMeasurements">
                     <button class="vr__eye" :class="{ 'is-on': isInCompare(localCand) }" @click="store.verToggleCompare(localCand)" data-tip="Añadir a comparación A|B">
                       <Icon name="globe" :size="13" /> A|B
                     </button>
@@ -1101,13 +1312,13 @@ useModal(() => !!m.value, closeModal, modalEl)
                           <span v-else-if="isCurrentVersion(c)" class="vr__badge vr__badge--actual">ACTUAL</span>
                           <span v-else-if="c === verBest" class="vr__badge vr__badge--best">★ mejor calidad</span>
                         </span>
-                        <span class="vr__q">{{ c.quality?.height }}px · score {{ c.quality?.score }}<template v-if="c.quality?.totalChapters"> · <strong class="vr__caps">{{ c.quality.totalChapters }} cap.</strong></template></span>
+                        <span class="vr__q">{{ c.quality?.height }} px · Calidad {{ c.quality?.score }}<template v-if="c.quality?.totalChapters"> · <strong class="vr__caps">{{ c.quality.totalChapters }} cap.</strong></template></span>
                         <span v-if="isUpToDate(c)" class="vr__complete" :data-tip="`Llega al capítulo ${versionReach(c)} — al día con el manga (${refChapters})`">✓ al día</span>
                         <span v-else-if="chaptersBehind(c)" class="vr__behind" :data-tip="`Su último capítulo es el ${versionReach(c)}; el manga va por el ${refChapters}`">faltan {{ chaptersBehind(c) }}</span>
                         <span v-if="c.match != null" class="vg__match" :class="{ 'vg__match--low': c.match < 0.95 }" :data-tip="'Parecido de título con &quot;' + m?.name + '&quot; — mismo match que la Cobertura por capítulo'">{{ Math.round(c.match * 100) }}% título</span>
                         <span v-if="isIrregular(c.quality)" class="vr__irr" :data-tip="`Calidad irregular entre capítulos (${c.quality.heightMin}–${c.quality.heightMax}px). Algún capítulo es notablemente peor — penalizado en el ranking.`">⚠ irregular</span>
                       </div>
-                      <div class="vr__acts">
+                      <div class="vr__acts" :inert="!!labMeasurements">
                         <button class="vr__eye" :class="{ 'is-on': ver.sample.key === verSampleKey(c) && ver.sample.open }" @click="store.verReadSample(c)" data-tip="Leer páginas de muestra">
                           <Icon name="search" :size="13" />
                         </button>
@@ -1138,17 +1349,20 @@ useModal(() => !!m.value, closeModal, modalEl)
               </template>
 
               <!-- ── Fuentes por capítulo: cobertura + asignación por rango + huecos ── -->
-              <div class="vg">
+              </section>
+              <div v-if="!prisma || versionView === 'coverage'" class="vg">
                 <div class="vg__head">
                   <h4 class="vg__title">Cobertura por capítulo</h4>
                   <div class="vg__actions">
-                    <button v-if="vg.phase !== 'ready'" class="hbtn" :disabled="vg.loading" @click="loadCoverage(false)">
+                    <Select v-if="vg.phase === 'ready'" v-model="coverageLang" aria-label="Idioma de cobertura" :options="[
+                      { value: '', label: 'Todos los idiomas' }, ...coverageLangs.map(l => ({ value: l, label: `${flag(l)} ${idioma(l)}`, hint: String(vg.sources.filter(s => s.sourceLang === l).length) }))]" />
+                    <button v-if="vg.phase !== 'ready' && (!labMeasurements || labMeasurements.includes('sources'))" class="hbtn" :disabled="vg.loading" @click="loadCoverage(false)">
                       <Spinner v-if="vg.loading" :size="13" /><Icon v-else name="grid" :size="14" /> Ver cobertura
                     </button>
-                    <button v-if="vg.phase === 'ready'" class="hbtn" :disabled="vg.loading" @click="loadCoverage(true)" data-tip="Recalcular saltando la caché (vuelve a medir todas las fuentes)">
+                    <button v-if="vg.phase === 'ready' && !labMeasurements" class="hbtn" :disabled="vg.loading" @click="loadCoverage(true)" data-tip="Recalcular saltando la caché (vuelve a medir todas las fuentes)">
                       <Spinner v-if="vg.loading" :size="13" /><Icon v-else name="refresh" :size="14" /> Recalcular
                     </button>
-                    <button v-if="vg.phase === 'ready'" class="hbtn" @click="toggleFreshness">
+                    <button v-if="vg.phase === 'ready' && !labMeasurements" class="hbtn" @click="toggleFreshness">
                       <Icon name="spark" :size="14" /> Revisar actualizaciones
                     </button>
                     <button v-if="vg.hasAssignments" class="hbtn hbtn--danger" @click="clearAllAssignments"
@@ -1157,7 +1371,12 @@ useModal(() => !!m.value, closeModal, modalEl)
                     </button>
                   </div>
                 </div>
-                <p class="vg__lead">Cada fuente marcada en <span class="vg__swcyan">cian</span> es la fuente ASIGNADA a ese capítulo; en <span class="vg__swblue">azul</span>, alternativas disponibles. Arrastra sobre la fila de una fuente para asignar un rango de capítulos. Solo se descargan/leen los capítulos que asignes — la app nunca completa huecos por su cuenta.</p>
+                <p v-if="labMeasurements && !labMeasurements.includes('sources')" class="vg__lead">Sin cobertura guardada para esta obra.</p>
+                <p v-else class="vg__lead">
+                  <strong v-if="vg.phase === 'ready'" aria-live="polite">{{ visibleChapters }} capítulos distintos</strong>
+                  <span class="vg__swcyan">Asignada</span> · <span class="vg__swblue">Disponible</span>
+                  <template v-if="!labMeasurements"> · Arrastra en una fila para asignar un rango. Los huecos no se completan automáticamente.</template>
+                </p>
 
                 <div v-if="vg.loading" class="vr__disc"><Spinner :size="16" /><span class="muted">{{ vg.phase === 'coverage' ? `Calculando cobertura… ${vg.progress.covered || 0}/${vg.progress.coverTotal || 0}` : 'Buscando fuentes…' }}</span></div>
 
@@ -1177,17 +1396,17 @@ useModal(() => !!m.value, closeModal, modalEl)
                 </div>
 
                 <template v-if="vg.phase === 'ready'">
-                  <VersionsCoverageGrid :sources="vg.sources" :assigned="vg.assigned" :total-known-chapters="vg.totalKnownChapters"
-                    @assign-range="onGridAssignRange" @select-source="openRangePanel" />
+                  <VersionsCoverageGrid :sources="vg.sources" :language="coverageLang" :assigned="vg.assigned" :total-known-chapters="vg.totalKnownChapters"
+                    :read-only="!!labMeasurements" @assign-range="onGridAssignRange" @select-source="openRangePanel" />
 
                   <ul class="vg__srclist">
-                    <li v-for="s in vg.sources" :key="s.sourceId + '_' + s.mangaId" class="vg__srcrow">
+                    <li v-for="s in coverageSources" :key="s.sourceId + '_' + s.mangaId" class="vg__srcrow">
                       <span class="vg__srcname">{{ s.sourceName }} <em class="vr__lang">{{ flag(s.sourceLang) }}</em></span>
                       <!-- El backend ya descarta <85% de match (_COVERAGE_MATCH_MIN); lo cercano al piso
                            (<95%) se resalta como "aún así, vale la pena mirarlo dos veces". -->
                       <span v-if="s.match != null" class="vg__match" :class="{ 'vg__match--low': s.match < 0.95 }" :data-tip="'Parecido de título con &quot;' + m?.name + '&quot; — valores cercanos al 85% pueden ser una obra distinta, revisa antes de confiar'">{{ Math.round(s.match * 100) }}% título</span>
-                      <span class="vg__srcmeta">{{ s.count }} cap.<template v-if="s.completeness != null"> · {{ Math.round(s.completeness * 100) }}% completo</template><template v-if="s.updateFrequency?.medianDaysBetweenChapters"> · ~{{ s.updateFrequency.medianDaysBetweenChapters }}d/cap</template></span>
-                      <button class="vr__fix" @click="openRangePanel(s)">Asignar rango…</button>
+                      <span class="vg__srcmeta">{{ s.count }} cap.<template v-if="s.completeness != null && s.completeness <= 1"> · {{ Math.round(s.completeness * 100) }}% completo</template><template v-if="s.updateFrequency?.medianDaysBetweenChapters"> · ~{{ s.updateFrequency.medianDaysBetweenChapters }}d/cap</template></span>
+                      <button v-if="!labMeasurements" class="vr__fix" @click="openRangePanel(s)">Asignar rango…</button>
                     </li>
                   </ul>
 
@@ -1205,7 +1424,9 @@ useModal(() => !!m.value, closeModal, modalEl)
 
             <!-- TRADUCIR (trasplante) -->
             <div v-if="tab === 'translate' && !store.modalLoading" class="tl">
-              <p class="tl__lead">Busca la mejor fuente de arte (cualquier idioma) y una en español, y trasplanta el texto ES sobre el arte HD. El resultado reemplaza los capítulos del manga.</p>
+              <p class="tl__lead">Conserva el arte de mayor calidad y léelo en español.</p>
+              <details class="tl__explanation"><summary>Cómo funciona y qué archivos cambia</summary><p>Elige una fuente de arte y otra en español. El texto se trasplanta al arte seleccionado y el resultado reemplaza las páginas del capítulo. Se conserva una copia del arte previo para comparar.</p></details>
+              <TranslationResultPreview v-if="translationPreviewChapter" :title="store.current.id" :chapter="translationPreviewChapter" />
 
               <!-- Arte local: usar las páginas YA descargadas+escaladas (4K) como base del trasplante
                    en vez de buscar una fuente de arte externa. Solo para descargados con capítulos
@@ -1302,7 +1523,7 @@ useModal(() => !!m.value, closeModal, modalEl)
 
                 <!-- progreso de ejecución -->
                 <div v-if="tp.running" class="tl__run">
-                  <div class="tl__bar"><div class="tl__fill" :style="{ width: tpRunPct + '%' }" /></div>
+                  <TaskProgress :value="tpRunPct" label="Traducción del manga" />
                   <div class="tl__runinfo">
                     <span class="muted">Cap. {{ tp.runStatus?.chapterDone || 0 }}/{{ tp.runStatus?.chapterTotal || 0 }}
                       <template v-if="tp.runStatus?.chapter"> · #{{ tp.runStatus.chapter }}</template>
@@ -1337,6 +1558,7 @@ useModal(() => !!m.value, closeModal, modalEl)
                       <span v-if="esOverrideFor(c.chapter)" class="chap__tag chap__tag--assigned" :data-tip="`Este capítulo tomará el español de ${esOverrideFor(c.chapter).sourceName} (anclado en Cobertura) en vez de la fuente ES global`">
                         ES: {{ esOverrideFor(c.chapter).sourceName }}
                       </span>
+                      <button v-if="c.status === 'done'" class="btn-xs" :aria-pressed="translationPreviewChapter === String(c.chapter)" @click="translationPreviewChapter = translationPreviewChapter === String(c.chapter) ? '' : String(c.chapter)">Comparar resultado</button>
                       <button class="tl__eye" :class="{ 'is-on': tp.preview[c.chapter]?.open }" @click.stop="store.tpTogglePreview(c.chapter)" data-tip="Vista previa del arte">
                         <Icon name="search" :size="13" />
                       </button>
@@ -1399,6 +1621,15 @@ useModal(() => !!m.value, closeModal, modalEl)
             </div>
             <div class="modal__chhead">
               <span>Capítulos</span>
+              <div v-if="prisma && chapterTotal" class="chapter-nav">
+                <button v-if="resumeInfo" type="button" @click="locateChapter(resumeInfo.chapter)">
+                  <Icon name="book" :size="14" /> Mi lectura
+                </button>
+                <form v-if="chapterTotal > 10" @submit.prevent="jumpToChapter">
+                  <input v-model="chapterQuery" aria-label="Número de capítulo" placeholder="Ir al cap." inputmode="decimal" />
+                  <button type="submit" aria-label="Localizar capítulo" :disabled="!chapterQuery.trim()"><Icon name="chevron" :size="14" /></button>
+                </form>
+              </div>
               <span v-if="store.effectiveSource?.pinned" class="chsrc" :data-tip="`Fuente fijada: ${store.effectiveSource.sourceName}`">
                 <Icon name="spark" :size="11" /> {{ store.effectiveSource.sourceName || 'versión fijada' }}
               </span>
@@ -1421,41 +1652,42 @@ useModal(() => !!m.value, closeModal, modalEl)
 
             <ul class="chaps">
               <template v-for="c in store.collectionChapters" :key="c.chapter">
-              <li class="chap" :class="{ 'chap--4k': upState(c.chapter) === true, 'chap--part': upState(c.chapter) === 'partial', 'chap--src': c._sourceId || c._mdChapterId || c._covMulti, 'chap--md': !!c._mdChapterId, 'chap--read': store.isChapterRead(c.chapter), 'chap--sel': batchSel.has(String(c.chapter)), 'chap--now': isCurrent(c.chapter) }" @mouseenter="batchOver(c.chapter)">
+              <li class="chap" :data-manga-chapter="c.chapter" tabindex="-1" :class="{ 'chap--4k': upState(c.chapter) === true, 'chap--part': upState(c.chapter) === 'partial', 'chap--src': c._sourceId || c._mdChapterId || c._covMulti, 'chap--md': !!c._mdChapterId, 'chap--read': readMarks[c.chapter], 'chap--sel': batchSel.has(String(c.chapter)), 'chap--now': isCurrent(c.chapter) }" @mouseenter="batchOver(c.chapter)">
                 <!-- Fases pendientes de la cadena. Sin esto lanzabas "descargar, traducir y
                      escalar" y sólo veías la descarga: no había forma de saber si lo demás
                      seguía en pie o se había quedado por el camino. -->
-                <div v-if="store.chainStepsFor(c.chapter)" class="steps" :data-tip="`Pendiente: ${store.chainStepsFor(c.chapter).steps.map(s => s.label).join(' → ')}`">
-                  <template v-for="(s, i) in store.chainStepsFor(c.chapter).steps" :key="s.k">
+                <div v-if="store.chapterSteps[c.chapter]" class="steps" :data-tip="`Pendiente: ${store.chapterSteps[c.chapter].steps.map(s => s.label).join(' → ')}`">
+                  <template v-for="(s, i) in store.chapterSteps[c.chapter].steps" :key="s.k">
                     <span v-if="i" class="steps__sep">›</span>
                     <span class="steps__s"
-                          :class="{ 'is-at': s.k === store.chainStepsFor(c.chapter).at,
-                                    'is-done': store.chainStepsFor(c.chapter).steps.findIndex(x => x.k === store.chainStepsFor(c.chapter).at) > i }">
+                          :class="{ 'is-at': s.k === store.chapterSteps[c.chapter].at,
+                                    'is-done': store.chapterSteps[c.chapter].index > i }">
                       {{ s.k === 'dl' ? '↓' : s.k === 'es' ? 'ES' : '4K' }}
                     </span>
                   </template>
                 </div>
                 <!-- Casilla de selección por lote -->
-                <button class="chap__check" @mousedown.stop.left="batchDown(c.chapter, $event)" @click.stop
+                <button class="chap__check" @mousedown.stop.left="batchDown(c.chapter, $event)" @click.stop="_ms.activate(c.chapter, $event)"
+                        :aria-pressed="batchSel.has(String(c.chapter))" :aria-label="`Seleccionar capítulo ${c.chapter}`"
                         :data-tip="batchSel.has(String(c.chapter)) ? 'Quitar de la selección' : 'Añadir · shift+clic marca hasta aquí · arrastra para marcar varios'">
                   <span class="batchbox" :class="{ 'is-on': batchSel.has(String(c.chapter)) }"><Icon v-if="batchSel.has(String(c.chapter))" name="check" :size="11" /></span>
                 </button>
                 <!-- Downloaded chapter: clic = leer · clic derecho = marcar/desmarcar leído -->
                 <template v-if="!c._sourceId && !c._mdChapterId && !c._covMulti">
                   <button class="chap__read" @click="store.read(c.chapter)"
-                          @contextmenu.prevent="store.toggleChapterRead(c.chapter)" :data-tip="store.isChapterRead(c.chapter) ? 'Leído · clic derecho para desmarcar' : 'Clic derecho: marcar leído'">
+                          @contextmenu.prevent="store.toggleChapterRead(c.chapter)" :data-tip="readMarks[c.chapter] ? 'Leído · clic derecho para desmarcar' : 'Clic derecho: marcar leído'">
                     <span v-if="isCurrent(c.chapter) && nowThumb" class="chap__thumb">
                       <img :src="nowThumb" alt="" loading="lazy" decoding="async" />
                       <Icon name="play" :size="12" />
                     </span>
-                    <span v-if="store.isChapterRead(c.chapter)" class="chap__read-dot" data-tip="Leído" />
+                    <span v-if="readMarks[c.chapter]" class="chap__read-dot" data-tip="Leído" />
                     <span class="chap__num">{{ formatChapter(c.chapter) }}</span>
-                    <span class="chap__pages">{{ c.page_count }} pág.</span>
+                    <span v-if="c.page_count != null" class="chap__pages">{{ c.page_count }} pág.</span>
                     <span v-if="upState(c.chapter) === true" class="chap__tag chap__tag--4k">4K</span>
                     <span v-else-if="upState(c.chapter) === 'partial'" class="chap__tag chap__tag--part" :data-tip="store.health[c.chapter] ? `Faltan ${store.health[c.chapter].missing_upscaled} págs.` : ''">PARCIAL<template v-if="store.health[c.chapter]?.missing_upscaled"> ·{{ store.health[c.chapter].missing_upscaled }}</template></span>
                     <!-- Dónde te quedaste DENTRO del capítulo en curso -->
                     <span v-if="isCurrent(c.chapter)" class="chap__now">
-                      <Icon name="play" :size="10" /> pág. {{ store.continueInfo().page + 1 }}<template v-if="store.continueInfo().total">/{{ store.continueInfo().total }}</template>
+                      <Icon name="play" :size="10" /> pág. {{ resumeInfo.page + 1 }}<template v-if="resumeInfo.total">/{{ resumeInfo.total }}</template>
                     </span>
                   </button>
                   <!-- Fuente asignada a este capítulo (chapter_sources) + reasignación puntual -->
@@ -1476,8 +1708,8 @@ useModal(() => !!m.value, closeModal, modalEl)
                      del manga completo — nunca se muestran las dos a la vez. -->
                 <div v-else class="chap__read"
                      @contextmenu.prevent="store.toggleChapterRead(c.chapter)"
-                     :data-tip="store.isChapterRead(c.chapter) ? 'Leído · clic derecho para desmarcar' : 'Clic derecho: marcar leído'">
-                  <span v-if="store.isChapterRead(c.chapter)" class="chap__read-dot" data-tip="Leído" />
+                     :data-tip="readMarks[c.chapter] ? 'Leído · clic derecho para desmarcar' : 'Clic derecho: marcar leído'">
+                  <span v-if="readMarks[c.chapter]" class="chap__read-dot" data-tip="Leído" />
                   <span v-if="c._mdLang" class="chap__flag" :data-tip="c._mdLang">{{ flag(c._mdLang) }}</span>
                   <span class="chap__num">{{ formatChapter(c.chapter) }}</span>
                   <span class="chap__pages" v-if="c._assignedSourceName">vía {{ c._assignedSourceName }}</span>
@@ -1546,7 +1778,7 @@ useModal(() => !!m.value, closeModal, modalEl)
                     <button class="ib ib--danger" data-tip="Cancelar" @click="store.cancelUpscale(c.chapter)"><Icon name="close" :size="13" /></button>
                   </div>
                   <template v-else>
-                    <button class="ib ib--lbl" :class="{ 'ib--read': store.isChapterRead(c.chapter) }" :data-tip="store.isChapterRead(c.chapter) ? 'Marcar no leído' : 'Marcar leído'" @click="store.toggleChapterRead(c.chapter)"><Icon name="check" :size="14" /><em>{{ store.isChapterRead(c.chapter) ? 'No leído' : 'Leído' }}</em></button>
+                    <button class="ib ib--lbl" :class="{ 'ib--read': readMarks[c.chapter] }" :data-tip="readMarks[c.chapter] ? 'Marcar no leído' : 'Marcar leído'" @click="store.toggleChapterRead(c.chapter)"><Icon name="check" :size="14" /><em>{{ readMarks[c.chapter] ? 'No leído' : 'Leído' }}</em></button>
                     <button class="ib ib--lbl" data-tip="Leer el arte original (sin escalar ni traducir)" @click="store.read(c.chapter, 'original')"><Icon name="library" :size="14" /><em>Original</em></button>
                     <button v-if="upState(c.chapter) === 'partial'" class="ib ib--lbl ib--warn" data-tip="Reparar upscale" @click="store.repairChapter(c.chapter)"><Icon name="spark" :size="14" /><em>Reparar</em></button>
                     <button v-else-if="upState(c.chapter) !== true" class="ib ib--lbl ib--accent" data-tip="Escalar a 4K" @click="store.upscaleChapter(c.chapter, m.source_meta?.imported ? { excludePages: store.excludedPages } : {})"><Icon name="spark" :size="14" /><em>4K</em></button>
@@ -1569,17 +1801,16 @@ useModal(() => !!m.value, closeModal, modalEl)
             </ul>
 
             <!-- Barra flotante de acciones por lote -->
-            <Transition name="info">
+            <Transition name="info" @after-enter="revealSelection">
               <div v-if="batchSel.size" class="batchbar">
-                <span class="batchbar__n">{{ batchSel.size }} seleccionado(s)</span>
+                <div class="batchbar__summary"><span class="batchbar__n">{{ batchScope.all.length }} {{ batchScope.all.length === 1 ? 'capítulo seleccionado' : 'capítulos seleccionados' }}</span><small>{{ batchStats.local }} descargados · {{ batchStats.remote }} por descargar<template v-if="batchStats.local"> · Escalado con {{ batchModelLabel }}</template></small><details><summary>Ver selección</summary><p>{{ batchScope.all.join(' · ') }}</p></details></div>
                 <div class="batchbar__acts">
                   <!-- Destino de las DESCARGAS. Sólo aparece si hay más de un disco Y hay algo
                        que descargar: sobre capítulos ya locales no decide nada, porque el
                        escalado escribe el 4K al lado de cada original y nunca cruza de disco.
                        Enseñarlo ahí sugería que se podía escalar «hacia» otro disco — y eso fue
                        justo lo que rompió el escalado con un 404. -->
-                  <Select v-if="roots.multi && batchStats.remote" v-model="roots.pick" icon="folder"
-                          aria-label="Carpeta donde se descarga" :options="rootOptions" />
+                  <MangaDestinationPicker v-if="batchStats.remote" v-model="roots.pick" :title="store.current.id" :roots="roots.list" />
                   <!-- La cadena: qué pasa cuando la descarga acabe. Chips y no un menú porque el
                        estado tiene que verse SIN abrir nada: es lo que decide qué hará el botón. -->
                   <div v-if="batchStats.remote" class="chain">
@@ -1599,23 +1830,25 @@ useModal(() => !!m.value, closeModal, modalEl)
                   <button v-if="batchStats.remote" class="hbtn hbtn--accent" @click="batchDownload">
                     <Icon name="download" :size="14" /> {{ chainLabel }} {{ batchStats.remote }}
                   </button>
-                  <button v-if="batchStats.local" class="hbtn" @click="batchUpscale">
-                    <Icon name="spark" :size="14" /> Escalar 4K {{ batchStats.local }}
+                  <button v-if="batchUpscalable.length" class="hbtn" @click="batchUpscale">
+                    <Icon name="spark" :size="14" /> Escalar 4K {{ batchUpscalable.length }}
                   </button>
-                  <button v-if="batchStats.local" class="hbtn" @click="batchColor"
-                          data-tip="El escalado 4K salta las páginas a color: éstas van con el modelo de color, y eliges cuáles">
-                    <Icon name="palette" :size="14" /> Páginas a color
-                  </button>
-                  <button class="hbtn batchbar__clear" @click="clearBatch"><Icon name="close" :size="14" /></button>
+                  <button class="hbtn" @click="markBatch(true)"><Icon name="check" :size="14" /> Marcar leídos</button>
+                  <button class="hbtn" @click="openBatchMenu"><Icon name="menu" :size="14" /> Más acciones</button>
+                  <button aria-label="Limpiar selección" class="hbtn batchbar__clear" @click="clearBatch"><Icon name="close" :size="14" /></button>
                 </div>
               </div>
             </Transition>
             </template>
+            </ContentPanel>
           </div>
         </div>
       </div>
     </Transition>
   </Teleport>
+
+  <ContextMenu v-model:open="batchMenu.open" :x="batchMenu.x" :y="batchMenu.y" :items="batchMenuItems" />
+  <FolderPicker v-model:open="exportDestinationBrowse" title="Elegir carpeta de tomos exportados" @pick="chooseExportDestination" />
 
   <!-- Selector de páginas a color: elige qué escalar con APISR (color pre-marcado) -->
   <Teleport to="body">
@@ -1628,7 +1861,8 @@ useModal(() => !!m.value, closeModal, modalEl)
               <h3 v-else>Escalar a color · {{ formatChapter(store.colorPicker.chapter) }}</h3>
               <p>Solo se muestran las páginas a color. Marca las que quieras escalar con {{ colorModelLabel }}.</p>
             </div>
-            <label class="cpk__model" v-if="colorModelKeys.length > 1">Modelo
+            <span v-if="upscaleProfile.profile" class="manage__hint">Modelo del perfil · cámbialo en Gestionar</span>
+            <label class="cpk__model" v-else-if="colorModelKeys.length > 1">Modelo
               <Select :model-value="store.colorModel || colorModelKeys[0]" aria-label="Modelo a color"
                       :options="colorModelKeys.map(k => ({ value: k, label: store.models[k] }))"
                       @change="store.setColorModel($event)" />
@@ -1668,14 +1902,16 @@ useModal(() => !!m.value, closeModal, modalEl)
 </template>
 
 <style scoped>
+[data-manga-chapter]:focus { outline: 2px solid var(--azure); outline-offset: -2px; }
 .ov { position: fixed; inset: 0; z-index: var(--z-modal); display: grid; place-items: center; padding: var(--s-5);
-  background: rgba(7,10,18,.72); backdrop-filter: blur(8px); }
+  background: rgba(7,10,18,.86); }
 .modal { position: relative; width: min(var(--modal-w, 52rem), 100%); max-height: 88vh; display: flex; flex-direction: column;
   background: var(--glass-strong); border: 1px solid var(--line-2); border-radius: var(--r-lg); box-shadow: var(--shadow-xl); overflow: hidden;
   transition: width var(--t-base) var(--ease-silk); }
 /* Las pestañas densas piden aire; las de lectura no. */
-.modal--versions, .modal--tomo { --modal-w: 72rem; }
+.modal--versions, .modal--tomo, .modal--import { --modal-w: 72rem; }
 .modal--recs { --modal-w: 60rem; }
+.modal--manage { --modal-w: 72rem; }
 .modal__x { position: absolute; top: var(--s-3); right: var(--s-3); z-index: 2; width: 2.125rem; height: 2.125rem; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--ink-soft); background: var(--surface); border: 1px solid var(--line); transition: all var(--t-fast); }
 .modal__x:hover { color: var(--ink); border-color: var(--line-strong); }
 
@@ -1768,7 +2004,7 @@ useModal(() => !!m.value, closeModal, modalEl)
 .hbtn:disabled { cursor: default; opacity: .85; }
 .hbtn--danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, transparent); }
 .hbtn--danger:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); color: #ffb3bf; border-color: var(--danger); }
-.mf--chk { flex-direction: row; align-items: center; justify-content: space-between; }
+.mf.mf--chk { flex-direction: row; align-items: center; justify-content: space-between; }
 .mf--chk input { width: auto; }
 .manage__free { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-2); }
 .manage__free-lbl { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-2xs); color: var(--ink-faint); }
@@ -1776,11 +2012,11 @@ useModal(() => !!m.value, closeModal, modalEl)
   color: var(--coral); border: 1px solid color-mix(in srgb, var(--coral) 30%, transparent); transition: all var(--t-fast); }
 .freebtn:hover:not(:disabled) { background: color-mix(in srgb, var(--coral) 12%, transparent); border-color: color-mix(in srgb, var(--coral) 55%, transparent); }
 .freebtn:disabled { opacity: .5; cursor: default; }
-.manage { padding: var(--s-4) var(--s-5); border-bottom: 1px solid var(--line); background: var(--base); overflow: hidden; flex-shrink: 0; }
+.manage { padding: var(--s-4) var(--s-5); border-bottom: 1px solid var(--line); background: var(--base); overflow-y: auto; max-height: 50vh; min-height: 0; flex-shrink: 0; }
 /* expand/collapse animation for the management panel */
-.info-enter-active, .info-leave-active { transition: max-height var(--t-base) var(--ease-silk), opacity var(--t-base) var(--ease-silk); overflow: hidden; }
-.info-enter-from, .info-leave-to { max-height: 0; opacity: 0; }
-.info-enter-to, .info-leave-from { max-height: 21.25rem; opacity: 1; }
+.info-enter-active, .info-leave-active { transition: opacity var(--t-fast), transform var(--t-fast) var(--ease-silk); }
+.info-enter-from, .info-leave-to { opacity: 0; transform: translateY(-.25rem); }
+@media (prefers-reduced-motion: reduce) { .info-enter-active, .info-leave-active { transition: none; } }
 .manage__sect { display: flex; flex-direction: column; gap: var(--s-2); }
 .manage__sect + .manage__sect { margin-top: var(--s-3); padding-top: var(--s-3); border-top: 1px solid var(--line); }
 .manage__label { font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--ink-faint); }
@@ -1859,6 +2095,8 @@ useModal(() => !!m.value, closeModal, modalEl)
 
 /* Pestaña Traducir */
 .tl { padding: var(--s-2) 0 var(--s-4); }
+.tl__explanation { margin-bottom: var(--s-4); font-size: var(--fs-xs); line-height: 1.6; color: var(--ink-soft); }
+.tl__explanation summary { cursor: pointer; color: var(--azure-bright); }
 .tl__lead { font-size: var(--fs-xs); color: var(--ink-soft); line-height: var(--lh-body); margin-bottom: var(--s-3); }
 .tl__disc { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-4); }
 .tl__cta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-3); padding: var(--s-3) 0; }
@@ -1875,8 +2113,6 @@ useModal(() => !!m.value, closeModal, modalEl)
 .tl__src { font-size: var(--fs-xs); color: var(--azure-bright); font-weight: 600; }
 .tl__q { font-size: var(--fs-2xs); color: var(--ink-faint); }
 .tl__run { margin: var(--s-3) 0; }
-.tl__bar { height: 0.375rem; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
-.tl__fill { height: 100%; background: var(--azure); transition: width var(--t-base); }
 .tl__runinfo { display: flex; align-items: center; justify-content: space-between; margin-top: 0.375rem; }
 .tl__stop { display: inline-flex; align-items: center; gap: 0.3125rem; padding: 4px 0.625rem; border-radius: var(--r-sm); font-size: var(--fs-2xs); font-weight: 600; color: var(--rose); border: 1px solid color-mix(in srgb, var(--rose) 40%, transparent); }
 .tl__stop:hover { background: color-mix(in srgb, var(--rose) 12%, transparent); }
@@ -2071,12 +2307,6 @@ useModal(() => !!m.value, closeModal, modalEl)
 .exportbtn:disabled { opacity: .5; cursor: not-allowed; }
 .exportbtn--drive { background: transparent; color: var(--azure-bright); border: 1px solid var(--azure); margin-top: var(--s-1); }
 .exportbtn--drive:hover:not(:disabled) { background: var(--azure-haze); color: var(--azure-bright); }
-.mdex__auto { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); margin-top: var(--s-2); padding: var(--s-2) var(--s-3);
-  border: 1px solid var(--azure); border-radius: var(--r-sm); background: var(--azure-haze); }
-.mdex__auto-info { flex: 1 1 auto; font-size: var(--fs-xs); color: var(--ink-soft); }
-.mdex__auto-info strong { color: var(--azure-bright); }
-.mdex__auto-cov { display: inline-flex; align-items: center; gap: 0.3125rem; font-size: var(--fs-2xs); color: var(--ink-faint); cursor: pointer; }
-.exportbtn--auto { margin-top: 0; padding: var(--s-2) var(--s-4); }
 
 .qhint { margin-top: var(--s-2); font-size: var(--fs-2xs); color: var(--ink-faint); line-height: 1.4; }
 
@@ -2088,9 +2318,7 @@ useModal(() => !!m.value, closeModal, modalEl)
 .xjob__top { display: flex; align-items: center; gap: var(--s-2); }
 .xjob__label { flex: 1; min-width: 0; font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .xjob__pct, .xjob__eta { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); flex-shrink: 0; }
-.xjob__bar { height: 3px; margin-top: 5px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }
-.xjob__bar span { display: block; height: 100%; background: var(--violet); transition: width var(--t-base) var(--ease-silk); }
-.xjob.is-err .xjob__bar span { background: var(--coral); width: 100% !important; }
+.xjob__bar { margin-top: var(--s-1); }
 .xjob__msg { font-size: var(--fs-2xs); color: var(--ink-faint); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .xjob__acts { display: flex; gap: var(--s-3); margin-top: 4px; }
 .rangebox { display: inline-flex; align-items: center; gap: 3px; }
@@ -2162,6 +2390,11 @@ useModal(() => !!m.value, closeModal, modalEl)
 .chap--read .chap__num { font-weight: 500; }
 .chsrc { display: inline-flex; align-items: center; gap: 4px; margin-right: auto; margin-left: var(--s-3); padding: 2px 0.5rem; border-radius: var(--r-pill); font-size: var(--fs-2xs); font-weight: 600; color: var(--azure-bright); background: var(--azure-haze); border: 1px solid color-mix(in srgb, var(--azure) 30%, transparent); }
 .chap { position: relative; display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); border: 1px solid transparent; transition: background var(--t-fast), border-color var(--t-fast), opacity var(--t-fast); }
+/* El menú de fuentes debe poder salirse de su fila. */
+.chaps > .chap:not(:has(.chap__srcmenu)):not(:focus-within) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 2.25rem;
+}
 .chap:hover { background: var(--surface); border-color: var(--line); }
 /* Miniatura de la página en curso: alta fija para que la fila no cambie de tamaño al cargar. */
 .chap__thumb { position: relative; flex: none; width: 2.125rem; height: 2.875rem; margin: -0.25rem 0.125rem -0.25rem 0;
@@ -2203,11 +2436,14 @@ useModal(() => !!m.value, closeModal, modalEl)
 .batchhead__all { display: inline-flex; align-items: center; gap: var(--s-2); font-size: var(--fs-xs); font-weight: 600; color: var(--ink-soft); }
 .batchhead__all:hover { color: var(--ink); }
 .batchhead__n { font-size: var(--fs-2xs); color: var(--azure-bright); font-weight: 600; }
-.batchbar { position: sticky; bottom: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: var(--s-3);
+.batchbar { flex-wrap: wrap; position: sticky; bottom: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: var(--s-3);
   margin-top: var(--s-3); padding: var(--s-3) var(--s-4); border-radius: var(--r-md);
-  background: var(--glass-strong); border: 1px solid var(--azure); box-shadow: var(--shadow-lg); backdrop-filter: blur(8px); }
+  background: var(--surface); border: 1px solid var(--azure); box-shadow: var(--shadow-lg); }
+.batchbar__summary { flex: 1 1 14rem; min-width: 0; display: grid; gap: var(--s-1); }
+.batchbar__summary small, .batchbar__summary details { font-size: var(--fs-xs); color: var(--ink-soft); overflow-wrap: anywhere; }
+.batchbar__summary summary { cursor: pointer; color: var(--azure-bright); }
 .batchbar__n { font-size: var(--fs-sm); font-weight: 600; color: var(--azure-bright); }
-.batchbar__acts { display: flex; align-items: center; gap: var(--s-2); }
+.batchbar__acts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--s-2); }
 /* Fases de la cadena en la fila: minúsculo, mono, no compite con el nº de capítulo. */
 .steps { display: inline-flex; align-items: center; gap: 3px; padding: 2px 0.375rem; border-radius: var(--r-pill);
          background: var(--surface-2); border: 1px solid var(--line); flex-shrink: 0; }
@@ -2225,6 +2461,7 @@ useModal(() => !!m.value, closeModal, modalEl)
 .chain__chip:hover:not(:disabled) { color: var(--ink); border-color: var(--line-strong); }
 .chain__chip.is-on { color: var(--azure-bright); border-color: var(--azure); background: var(--azure-haze); }
 .chain__chip:disabled { opacity: .4; cursor: not-allowed; }
+.batchbar__acts .hbtn { white-space: nowrap; }
 .batchbar__clear { padding: 0.375rem 0.5rem; }
 .chap--4k { border-left: 2px solid var(--cyan); }
 .chap--part { border-left: 2px solid var(--gold); }

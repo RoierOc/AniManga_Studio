@@ -7,6 +7,7 @@ import AnimeLibrary from './AnimeLibrary.vue'
 import AnimeDetail from './AnimeDetail.vue'
 import Downloads from './Downloads.vue'
 import History from './History.vue'
+import HistoryCalendar from '@/views/HistoryCalendar.vue'
 import Seasonal from './Seasonal.vue'
 import Schedule from './Schedule.vue'
 import Search from './Search.vue'
@@ -14,6 +15,7 @@ import AnimeExplore from './AnimeExplore.vue'
 import AutoplayModal from '@/components/anime/AutoplayModal.vue'
 import SubTrackModal from '@/components/anime/SubTrackModal.vue'
 import ScanPathsModal from '@/components/anime/ScanPathsModal.vue'
+import AnimeImportReviewModal from '@/components/anime/AnimeImportReviewModal.vue'
 import PlaceholderView from '@/views/PlaceholderView.vue'
 import Icon from '@/components/ui/Icon.vue'
 
@@ -68,9 +70,10 @@ function selectTab(id) {
 // póster); la <Transition out-in> de Vue retrasaría el montaje del DOM nuevo
 // y la captura del "después" saldría vacía. Sin soporte, swap Vue como antes.
 const VIEW_MAP = { library: AnimeLibrary, search: Search, explore: AnimeExplore, seasonal: Seasonal,
-                   schedule: Schedule, downloads: Downloads, history: History }
+                   schedule: Schedule, downloads: Downloads, history: HistoryCalendar, historyList: History }
 const current = computed(() => {
   if (store.detail) return { c: AnimeDetail, key: 'detail', props: {} }
+  if (store.sub === 'started') return { c: AnimeLibrary, key: 'started', props: { startedOnly: true } }
   const c = VIEW_MAP[store.sub]
   if (c) return { c, key: store.sub, props: {} }
   const t = TABS.find(x => x.id === store.sub)
@@ -82,7 +85,7 @@ const current = computed(() => {
   <div class="studio">
     <!-- Sub-nav (hidden while a detail is open) -->
     <nav v-if="!store.detail" class="subnav">
-      <button v-for="t in TABS" :key="t.id" class="subnav__tab" :class="{ 'is-active': store.sub === t.id }"
+      <button v-for="t in TABS" :key="t.id" class="subnav__tab" :class="{ 'is-active': store.sub === t.id || (t.id === 'library' && store.sub === 'started') || (t.id === 'history' && store.sub === 'historyList') }"
               @click="selectTab(t.id)">
         <Icon :name="t.icon" :size="16" /> {{ t.label }}
       </button>
@@ -98,6 +101,7 @@ const current = computed(() => {
     <AutoplayModal />
     <SubTrackModal />
     <ScanPathsModal />
+    <AnimeImportReviewModal />
   </div>
 </template>
 

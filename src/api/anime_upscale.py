@@ -33,8 +33,11 @@ Endpoints (prefijo /api/anime/upscale):
   POST /start   { path }            → { id }        encola un episodio
   POST /cancel  { id }              → mata el trabajo y borra el fichero a medias
   POST /discard { path }            → borra la horneada (se vuelve al original)
-  GET  /status                      → { actual, cola, hechos, disponible }
+  GET  /status                      → { activos, cola, hechos, disponible }
 """
+from collections import deque
+import hashlib
+import json
 import os
 import re
 import queue
@@ -48,6 +51,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 from api.observability import record_error
+from api.anime_file_usage import _usage_path, acquire_usage, release_usage, reserve_paths
 
 anime_upscale_bp = Blueprint('anime_upscale', __name__)
 
@@ -56,7 +60,7 @@ anime_upscale_bp = Blueprint('anime_upscale', __name__)
 # una serie que vas a ver esta noche, esperar 11 minutos por episodio no compensa.
 #
 # `min_por_min` = minutos de horno por minuto de vídeo. MEDIDO en la RTX 5070 con la GPU libre y el
-# emulador cerrado, las tres seguidas sobre el mismo clip. De ahí sale el tiempo
+# emulador cerrado, las tres seguidas sobre el mismo clip (ver PROJECT_STATE). De ahí sale el tiempo
 # que la interfaz enseña ANTES de encolar: un número inventado es peor que ninguno.
 #
 # ⚠️ Y va CALIBRADO con un episodio entero, no con el clip. La «rápida» medía 3,4 min extrapolando
@@ -80,8 +84,7 @@ PRESETS = {
     },
     'equilibrada': {
         'etiqueta': 'Equilibrada',
-        'detalle': 'Red grande y líneas afinadas. La mitad de tiempo que la máxima y muy cerca en '
-                   'imagen.',
+        'detalle': 'Red grande y líneas afinadas.',
         'min_por_min': 17.1 / 60 * _CALIBRACION,
         'cadena': [
             'Anime4K_Clamp_Highlights',
@@ -94,10 +97,9 @@ PRESETS = {
         ],
     },
     'maxima': {
-        'etiqueta': 'Máxima calidad',
-        'detalle': 'Cadena exacta A+A UL + Thin de CTRL+9: dos restauraciones, upscale y trazos '
-                   'finos.',
-        'min_por_min': 28.0 / 60 * _CALIBRACION,
+        'etiqueta': 'Alta calidad · A+A',
+        'detalle': 'Cadena Ctrl+9: doble restauración UL + M, ampliación UL y Thin HQ.',
+        'min_por_min': None,
         'cadena': [
             'Anime4K_Clamp_Highlights',
             'Anime4K_Restore_CNN_UL',
@@ -132,8 +134,13 @@ _cola: queue.Queue = queue.Queue()
 _trabajos: dict = {}                 # id -> dict visible en /status
 _orden: list = []                    # ids en el orden en que se encolaron
 _lock = threading.Lock()
-_hilo: threading.Thread | None = None
-_proc_actual: subprocess.Popen | None = None
+_shader_lock = threading.Lock()
+_MAX_HORNEADOS = 2
+_turno_gpu = threading.Condition(_lock)
+_limite_gpu = _MAX_HORNEADOS
+_en_gpu = 0
+_hilos: list[threading.Thread] = []
+_procesos: dict[str, subprocess.Popen] = {}
 _cancelados: set = set()
 
 
@@ -160,22 +167,28 @@ def _ffmpeg() -> str:
     global _ffmpeg_cache
     if _ffmpeg_cache is not None:
         return _ffmpeg_cache
-    from api.anime import _repair_win_env
+    from api.anime import _repair_win_env, _win_to_wsl
     _repair_win_env()
-    _ffmpeg_cache = ''
     hallado = shutil.which('ffmpeg.exe')
-    if hallado:
-        _ffmpeg_cache = hallado
-    else:
+    if not hallado:
         try:
-            salida = subprocess.run(['/mnt/c/Windows/System32/where.exe', 'ffmpeg'],
-                                    capture_output=True, text=True, timeout=10).stdout.strip()
-            linea = salida.splitlines()[0].strip() if salida else ''
-            if linea:
-                _ffmpeg_cache = subprocess.check_output(
-                    ['wslpath', '-u', linea], stderr=subprocess.DEVNULL, timeout=5).decode().strip()
-        except (OSError, subprocess.SubprocessError, IndexError):
+            salida = subprocess.run(['/mnt/c/Windows/System32/where.exe', 'ffmpeg.exe'],
+                                    capture_output=True, text=True, errors='replace', timeout=10)
+            hallado = next((_win_to_wsl(linea.strip()) for linea in salida.stdout.splitlines()
+                            if linea.strip()), '')
+            if not hallado:
+                # El arranque nativo de WSL puede omitir el PATH de WinGet.
+                local = subprocess.run(['/mnt/c/Windows/System32/cmd.exe', '/d', '/c', 'echo %LOCALAPPDATA%'],
+                                       cwd='/mnt/c', capture_output=True, text=True, errors='replace', timeout=5)
+                appdata = local.stdout.strip()
+                if re.match(r'^[A-Za-z]:[/\\]', appdata):
+                    paquetes = Path(_win_to_wsl(appdata)) / 'Microsoft/WinGet/Packages'
+                    exe = next(paquetes.glob('Gyan.FFmpeg_*/ffmpeg-*/bin/ffmpeg.exe'), None)
+                    if exe:
+                        hallado = str(exe)
+        except (OSError, subprocess.SubprocessError):
             pass
+    _ffmpeg_cache = hallado or ''
     return _ffmpeg_cache
 
 
@@ -199,8 +212,10 @@ def disponible() -> tuple[bool, str]:
 def _shader_unido(preset: str) -> str:
     """Concatena la cadena del preset en un solo .glsl y devuelve su RUTA."""
     d = _dir_shaders()
-    destino = Path(d) / f'_animanga_{preset}.glsl'
-    piezas = [Path(d) / f'{n}.glsl' for n in PRESETS[preset]['cadena']]
+    cadena = PRESETS[preset]['cadena']
+    firma = hashlib.sha256('\n'.join(cadena).encode()).hexdigest()[:12]
+    destino = Path(d) / f'_animanga_{preset}_{firma}.glsl'
+    piezas = [Path(d) / f'{n}.glsl' for n in cadena]
     faltan = [p.name for p in piezas if not p.exists()]
     if faltan:
         raise FileNotFoundError(f'faltan shaders: {", ".join(faltan)}')
@@ -211,7 +226,7 @@ def _shader_unido(preset: str) -> str:
                                          for p in piezas), encoding='utf-8')
         except PermissionError:
             # `Program Files` sin permiso de escritura: se cae al TEMP de Windows.
-            tmp = Path(_temp_windows()) / f'_animanga_{preset}.glsl'
+            tmp = Path(_temp_windows()) / destino.name
             tmp.write_text('\n'.join(p.read_text(encoding='utf-8', errors='replace')
                                      for p in piezas), encoding='utf-8')
             return str(tmp)
@@ -227,15 +242,31 @@ def _temp_windows() -> str:
 
 # ── Duración y progreso ──────────────────────────────────────────────────────
 
-def _duracion(video: str) -> float:
+def _pistas_de_video(video: str) -> tuple[list[int], float]:
+    # En la entrada, V excluye portadas. En la salida de FFmpeg para Windows
+    # la disposición aún no está disponible al elegir el codificador.
+    respuesta = subprocess.run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'V', '-show_entries',
+         'stream=index:format=duration', '-of', 'json', video],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    datos = json.loads(respuesta.stdout)
+    pistas = [pista['index'] for pista in datos.get('streams', [])]
+    if not pistas:
+        raise ValueError('El archivo no contiene una pista de vídeo para escalar.')
     try:
-        from api.anime import _video_duration
-        return float(_video_duration(video) or 0)
-    except Exception:
-        return 0.0
+        duracion = float(datos.get('format', {}).get('duration', 0))
+    except (TypeError, ValueError):
+        duracion = 0.0
+    return pistas, duracion
 
 
 _RE_TIEMPO = re.compile(r'^out_time_us=(\d+)', re.M)
+_RE_PROGRESO = re.compile(r'^[a-z0-9_]+=')
+
+
+class _SinMemoriaGPU(RuntimeError):
+    pass
 
 
 # ── El horno ─────────────────────────────────────────────────────────────────
@@ -257,25 +288,31 @@ def _manga_ocupado() -> bool:
 
 
 def _hornear(tid: str, video: str, preset: str) -> None:
-    global _proc_actual
     salida = _salida_de(video)
     # ⚠️ El fichero a medias NO puede acabar en `.mkv`: vive en la carpeta de la serie, y el
     # escaneo de episodios mira por extensión — un horneado cancelado salía como episodio fantasma.
     # Con `.parcial` queda fuera por extensión Y por `_es_a4k` (su stem sigue acabando en `.a4k`).
     parcial = salida[:-4] + '.parcial'
-    total = _duracion(video)
-    shader = _shader_unido(preset)
+    pistas, total = _pistas_de_video(video)
+    # Dos trabajos del mismo perfil pueden necesitar crear el mismo archivo.
+    with _shader_lock:
+        shader = _shader_unido(preset)
     cwd = os.path.dirname(shader)
 
     cmd = [
         _ffmpeg(), '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
         '-init_hw_device', 'vulkan=vk:0', '-filter_hw_device', 'vk',
         '-i', _a_windows(video),
-        '-map', '0',                                   # vídeo + audios + subs + fuentes adjuntas
-        '-vf', ('format=yuv420p,hwupload,'
-                f'libplacebo=w={ANCHO}:h={ALTO}:custom_shader_path={os.path.basename(shader)},'
-                'hwdownload,format=yuv420p'),
-        '-c', 'copy', '-c:v', 'hevc_nvenc', '-preset', PRESET, '-cq', str(CQ),
+        '-map', '0', '-c', 'copy',
+    ]
+    filtros = ('format=yuv420p,hwupload,'
+               f'libplacebo=w={ANCHO}:h={ALTO}:custom_shader_path={os.path.basename(shader)},'
+               'hwdownload,format=yuv420p')
+    # -map 0 mantiene el orden de las pistas de entrada en la salida.
+    for pista in pistas:
+        cmd += [f'-filter:{pista}', filtros, f'-c:{pista}', 'hevc_nvenc',
+                f'-preset:{pista}', PRESET, f'-cq:{pista}', str(CQ)]
+    cmd += [
         # 🔴 SIN ESTO EL AUDIO SE CORTA A LOS POCOS MINUTOS. La cadena de shaders va a 0,4x tiempo
         # real, así que ffmpeg va tirando del audio muy por delante del vídeo; al pasar del tope de
         # interleave (10 s por defecto) el muxer deja de esperar y suelta el audio ENTERO de golpe.
@@ -289,13 +326,22 @@ def _hornear(tid: str, video: str, preset: str) -> None:
         _a_windows(parcial),
     ]
 
-    _pon(tid, estado='horneando', comenzado=time.time(), porcentaje=0.0, segundos=0.0,
-         total=total, salida=salida)
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, bufsize=1)
-    _proc_actual = proc
+    with _lock:
+        if tid in _cancelados:
+            _trabajos[tid].update(estado='cancelado', terminado=time.time())
+            return
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors='replace', bufsize=1)
+        _procesos[tid] = proc
+        _trabajos[tid].update(estado='horneando', comenzado=time.time(), porcentaje=0.0,
+                             segundos=0.0, total=total, salida=salida)
+    diagnostico = deque(maxlen=12)
     try:
         for linea in proc.stdout:
+            if 'VK_ERROR_OUT_OF_DEVICE_MEMORY' in linea:
+                raise _SinMemoriaGPU('Vulkan se quedó sin memoria de vídeo.')
+            if not _RE_PROGRESO.match(linea):
+                diagnostico.append(linea.strip())
             m = _RE_TIEMPO.match(linea)
             if m and total > 0:
                 seg = int(m.group(1)) / 1_000_000
@@ -307,29 +353,41 @@ def _hornear(tid: str, video: str, preset: str) -> None:
                 _pon(tid, segundos=seg, porcentaje=min(seg * 100.0 / total, 99.9),
                      quedan=round(restante))
         proc.wait()
-        err = (proc.stderr.read() or '').strip()
+        err = '\n'.join(diagnostico).strip()
+    except Exception:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        _borrar(parcial)
+        raise
     finally:
-        _proc_actual = None
+        with _lock:
+            _procesos.pop(tid, None)
 
     # ⚠️ `terminado` también al cancelar y al fallar, no sólo al acabar bien. El Centro de
     # Actividad poda lo terminado por ese sello y lo que no lo trae lo tira entero: sin esto, un
     # horneado cancelado o reventado no aparecía NUNCA en el historial — desaparecía sin más, que
     # es justo lo que hace pensar que el botón no hizo nada.
-    if tid in _cancelados:
+    with _lock:
+        cancelado = tid in _cancelados
+        if not cancelado and proc.returncode == 0 and os.path.exists(parcial):
+            # Publicar sólo cuando FFmpeg termina, de forma excluyente con la cancelación.
+            os.replace(parcial, salida)
+            _trabajos[tid].update(estado='hecho', porcentaje=100.0, quedan=0,
+                                  tamano=os.path.getsize(salida), terminado=time.time())
+    if cancelado:
         _borrar(parcial)
         _pon(tid, estado='cancelado', porcentaje=0.0, terminado=time.time())
         return
-    if proc.returncode != 0 or not os.path.exists(parcial):
+    if _trabajos[tid]['estado'] != 'hecho':
         _borrar(parcial)
         _pon(tid, estado='error', terminado=time.time(),
              error=err[-500:] or f'ffmpeg salió con {proc.returncode}')
         record_error('anime_upscale', RuntimeError(err[-300:] or 'ffmpeg falló'), video=video)
         return
-    # El rename es lo ÚLTIMO: hasta aquí `<nombre>.a4k.mkv` no existe, así que un corte de luz a
-    # mitad no deja al reproductor eligiendo un fichero truncado como si fuera el episodio bueno.
-    os.replace(parcial, salida)
-    _pon(tid, estado='hecho', porcentaje=100.0, quedan=0,
-         tamano=os.path.getsize(salida), terminado=time.time())
     # **Y ahora se dice.** Sin estas dos líneas el episodio horneado tardaba en «existir»: el
     # escaneo de la carpeta se sirve cacheado (TTL de 10 s + refresco en segundo plano) y la ficha
     # no se entera de nada, así que había que salir y volver a entrar para verlo. Se tira el caché
@@ -353,37 +411,66 @@ def _borrar(p: str) -> None:
             time.sleep(0.5)
 
 
+def _hornear_con_turno(tid: str, video: str, preset: str) -> None:
+    global _en_gpu, _limite_gpu
+    for intento in range(2):
+        while _manga_ocupado() and tid not in _cancelados:
+            _pon(tid, estado='esperando', motivo='el escalador de manga tiene la GPU')
+            time.sleep(5)
+        with _turno_gpu:
+            if _en_gpu >= _limite_gpu:
+                _trabajos[tid].update(estado='esperando', motivo='esperando memoria de vídeo')
+                _turno_gpu.wait_for(lambda: tid in _cancelados or _en_gpu < _limite_gpu)
+            if tid in _cancelados:
+                _trabajos[tid].update(estado='cancelado', terminado=time.time())
+                return
+            _en_gpu += 1
+            paralelo = _limite_gpu > 1
+        try:
+            _hornear(tid, video, preset)
+            return
+        except _SinMemoriaGPU:
+            with _turno_gpu:
+                _limite_gpu = 1
+                if not intento and paralelo:
+                    _trabajos[tid].update(estado='esperando', porcentaje=0.0, quedan=None,
+                                          motivo='Vulkan agotó la memoria. Se reintentará de uno en uno.')
+            if intento or not paralelo:
+                raise
+        finally:
+            with _turno_gpu:
+                _en_gpu -= 1
+                _turno_gpu.notify_all()
+
+
 def _bucle() -> None:
     while True:
         tid, video, preset = _cola.get()
+        with _lock:
+            _trabajos[tid]['_usage_started'] = True
         try:
             if tid in _cancelados:
-                _pon(tid, estado='cancelado')
+                _pon(tid, estado='cancelado', terminado=time.time())
                 continue
-            # Espera activa cada 5 s en vez de un candado compartido con upscale.py.
-            # Si algún día hay más productores de trabajo GPU, sacar un semáforo a un módulo común.
-            esperado = 0
-            while _manga_ocupado() and tid not in _cancelados and esperado < 3600:
-                _pon(tid, estado='esperando', motivo='el escalador de manga tiene la GPU')
-                time.sleep(5)
-                esperado += 5
-            if tid in _cancelados:
-                _pon(tid, estado='cancelado')
-                continue
-            _hornear(tid, video, preset)
+            _hornear_con_turno(tid, video, preset)
         except Exception as e:                          # noqa: BLE001 — un fallo no mata la cola
-            _pon(tid, estado='error', error=str(e))
+            _pon(tid, estado='error', error=str(e), terminado=time.time())
             record_error('anime_upscale', e, video=video)
         finally:
+            with _lock:
+                token = _trabajos[tid].pop('_usage_token', '')
+                _cancelados.discard(tid)
+            release_usage(token)
             _cola.task_done()
 
 
 def _arranca_hilo() -> None:
-    global _hilo
     with _lock:
-        if _hilo is None or not _hilo.is_alive():
-            _hilo = threading.Thread(target=_bucle, name='anime-a4k', daemon=True)
-            _hilo.start()
+        _hilos[:] = [hilo for hilo in _hilos if hilo.is_alive()]
+        while len(_hilos) < _MAX_HORNEADOS:
+            hilo = threading.Thread(target=_bucle, name='anime-a4k', daemon=True)
+            hilo.start()
+            _hilos.append(hilo)
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -438,20 +525,30 @@ def start():
     if not ok:
         return jsonify({'error': motivo}), 503
 
-    with _lock:
-        for t in _trabajos.values():
-            if t.get('video') == video and t.get('estado') in ('en cola', 'esperando', 'horneando'):
-                return jsonify({'id': t['id'], 'ya': True})
-
     preset = (datos.get('calidad') or PRESET_POR_DEFECTO).strip()
     if preset not in PRESETS:
         return jsonify({'error': f'calidad desconocida: {preset}'}), 400
 
     tid = uuid.uuid4().hex[:12]
-    _pon(tid, video=video, nombre=Path(video).name, estado='en cola', porcentaje=0.0,
-         encolado=time.time(), calidad=preset, calidad_etiqueta=PRESETS[preset]['etiqueta'])
-    _orden.append(tid)
-    _cola.put((tid, video, preset))
+    salida_clave = str(_usage_path(Path(_salida_de(video))))
+    with _lock:
+        for t in _trabajos.values():
+            if t.get('_salida_clave') == salida_clave and t['estado'] in ('en cola', 'esperando', 'horneando'):
+                if t['video'] != video:
+                    return jsonify(error='Otro episodio ya está usando ese nombre de salida.'), 409
+                return jsonify({'id': t['id'], 'ya': True})
+        if a4k_de(video):
+            return jsonify({'error': 'ya está escalado'}), 409
+        try:
+            usage_token = acquire_usage('horneado en cola', [Path(video)])
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        _trabajos[tid] = dict(id=tid, video=video, nombre=Path(video).name, estado='en cola',
+                             porcentaje=0.0, encolado=time.time(), calidad=preset,
+                             calidad_etiqueta=PRESETS[preset]['etiqueta'],
+                             _usage_token=usage_token, _salida_clave=salida_clave)
+        _orden.append(tid)
+        _cola.put((tid, video, preset))
     _arranca_hilo()
     return jsonify({'id': tid})
 
@@ -459,16 +556,26 @@ def start():
 @anime_upscale_bp.route('/cancel', methods=['POST'])
 def cancel():
     tid = ((request.get_json(silent=True) or {}).get('id') or '').strip()
-    if tid not in _trabajos:
-        return jsonify({'error': 'no existe'}), 404
-    _cancelados.add(tid)
-    if _trabajos[tid].get('estado') == 'horneando' and _proc_actual:
-        try:
-            _proc_actual.kill()
-        except OSError:
-            pass
-    else:
-        _pon(tid, estado='cancelado', terminado=time.time())
+    token = ''
+    with _turno_gpu:
+        trabajo = _trabajos.get(tid)
+        if trabajo is None:
+            return jsonify({'error': 'no existe'}), 404
+        if trabajo['estado'] in ('hecho', 'error', 'cancelado'):
+            return jsonify({'ok': True})
+        _cancelados.add(tid)
+        _turno_gpu.notify_all()
+        proc = _procesos.get(tid)
+        if proc:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        elif not trabajo.get('_usage_started'):
+            trabajo.update(estado='cancelado', terminado=time.time())
+            token = trabajo.pop('_usage_token', '')
+    if token:
+        release_usage(token)
     return jsonify({'ok': True})
 
 
@@ -482,7 +589,11 @@ def discard():
     horneada = a4k_de(video)
     if not horneada:
         return jsonify({'error': 'no hay versión escalada'}), 404
-    _borrar(horneada)
+    try:
+        with reserve_paths('descartar horneado', [Path(horneada)]):
+            _borrar(horneada)
+    except ValueError as error:
+        return jsonify(error=str(error)), 409
     return jsonify({'ok': True})
 
 
@@ -531,19 +642,21 @@ def get_anime_upscale_tasks() -> dict:
 def status():
     ok, motivo = disponible()
     with _lock:
-        trabajos = [dict(_trabajos[t]) for t in _orden if t in _trabajos]
-    activos = [t for t in trabajos if t.get('estado') in ('en cola', 'esperando', 'horneando')]
+        trabajos = [{k: v for k, v in _trabajos[t].items() if not k.startswith('_')}
+                    for t in _orden if t in _trabajos]
+    activos = [t for t in trabajos if t['estado'] in ('esperando', 'horneando')]
     return jsonify({
         'disponible': ok,
         'motivo': motivo,
-        'actual': next((t for t in activos if t['estado'] != 'en cola'), None),
-        'cola': [t for t in activos if t['estado'] == 'en cola'],
+        'actual': next(iter(activos), None),
+        'activos': activos,
+        'cola': [t for t in trabajos if t['estado'] == 'en cola'],
         'hechos': [t for t in trabajos if t.get('estado') in ('hecho', 'error', 'cancelado')][-20:],
         # La UI no hardcodea ni las calidades ni sus tiempos: salen de aquí, que es donde están
         # los números MEDIDOS. Añadir un preset no obliga a tocar el frontend.
         'calidades': [
             {'id': k, 'etiqueta': v['etiqueta'], 'detalle': v['detalle'],
-             'min_por_min': round(v['min_por_min'], 4)}
+             'min_por_min': round(v['min_por_min'], 4) if v['min_por_min'] is not None else None}
             for k, v in PRESETS.items()
         ],
         'por_defecto': PRESET_POR_DEFECTO,

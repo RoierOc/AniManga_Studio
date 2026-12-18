@@ -35,6 +35,13 @@ beforeEach(() => {
 })
 
 describe('«Seguir viendo» se ancla en el último episodio tocado', () => {
+  it('incluye todos los animes iniciados sin limitarse a doce', () => {
+    const store = useAnimeStore()
+    store.library = Array.from({ length: 40 }, (_, i) => serie({ id: String(i), last_watched_at: 1000 + i }))
+    expect(store.continueWatching).toHaveLength(40)
+    expect(store.continueWatching[0].anime.id).toBe('39')
+    expect(store.continueWatching.at(-1).anime.id).toBe('0')
+  })
   it('EL FALLO: asomarse al 7 y luego dejar el 4 a medias → ofrece el 4', () => {
     const a = serie({ last_ep: 4 })
     a.episodes[6].resume_pos = 60      // el minuto que viste del 7

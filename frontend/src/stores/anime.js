@@ -1,4 +1,7 @@
+import { retainLibraryIdentity } from '@/lib/libraryIdentity'
+import { applySubtitleTiming, nativeSubtitleIndex } from '@/lib/subtitleTiming'
 import { defineStore } from 'pinia'
+import { recommendationsOutsideLibrary } from '@/lib/recommendations'
 import { api } from '@/lib/api'
 import { onSSE } from '@/lib/sse'
 import { useUiStore } from './ui'
@@ -8,12 +11,23 @@ import { isNative, send as nativeSend, onMessage as onNativeMessage } from '@/li
 import { setImageRevisions } from '@/lib/img'
 import { patchAnimePlaybackPrefs, readAnimePlaybackPrefs, resolveTrackSelection, trackIdentity } from '@/lib/animePlaybackPrefs'
 import { animeDiscoveryActions } from './animeDiscovery'
+import { useAnimeExperienceStore } from './animeExperience'
+import { readTorrentPrefs, writeTorrentPrefs, TORRENT_PREF_DEFAULTS } from '@/lib/animeTorrentPrefs'
+import { cleanSearchHistory, readAnimeSearchHistory, writeAnimeSearchHistory } from '@/lib/animeSearchHistory'
+import { confirmDownloadSpace } from '@/lib/animeDownloadSpace'
+import { releaseNativeUsage } from '@/lib/nativeUsage'
+import { useLanguageStudyStore } from './languageStudy'
+import { useAnimeImportReviewStore } from './animeImportReview'
+import { seasonQueries, inspectTorrentContent } from '@/lib/animeTorrentContent'
+import { animeSubtitleActions } from './animeSubtitles'
+import { cinemaTier } from '@/lib/cinemaUpscaling'
+import { requestCinemaProfile } from '@/lib/cinemaRtx'
 
 // Estilo de subtítulos: lo aplica el PLAYER en vivo con `sub-ass-style-overrides` de mpv, NO se
 // hornea en el archivo. Por defecto, el estilo que traían las pistas árabes (Adobe Arabic 26,
 // negrita, borde 1, sin sombra), que es el que gustó. '' en un campo = no tocar ese campo.
 // Bold/Outline/Shadow van en la escala de ASS: Bold -1 = sí, 0 = no.
-export const SUB_STYLE_DEFAULT = { font: 'Adobe Arabic', size: '26', bold: '-1', outline: '1', shadow: '0' }
+export const SUB_STYLE_DEFAULT = { font: 'Adobe Arabic', size: '26', bold: '-1', outline: '1', shadow: '0', position: '100' }
 
 function _loadSubStyle() {
   try {
@@ -33,6 +47,8 @@ let qbtViewActive = false
 let qbtRequest = null
 const skipRequests = new Map()
 const epMetaRequests = new Map()
+let torrentInspection = null
+const tagRequests = new WeakMap()
 const subPollers = {}   // subKey -> interval handle
 const HERO_TARGET = 10  // cuántas obras entran en el carrusel del hero
 
@@ -97,18 +113,22 @@ export const useAnimeStore = defineStore('anime', {
     loadError: '',              // la carga de la biblioteca falló (≠ biblioteca vacía)
     loading: false,
     // Guard against a stale localStorage value landing on the placeholder fallback.
-    sub: ['library', 'search', 'explore', 'seasonal', 'schedule', 'downloads', 'history'].includes(localStorage.getItem('anime-sub'))
+    sub: ['library', 'started', 'search', 'explore', 'seasonal', 'schedule', 'downloads', 'history', 'historyList'].includes(localStorage.getItem('anime-sub'))
       ? localStorage.getItem('anime-sub') : 'library',   // library | search | seasonal | downloads | history
+    addingAnime: {},
+    _libraryWriteVersion: 0,
+    _libraryLoadId: 0,
     detailId: null,            // open anime detail id (library entry)
     previewAnime: null,        // non-library anime open in detail (recommendations)
+    heroArtwork: {},
     enrichedPreviews: {},      // al_id → {cover_xl, banner, logo} fetched from /enrich
-    recSeed: Math.floor(Math.random() * 100),  // rotates which 2 recs show — random per session
+    recSeed: Math.random(),  // rotates which 2 recs show — random per session
     /* El 40 % de las aperturas el hero se llena con TU biblioteca, al azar, en vez de con la
        cadena de siempre (estrenos → descargados → continuar → temporada). Las series que ya
        tienes y no estás viendo ahora mismo no salían NUNCA: el hero sólo miraba lo recién
        emitido y lo de temporada.
        El dado se tira **cada vez que se entra en Mi Anime** (`tirarDadoHero`, desde el
-       `onMounted` de `AnimeLibrary`), que es lo que se pidió: de cada diez entradas, cuatro
+       `setup` de `AnimeLibrary`), que es lo que se pidió: de cada diez entradas, cuatro
        enseñan tu biblioteca.
        ⚠️ Lo que NO puede hacerse es tirarlo dentro del getter: `heroItems` se recalcula con cada
        carga de biblioteca y de airing, y el hero cambiaría de contenido delante del usuario a
@@ -133,7 +153,7 @@ export const useAnimeStore = defineStore('anime', {
 
     // discovery in detail (keyed by al_id)
     recs: {}, recsState: {},
-    franchise: {}, franchiseState: {},   // orden de estreno de la franquicia por al_id
+    franchise: {}, franchiseState: {}, franchiseLinks: {},   // metadatos compartidos por saga
     stacks: {}, stacksState: {},
     tags: {}, malUrls: {},
     fullSyn: {},               // al_id -> sinopsis completa (la de library viene recortada a 320)
@@ -147,9 +167,9 @@ export const useAnimeStore = defineStore('anime', {
     previewPos: { x: 0, y: 0 },
 
     // local scan paths
-    scan: { show: false, paths: [], folders: [], loading: false, newPath: '',
+    scan: { show: false, sequence: 0, error: '', paths: [], folders: [], loading: false, newPath: '',
             adding: false, suggesting: 0,
-            browseOpen: false, browsePath: '', browseWin: '', browseParent: null, browseItems: [] },
+            browseSequence: 0, browseOpen: false, browsePath: '', browseWin: '', browseParent: null, browseItems: [] },
 
     // anime download location (qBittorrent save path)
     dlSettings: { download_path: '', qbt_default: '' },
@@ -195,8 +215,20 @@ export const useAnimeStore = defineStore('anime', {
     exploreLoading: false,
     exploreError: '',
     exploreSort: 'score',        // score | popularity | trending
-    exploreGenre: '',
-    exploreYear: 0,              // 0 = cualquier año
+    exploreGenres: [],
+    exploreReference: null,
+    exploreShorter: false,
+    exploreExcludedGenres: [],
+    similarityLoading: false,
+    exploreTags: [],
+    exploreTagRank: 60,
+    exploreExcludedTags: [],
+    exploreStatus: '',
+    exploreGenreError: '',
+    exploreYearFrom: 0,
+    exploreYearTo: 0,
+    exploreMinScore: 0,
+    exploreEpisodeLimit: '',
     exploreFormat: '',           // '' = todos
     explorePage: 1,
     exploreHasNext: false,
@@ -204,6 +236,8 @@ export const useAnimeStore = defineStore('anime', {
 
     // search + torrents
     searchQuery: '',
+    recentAnimeSearches: [],
+    searchHistoryError: '',
     searchResults: [],
     searchCompleted: false,    // distingue el primer estado de una búsqueda terminada sin resultados
     searchError: '',           // la búsqueda falló (≠ sin resultados)
@@ -217,6 +251,9 @@ export const useAnimeStore = defineStore('anime', {
     torrentVariants: [],         // alias/sinónimos (AniList) que se buscan en Nyaa, visibles en el panel (cap 5)
     torrentAllVariants: [],      // full AniList synonym list (no cap) — used by _buildExtraQueries
     torrentCategory: '1_2',
+    torrentSearchId: 0,
+    torrentContentLoading: false,
+    torrentContentProgress: null,
     flt: { lang: 'all', hideDead: true, quality: '', group: '', ep: 'all', sort: 'relevance' },
     targetEp: null,             // target episode when navigating from detail
     epFetch: {},                 // per-episode deep-fetch state: epNum → 'loading' | 'done'
@@ -228,6 +265,7 @@ export const useAnimeStore = defineStore('anime', {
     playerMode: localStorage.getItem('anime-player-mode') || 'web', // 'web' | 'mpv' | 'native'
     player: null,                // {anime, ep, sess, loading, error} — overlay abierto si != null
     // Reproductor NATIVO embebido (libmpv en la shell Windows, vía nativeBridge).
+    nativeFullscreen: false, // Pertenece a la sesión, incluso entre episodios.
     nativePlayer: null,          // {anime, ep, pos, duration, paused, tier} — abierto si != null
     // 'off' | 'high' | 'ultra' | perfiles finales Anime4K. Los tiers antiguos
     // ('fast'/'medium'/'artcnn'/'fsrcnnx') se retiraron → migran a 'high'.
@@ -237,8 +275,7 @@ export const useAnimeStore = defineStore('anime', {
     // Tier para IMAGEN REAL (series/películas). Aparte del de anime a propósito: Anime4K está
     // entrenado en line art y sobre imagen real deja halos, así que cada dominio guarda el suyo
     // y ver anime no arrastra nunca el coste del otro (ni al revés).
-    nativeLiveTier: ['off', 'live', 'live_lite'].includes(localStorage.getItem('anime-native-live'))
-      ? localStorage.getItem('anime-native-live') : 'live',
+    nativeLiveTier: cinemaTier(localStorage.getItem('anime-native-live')),
     nativeVol: Number(localStorage.getItem('anime-native-vol') ?? 100), // 0..100
     nativeSubScale: Number(localStorage.getItem('anime-native-subscale') ?? 1), // 0.5..2
     nativeSubStyle: _loadSubStyle(),   // {font,size,bold,outline,shadow} — ver SUB_STYLE_DEFAULT
@@ -248,6 +285,8 @@ export const useAnimeStore = defineStore('anime', {
   }),
 
   getters: {
+    visibleForYou: s => recommendationsOutsideLibrary(s.forYou, s.library),
+    visibleRecs: s => alId => recommendationsOutsideLibrary(s.recs[alId] || [], s.library),
     detail: (s) => s.previewAnime || s.library.find(a => a.id === s.detailId) || null,
 
     // "Continue watching": in-progress or next-unwatched episode per recently-watched anime.
@@ -256,6 +295,7 @@ export const useAnimeStore = defineStore('anime', {
       return s.library
         .filter(a => {
           if (!a.last_watched_at) return false
+          if (useAnimeExperienceStore().isHidden(a)) return false
           const eps = (a.episodes || []).filter(e => e.num > 0 && e.ep_type !== 'special' && (e.in_local || (e.in_qbt && e.progress >= 100)))
           // Exclude anime where ALL available episodes are watched
           if (eps.length > 0 && eps.every(e => e.watched)) return false
@@ -280,7 +320,6 @@ export const useAnimeStore = defineStore('anime', {
         })
         .filter(Boolean)
         .sort((x, y) => (y.anime.last_watched_at || 0) - (x.anime.last_watched_at || 0))
-        .slice(0, 12)
     },
 
     // Rotated pool of high-scored seasonal series NOT in the library, mapped to hero items.
@@ -294,7 +333,7 @@ export const useAnimeStore = defineStore('anime', {
         .slice(0, 16)
       const n = pool.length
       if (!n) return []
-      const start = this.recSeed % n
+      const start = Math.floor(this.recSeed * n)
       return [...pool.slice(start), ...pool.slice(0, start)].map(a => {
         const enriched = this.enrichedPreviews[a.al_id] || {}
         return {
@@ -323,7 +362,7 @@ export const useAnimeStore = defineStore('anime', {
       const pool = this.library.filter(a => a.banner || a.cover_xl || a.cover)
       const n = pool.length
       if (!n) return []
-      const start = this.recSeed % n
+      const start = Math.floor(this.recSeed * n)
       return [...pool.slice(start), ...pool.slice(0, start)].slice(0, HERO_TARGET).map((a) => {
         const ep = nextUnwatchedEp(a) || (a.episodes || [])[0] || null
         const hasFile = !!(ep && (ep.in_local || (ep.in_qbt && ep.progress >= 100)))
@@ -442,7 +481,7 @@ export const useAnimeStore = defineStore('anime', {
       // expandable (expanding triggers fetchEpisodeTorrents). Capped to single-cour/season shows to
       // avoid seeding hundreds of empty groups for long-runners. When AniList knows the episode
       // count, that count is the ceiling; otherwise we seed up to the highest episode actually seen.
-      const epNums = Object.keys(map).map(Number).filter(n => n > 0)
+      const epNums = this.torrents.map(t => t.episode).filter(n => n > 0)
       // AniList episode count (0 = unknown). Raw search results carry it as a number in `episodes`;
       // library/seasonal objects get normalized so `episodes` is the episode LIST and the count
       // lives in `total_episodes`. Read both so the cap works regardless of entry path.
@@ -450,7 +489,7 @@ export const useAnimeStore = defineStore('anime', {
       const known = (typeof epField === 'number' ? epField : Number(this.torrentAnime?.total_episodes)) || 0
       let maxEp = known > 0 ? known : Math.max(0, ...epNums)
       if (this.targetEp) maxEp = Math.max(maxEp, this.targetEp)
-      if (maxEp > 0 && maxEp <= 50) {
+      if (this.flt.ep !== 'batch' && maxEp > 0 && maxEp <= 50) {
         for (let n = 1; n <= maxEp; n++) if (!map[n]) map[n] = []
       }
       const sortKey = this.flt.sort || 'relevance'
@@ -492,15 +531,10 @@ export const useAnimeStore = defineStore('anime', {
 
   actions: {
     ...animeDiscoveryActions,
-    /* Cada ENTRADA en Mi Anime vuelve a tirar el dado del hero: 4 de cada 10 veces sale tu
-       biblioteca, las otras 6 la cadena de siempre. Se llama desde `AnimeLibrary.onMounted` (la
-       vista se monta y desmonta con `v-if` al cambiar de sub-pestaña, así que «entrar» es
-       exactamente eso).
-       `recSeed` se re-tira con él para que la ventana de obras tampoco sea la misma dos veces
-       seguidas — si no, salir y entrar daría las mismas diez. */
+    // Antes del primer render, una sola vez por entrada. La semilla cubre todo el catálogo.
     tirarDadoHero() {
       this.heroBiblioteca = Math.random() < 0.4
-      this.recSeed = Math.floor(Math.random() * 100)
+      this.recSeed = Math.random()
     },
 
     init() {
@@ -531,29 +565,60 @@ export const useAnimeStore = defineStore('anime', {
         useUiStore().toast(p ? 'Carpeta de descargas guardada' : 'Usando la carpeta por defecto de qBittorrent', 'ok')
       } catch (_) { useUiStore().toast('No se pudo guardar', 'error') }
     },
-    async loadLibrary(silent = false, summary = false) {
+    async loadLibrary(silent = false, summary = false, refreshStartup = false) {
+      const mode = useUiStore().hiddenModeActive
+      const loadId = ++this._libraryLoadId
+      const current = () => loadId === this._libraryLoadId && mode === useUiStore().hiddenModeActive
+      if (!silent) void useAnimeExperienceStore().load()
       if (!silent) this.loading = true
       this.loadError = ''
       try {
+        const version = this._libraryWriteVersion
+        let query = summary ? '?summary=1' : ''
+        if (refreshStartup) query = '?startup=refresh'
+        else if (!silent && !summary && !this.library.length) query = '?startup=1'
+        const response = await api.get('/api/anime/library' + query)
+        if (!current() || version !== this._libraryWriteVersion) return
+        const cached = query === '?startup=1' && Array.isArray(response?.cached)
+        const data = cached ? response.cached : response
         const previous = this.library
-        const data = await api.get(summary ? '/api/anime/library?summary=1' : '/api/anime/library')
         const next = Array.isArray(data) ? data : []
         const needsFull = summary && summaryNeedsFullLibrary(previous, next)
-        this.library = summary ? mergeAnimeLibrarySummary(previous, next) : next
+        this.library = retainLibraryIdentity(previous, summary ? mergeAnimeLibrarySummary(previous, next) : next)
         setImageRevisions(this.library)
+        if (this.previewAnime) this._promotePreview(this.findLibraryAnime(this.previewAnime))
+        if (cached) {
+          this.loading = false
+          void this.loadLibrary(true, false, true)
+          return
+        }
         if (summary && needsFull) await this.loadLibrary(true)
         this._ensureDlPolling()   // si hay descargas en curso, refresca el progreso en vivo
       } catch (e) {
+        if (!current()) return
+        if (refreshStartup && this.library.length) {
+          useUiStore().toast('No se pudo actualizar Anime. Se conserva la última biblioteca.', 'error')
+          return
+        }
         // El toast se desvanece; la rejilla se quedaba anunciando «Aún no has añadido anime»
         // para siempre. El fallo tiene que SOBREVIVIR en el estado para que la vista lo diga.
         this.loadError = e?.message || 'No se pudo contactar con el servidor.'
         if (!silent) useUiStore().toast('No se pudo cargar tu anime', 'error')
       } finally {
-        this.loading = false
+        if (current()) this.loading = false
       }
     },
 
     persist() { localStorage.setItem('anime-sub', this.sub) },
+    openStarted() {
+      const ui = useUiStore()
+      ui.goto('anime', { push: false })
+      this._resetDetail()
+      this.closeTorrents()
+      this.sub = 'started'
+      this.persist()
+      ui.pushNav()
+    },
 
     // Hover preview bubble removed (buggy / low value); kept as a no-op so existing
     // callers (openDetail, etc.) don't need to change.
@@ -564,7 +629,7 @@ export const useAnimeStore = defineStore('anime', {
       // pósters: el scroll ya volvía bien, pero no había ninguna pista de cuál mirabas).
       marcarTarjeta(anime.id)
       // vtGo = View Transition (el póster de la card "vuela" al hero del detalle)
-      vtGo(() => {
+      return vtGo(() => {
         this.hidePreview()
         this.previewAnime = null
         this.detailId = anime.id
@@ -592,6 +657,7 @@ export const useAnimeStore = defineStore('anime', {
       vtGo(() => this._openPreview(anime))
     },
     _openPreview(anime) {
+      const local = this.findLibraryAnime(anime)
       this.hidePreview()
       this.detailId = null
       const cached = this.enrichedPreviews[anime.al_id] || {}
@@ -618,7 +684,15 @@ export const useAnimeStore = defineStore('anime', {
           }
         })
       }
+      if (local) this._promotePreview(local, false)
       useUiStore().pushNav()
+    },
+    _promotePreview(local, replace = true) {
+      if (!local || !this.previewAnime) return
+      this.detailId = local.id
+      this.previewAnime = null
+      if (replace) useUiStore().replaceNav()
+      this.loadEpMeta(local)
     },
     // Pure reset for programmatic callers (tab switches, openRec). The "Volver"
     // button uses ui.back() so forward can reopen the detail.
@@ -642,8 +716,12 @@ export const useAnimeStore = defineStore('anime', {
 
     async loadTags(anime) {
       const id = anime.al_id
+      const requests = tagRequests.get(this) || new Map()
+      tagRequests.set(this, requests)
+      if (requests.has(id)) return requests.get(id)
       if (!id || this.tags[id] !== undefined) return
       this.tags[id] = []
+      const pending = (async () => {
       try {
         const d = await api.get(`/api/anime/tags/${id}`)
         this.tags[id] = d?.tags || []
@@ -652,7 +730,10 @@ export const useAnimeStore = defineStore('anime', {
         // stacks need a mal_id (from tags response or the anime entry)
         const malId = anime.mal_id || (d?.mal_url || '').match(/anime\/(\d+)/)?.[1]
         if (malId) this.loadStacks(id, malId)
-      } catch (_) {}
+      } catch (_) { delete this.tags[id] }
+      })().finally(() => requests.delete(id))
+      requests.set(id, pending)
+      return pending
     },
 
     async loadRecs(anime) {
@@ -666,9 +747,9 @@ export const useAnimeStore = defineStore('anime', {
       } catch (_) { this.recsState[id] = 'error' }
     },
     openRec(rec) {
-      const lib = this.library.find(a => (rec.al_id && a.al_id === rec.al_id) || (rec.mal_id && a.mal_id === rec.mal_id) || (rec.title && a.title === rec.title))
-      if (lib) this.openDetail(lib)
-      else this.openTorrents(rec)   // navigates to search + opens torrents
+      this.closeStackBrowse()
+      this.closeTagBrowse()
+      this.openDiscoveryDetail(rec)
     },
 
     async loadFranchise(anime) {
@@ -676,9 +757,17 @@ export const useAnimeStore = defineStore('anime', {
       if (!id || this.franchiseState[id]) return
       this.franchiseState[id] = 'loading'
       try {
-        const d = await api.get(`/api/anime/franchise/${id}`)
+        const d = await api.get(`/api/anime/franchise/${id}?connections=1`)
         const items = (d && d.items) || []
         this.franchise[id] = items
+        this.franchiseLinks[id] = d.links || []
+        if (d.shared) {
+          for (const item of items) {
+            this.franchise[item.al_id] = items.map(entry => ({ ...entry, is_current: entry.al_id === item.al_id }))
+            this.franchiseState[item.al_id] = items.length > 1 ? 'done' : 'none'
+            this.franchiseLinks[item.al_id] = d.links || []
+          }
+        }
         // solo tiene sentido mostrarla si hay más de una entrega
         this.franchiseState[id] = items.length > 1 ? 'done' : 'none'
       } catch (_) { this.franchiseState[id] = 'error' }
@@ -687,7 +776,7 @@ export const useAnimeStore = defineStore('anime', {
       if (item.is_current) return
       const lib = this.library.find(a => a.al_id === item.al_id)
       if (lib) this.openDetail(lib)
-      else this.openTorrents({ al_id: item.al_id, title: item.title, cover: item.cover })
+      else this.openDiscoveryDetail(item)
     },
 
     async loadStacks(alId, malId) {
@@ -701,8 +790,10 @@ export const useAnimeStore = defineStore('anime', {
     },
     async browseStack(stack) {
       this.stackBrowse = stack; this.stackBrowseMeta = null; this.stackBrowseAnime = []; this.stackBrowseState = 'loading'
+      useUiStore().pushNav()
       try {
         const d = await api.get(`/api/anime/stacks/browse/${stack.id}`)
+        if (this.stackBrowse?.id !== stack.id) return
         this.stackBrowseMeta = d.stack || null
         this.stackBrowseAnime = d.items || []
         this.stackBrowseState = 'done'
@@ -718,11 +809,14 @@ export const useAnimeStore = defineStore('anime', {
       if (minRank !== null) this.tagBrowseRank = minRank
       this.tagBrowse = tagName; this.tagBrowseSource = alId
       this.tagBrowseAnime = []; this.tagBrowseState = 'loading'
+      useUiStore().pushNav()
       try {
         const qs = new URLSearchParams({ tag: tagName })
         if (alId) qs.set('al_id', alId)
         if (this.tagBrowseRank) qs.set('min_rank', this.tagBrowseRank)
-        this.tagBrowseAnime = await api.get(`/api/anime/browse_tag?${qs}`) || []
+        const result = await api.get(`/api/anime/browse_tag?${qs}`) || []
+        if (this.tagBrowse !== tagName || this.tagBrowseSource !== alId) return
+        this.tagBrowseAnime = result
         this.tagBrowseState = 'done'
       } catch (_) { this.tagBrowseState = 'error' }
     },
@@ -731,24 +825,34 @@ export const useAnimeStore = defineStore('anime', {
 
     /* ── Management ─────────────────────────────────────────────────────── */
     async openLinkTorrent() {
-      this.linkTorrent = { show: true, list: [], loading: true, subpath: '' }
-      try { this.linkTorrent.list = await api.get('/api/anime/qbt/list') || [] } catch (_) {}
-      finally { this.linkTorrent.loading = false }
+      const subpath = this.linkTorrent.show ? this.linkTorrent.subpath : ''
+      this.linkTorrent = { show: true, list: [], loading: true, subpath, saving: false, error: '' }
+      const panel = this.linkTorrent
+      try {
+        const list = await api.get('/api/anime/qbt/list')
+        if (!Array.isArray(list)) throw new Error('Respuesta inesperada de qBittorrent')
+        panel.list = list
+      } catch (e) { panel.error = e.message || 'No se pudo contactar con qBittorrent' }
+      finally { panel.loading = false }
     },
     async linkExistingTorrent(anime, t) {
+      const panel = this.linkTorrent
+      if (panel.saving) return
+      panel.saving = true
       try {
-        await api.post(`/api/anime/library/${anime.id}/link_torrent`, { info_hash: t.hash, episode: 0, torrent_title: t.name, subpath: this.linkTorrent.subpath })
-        this.linkTorrent.show = false
+        await api.post(`/api/anime/library/${anime.id}/link_torrent`, { info_hash: t.hash, episode: 0, torrent_title: t.name, subpath: panel.subpath })
+        panel.show = false
         useUiStore().toast('Torrent enlazado ✓', 'ok')
         await this.loadLibrary(true)
       } catch (_) { useUiStore().toast('No se pudo enlazar', 'error') }
+      finally { panel.saving = false }
     },
     async clearEpisodes(anime) {
       if (!await useUiStore().confirm({
         title: 'Borrar episodios', danger: true, confirmLabel: 'Liberar espacio',
         body: `¿Borrar los episodios de "${anime.title}" para liberar espacio?\n` +
-              'Se eliminan los archivos (su torrent en qBittorrent, o los vídeos de la carpeta vinculada), ' +
-              'pero la serie —portada, estado, progreso visto y miniaturas— se conserva.\n' +
+              'Se eliminan sus carpetas exclusivas y todo su contenido, incluidos subtítulos y archivos auxiliares. ' +
+              'La tarjeta, portada, estado y progreso visto se conservan. No se borran carpetas compartidas.\n' +
               'Podrás volver a descargarla desde Torrents cuando quieras.',
       })) return
       try {
@@ -758,7 +862,7 @@ export const useAnimeStore = defineStore('anime', {
         await api.post(`/api/anime/library/${anime.id}/clear_episodes`, { remove_from_qbt: true, delete_files: true })
         useUiStore().toast(`Episodios de "${anime.title}" liberados`, 'ok')
         await this.loadLibrary(true)
-      } catch (_) { useUiStore().toast('No se pudo borrar', 'error') }
+      } catch (error) { useUiStore().toast(error?.message || 'No se pudo borrar', 'error', 8000) }
     },
     // Libera episodios de varias series con una sola confirmación y una sola recarga de la
     // biblioteca. Se mantiene secuencial porque cada petición actualiza la entrada persistente.
@@ -773,7 +877,7 @@ export const useAnimeStore = defineStore('anime', {
       const n = targets.length
       if (!await ui.confirm({
         title: `¿Liberar ${n} serie${n === 1 ? '' : 's'}?`,
-        body: `Se borrarán sus episodios descargados y torrents asociados.\n` +
+        body: `Se borrarán sus carpetas exclusivas con vídeos, subtítulos y archivos auxiliares, y sus torrents asociados.\n` +
               'La serie, su portada, estado y progreso visto se conservarán para volver a descargarla.',
         confirmLabel: 'Liberar espacio',
         danger: true,
@@ -938,6 +1042,7 @@ export const useAnimeStore = defineStore('anime', {
     // películas vía Sonarr/Radarr): el vídeo se resuelve por `ep.local_path` y el progreso se
     // guarda en el almacén de ese dominio (ver `_reportNativeProgress`).
     async playNative(anime, ep, startPos = 0, opts = {}) {
+      if (this.nativePlayer) await this.closeNative(false, true)
       this.dismissAutoplay?.()
       const animePrefId = opts.progressKey ? null : (anime?.al_id || anime?.id)
       const playbackPrefs = readAnimePlaybackPrefs(animePrefId)
@@ -955,9 +1060,9 @@ export const useAnimeStore = defineStore('anime', {
         tier: ep?.a4k ? 'off' : (opts.progressKey ? this.nativeLiveTier : savedTier),
         animePrefId,
         yaHorneado: !!ep?.a4k,
-        _lastReport: 0, fullscreen: false,
+        _lastReport: 0,
         audioTracks: [], subTracks: [], aid: 1, sid: 0,
-        speed: 1, subScale: this.nativeSubScale, subSync: 0,
+        speed: 1, subScale: this.nativeSubScale, subSync: 0, subSpeed: 1,
         bright: this.nativeBright, sat: this.nativeSat,
         progressKey: opts.progressKey || null,
         onProgress: opts.onProgress || null,
@@ -974,18 +1079,26 @@ export const useAnimeStore = defineStore('anime', {
             info_hash: ep.info_hash || '', relative_path: ep.relative_path || '' }
         : { anime_id: anime.id, episode: ep.num, episode_key: animeEpisodeKey(ep), info_hash: ep.info_hash, file_index: ep.file_index, relative_path: ep.relative_path }
       const body = startPos > 0 ? { ...base, start_pos: startPos } : base
+      const opening = this.nativePlayer
       let res
       try {
         res = await api.post('/api/anime/native/resolve', body)
       } catch (e) {
+        if (this.nativePlayer !== opening) return
         useUiStore().toast(e?.message || 'No se pudo resolver el vídeo', 'error')
         this.nativePlayer = null
+        this.exitNativeFullscreen()
         return
       }
-      if (!this.nativePlayer) return // cerrado mientras cargaba
+      if (this.nativePlayer !== opening) {
+        releaseNativeUsage(res?.usage_token).catch(error => useUiStore().toast(error.message, 'error'))
+        return // cerrado o sustituido mientras cargaba
+      }
       if (!res?.win_path) {
+        releaseNativeUsage(res?.usage_token).catch(error => useUiStore().toast(error.message, 'error'))
         useUiStore().toast('No se encontró el archivo de vídeo', 'error')
         this.nativePlayer = null
+        this.exitNativeFullscreen()
         return
       }
       const resume = startPos > 0 ? startPos : (res.resume_pos || 0)
@@ -1004,6 +1117,7 @@ export const useAnimeStore = defineStore('anime', {
       const selectedTracks = resolveTrackSelection(audioTracks, subTracks, playbackPrefs, defSid)
       defSid = selectedTracks.subIndex + 1
       Object.assign(this.nativePlayer, {
+        usageToken: res.usage_token,
         pos: resume,
         duration: res.duration || this.nativePlayer.duration || 0,
         audioTracks,
@@ -1048,13 +1162,14 @@ export const useAnimeStore = defineStore('anime', {
         : null
       if (defSid === 0 && playbackPrefs.subTrack === 'off' && !externals.length)
         nativeSend('track', { sid: 'no' })
-      nativeSend('shaders', { tier: this.nativePlayer.tier })
+      if (this.nativePlayer.isLive && this.nativePlayer.tier === 'live_rtx') void requestCinemaProfile(this, 'live_rtx')
+      else nativeSend('shaders', { tier: this.nativePlayer.tier })
       // Permitir amplificar hasta 150% (mpv corta en volume-max, 100 por defecto).
       nativeSend('setprop', { name: 'volume-max', value: '150' })
       nativeSend('volume', { value: this.nativeVol })
       // Reponer estado que persiste en el motor reutilizado entre episodios.
       nativeSend('setprop', { name: 'speed', value: '1' })
-      nativeSend('setprop', { name: 'sub-delay', value: '0' })
+      this._applyNativeSubTiming()
       /* Explícito, no por defecto: `sub-scale` sólo llega a los subtítulos ASS si
        * `sub-ass-override` está en `scale`. Es el valor por defecto de mpv moderno, pero en
        * versiones anteriores era otro — y entonces el mismo deslizador de "Tamaño" movía los
@@ -1077,28 +1192,40 @@ export const useAnimeStore = defineStore('anime', {
       if (this._nativeSubbed) return
       this._nativeSubbed = true
       onNativeMessage((d) => {
+        if (d?.event === 'video_profile' && d.error && !d.request && this.nativePlayer?.isLive
+            && this.nativePlayer.tier === 'live_rtx' && !this.nativePlayer.profileChanging) {
+          this.nativePlayer.tier = this.nativeLiveTier = cinemaTier(d.tier)
+          localStorage.setItem('anime-native-live', this.nativeLiveTier)
+          useUiStore().toast(d.error, 'error', 8000)
+          return
+        }
         if (!d || d.event !== 'time' || !this.nativePlayer) return
         this.nativePlayer.loading = false   // ya hay vídeo → quitar spinner
         // Primer latido del archivo nuevo = mpv ya lo tiene cargado: AHORA sí se le pueden
         // colgar los sidecar (ver el porqué en `playNative`). Se ejecuta una sola vez.
         if (this._pendingSubs) { const addSubs = this._pendingSubs; this._pendingSubs = null; addSubs() }
+        if (Number.isFinite(this.nativePlayer.studyRestorePosition)) {
+          if (Number.isFinite(d.pos) && Math.abs(d.pos - this.nativePlayer.studyRestorePosition) < 0.5 && d.paused)
+            delete this.nativePlayer.studyRestorePosition
+          return // ignorar latidos de los seeks de estudio hasta confirmar el regreso
+        }
         this.nativePlayer.pos = d.pos ?? this.nativePlayer.pos
         this.nativePlayer.duration = d.duration || this.nativePlayer.duration
         this.nativePlayer.paused = !!d.paused
         // Reportar progreso al backend ~cada 5 s (resume/visto).
+        const ended = !this.nativePlayer.studyRepeating && !this.nativePlayer.studyConsulting
+          && d.duration > 60 && d.pos >= d.duration - 1
         const now = Date.now()
-        if (now - (this.nativePlayer._lastReport || 0) > 5000) {
+        if (!ended && !this.nativePlayer.studyRepeating && now - (this.nativePlayer._lastReport || 0) > 5000) {
           this.nativePlayer._lastReport = now
           this._reportNativeProgress(false)
         }
         // Fin de episodio REAL: marcar visto y encadenar auto-play. Exigimos duración
         // creíble (>60 s) para no disparar con una duración espuria momentánea al cargar
         // o cambiar de archivo (que marcaría visto tras un instante de reproducción).
-        if (d.duration > 60 && d.pos >= d.duration - 1) {
+        if (ended) {
           // Se lee TODO antes de cerrar: `closeNative()` pone `nativePlayer` a null.
           const { anime, ep, playlist, onProgress } = this.nativePlayer
-          this._reportNativeProgress(true)
-          this.closeNative()
           // El fin avanza desde el episodio que acaba de sonar; `nextUnwatchedEp` es para
           // continuar la biblioteca y puede devolver un hueco anterior al reproducido.
           const episodes = playlist || anime.episodes || []
@@ -1106,6 +1233,7 @@ export const useAnimeStore = defineStore('anime', {
           const nxt = nextEpisodeAfter(episodes, ep, playlist
             ? e => e.in_local
             : e => isEpisodePlayable(e, batch))
+          this.closeNative(true, !!nxt)
           if (nxt) {
             this.showAutoplay(anime, nxt, playlist
               ? { progressKey: nxt.progressKey || null, playlist, onProgress } : null)
@@ -1147,6 +1275,8 @@ export const useAnimeStore = defineStore('anime', {
 
     nativePause(v) {
       if (!this.nativePlayer) return
+      if (!v && this.nativePlayer.studyActive) useLanguageStudyStore().resumeWatching()
+      delete this.nativePlayer.studyRestorePosition // una acción nueva sustituye la espera de restauración
       this.nativePlayer.paused = v
       nativeSend('pause', { value: v })
     },
@@ -1163,7 +1293,9 @@ export const useAnimeStore = defineStore('anime', {
       pos = Math.max(0, dur ? Math.min(pos, dur - 0.5) : pos)
 
       if (!this.nativePlayer) return
+      delete this.nativePlayer.studyRestorePosition
       this.nativePlayer.pos = pos
+      if (this.nativePlayer.studyActive) useLanguageStudyStore().resumeWatching()
       nativeSend('seek', { pos })
     },
     setNativeVol(v) {
@@ -1241,6 +1373,10 @@ export const useAnimeStore = defineStore('anime', {
       localStorage.removeItem('anime-sub-style')
       this._applyNativeSubStyle()
     },
+    _applyNativeSubTiming() {
+      const player = this.nativePlayer
+      if (player) applySubtitleTiming(player, player.subTracks?.[nativeSubtitleIndex(player)]?.timing)
+    },
     setNativeSubSync(v) {
       v = Math.round(v * 10) / 10
       if (this.nativePlayer) this.nativePlayer.subSync = v
@@ -1264,9 +1400,13 @@ export const useAnimeStore = defineStore('anime', {
       nativeSend('sat', { value: v })
     },
     toggleNativeFullscreen() {
-      if (!this.nativePlayer) return
-      this.nativePlayer.fullscreen = !this.nativePlayer.fullscreen
-      nativeSend('fullscreen', { on: this.nativePlayer.fullscreen })
+      if (!this.nativePlayer && !this.nativeFullscreen) return
+      if (useUiStore().fullscreen) return useUiStore().setFullscreen(false)
+      this.nativeFullscreen = !this.nativeFullscreen
+      nativeSend('fullscreen', { on: this.nativeFullscreen })
+    },
+    exitNativeFullscreen() {
+      if (this.nativeFullscreen) this.toggleNativeFullscreen()
     },
     setNativeAudio(idx) {           // idx 0-based
       if (!this.nativePlayer) return
@@ -1279,8 +1419,9 @@ export const useAnimeStore = defineStore('anime', {
     },
     setNativeSub(idx) {             // idx 0-based; -1 = desactivar
       if (!this.nativePlayer) return
-      this.nativePlayer.sid = idx + 1   // 0 = off
-      nativeSend('track', { sid: idx < 0 ? 'no' : String(idx + 1) })
+      this.nativePlayer.sid = idx < 0 ? 0 : (this.nativePlayer.subTracks?.[idx]?.index ?? idx) + 1
+      nativeSend('track', { sid: idx < 0 ? 'no' : String(this.nativePlayer.sid) })
+      this._applyNativeSubTiming()
       const np = this.nativePlayer
       if (!np.isLive && np.animePrefId != null) {
         const identity = idx < 0 ? 'off' : trackIdentity(np.subTracks?.[idx])
@@ -1314,6 +1455,10 @@ export const useAnimeStore = defineStore('anime', {
     // Escribe en la preferencia del dominio ABIERTO: el menú del reproductor ofrece los tiers
     // de anime o los de imagen real, y cada uno persiste por su lado.
     setNative4kTier(tier) {
+      if (tier === 'live_rtx' && !this.nativePlayer?.isLive) return false
+      if (this.nativePlayer?.profileChanging) return false
+      if (this.nativePlayer?.isLive && (tier === 'live_rtx' || this.nativePlayer.tier === 'live_rtx'))
+        return requestCinemaProfile(this, tier)
       if (this.nativePlayer?.isLive) {
         this.nativeLiveTier = tier
         localStorage.setItem('anime-native-live', tier)
@@ -1328,21 +1473,24 @@ export const useAnimeStore = defineStore('anime', {
         nativeSend('shaders', { tier })
       }
     },
-    closeNative() {
-      if (!this.nativePlayer) return
+    closeNative(ended = false, switching = false) {
+      const np = this.nativePlayer
+      if (!np) return
+      const saveProgress = !np.loading && !np.studyRepeating
+      if (this.nativePlayer.studyActive) useLanguageStudyStore().close()
       // Si se cierra antes del primer latido, los sidecar pendientes no deben colgarse del
       // archivo que se abra DESPUÉS (serían los subs de otro episodio).
       this._pendingSubs = null
-      this._reportNativeProgress(false)
+      if (saveProgress) this._reportNativeProgress(ended)
       // Parcheo optimista del progreso en la biblioteca local para que "Continuar
       // viendo"/el episodio reflejen la posición AL INSTANTE, sin esperar el ida y
       // vuelta del SSE (que también llegará y confirmará). Evita el "hasta F5".
-      const np = this.nativePlayer
-      try {
+      if (saveProgress && !np.progressKey) try {
         // Localiza el objeto REAL de la biblioteca (por id o al_id — las tarjetas pueden pasar
         // una copia con distinto identificador) para que la mutación sea reactiva en TODA la app.
-        const anime = this.library.find(a => a.id === np.anime.id || a.id === np.anime.al_id
-                                          || a.al_id === np.anime.id || a.al_id === np.anime.al_id)
+        const { id, al_id } = np.anime
+        const anime = this.library.find(a => id != null && a.id === id)
+          || this.library.find(a => (al_id && (a.al_id === al_id || a.id === al_id)) || (id && a.al_id === id))
         const epKey = animeEpisodeKey(np.ep)
         const ep = anime && (anime.episodes || []).find(e => animeEpisodeKey(e) === epKey)
         if (ep) {
@@ -1365,7 +1513,9 @@ export const useAnimeStore = defineStore('anime', {
       } catch {}
       nativeSend('cursor', { hide: false })
       nativeSend('stop')
+      if (!switching) this.exitNativeFullscreen()
       this.nativePlayer = null
+      return releaseNativeUsage(np.usageToken).catch(error => useUiStore().toast(error.message, 'error'))
     },
 
     /* ── Player web embebido ────────────────────────────────────────────── */
@@ -1516,13 +1666,13 @@ export const useAnimeStore = defineStore('anime', {
           return this.loadEpMeta(anime)
         return
       }
+      const previousMeta = this.epMeta[id]
       const upgradeMAL = anime.tmdb_id && this.epMetaNeedsTmdb[id]
       if (this.epMeta[id] !== undefined && !upgradeMAL) return
       if (upgradeMAL) {
-        delete this.epMeta[id]
         delete this.epMetaNeedsTmdb[id]
       }
-      this.epMeta[id] = null  // petición en curso; no convertir aún un fallo/no-listo en vacío
+      if (!previousMeta) this.epMeta[id] = null  // mantener el contenido visible durante el refresco
       let responseReceived = false
       const request = (async () => {
         try {
@@ -1539,17 +1689,20 @@ export const useAnimeStore = defineStore('anime', {
           try {
             const t = (await api.get(`/api/anime/episode_titles/${anime.mal_id}`))?.titles || {}
             const m = {}
-            for (const [num, v] of Object.entries(t)) m[num] = { title: v.title || '', overview: '' }
+            for (const [num, v] of Object.entries(t)) m[num] = { ...previousMeta?.[num], title: v.title || previousMeta?.[num]?.title || '', overview: previousMeta?.[num]?.overview || '' }
             if (Object.keys(m).length) {
-              this.epMeta[id] = m
-              if (!anime.tmdb_id) this.epMetaNeedsTmdb[id] = true
+              this.epMeta[id] = { ...previousMeta, ...m }
+              if (!anime.tmdb_id || upgradeMAL) this.epMetaNeedsTmdb[id] = true
               return
             }
           } catch (_) { /* deja {} */ }
         }
         // Una entrada AniList recién agregada se enriquece en segundo plano. Si aún no tiene
         // tmdb_id, la respuesta vacía es transitoria: no la memorices y permite reintentar.
-        if (responseReceived && anime.tmdb_id) this.epMeta[id] = {}
+        if (previousMeta && Object.keys(previousMeta).length) {
+          this.epMeta[id] = previousMeta
+          if (upgradeMAL) this.epMetaNeedsTmdb[id] = true
+        } else if (responseReceived && anime.tmdb_id) this.epMeta[id] = {}
         else delete this.epMeta[id]
       })()
       let tracked
@@ -1571,7 +1724,6 @@ export const useAnimeStore = defineStore('anime', {
         this.autoplaySeconds--
         if (this.autoplaySeconds <= 0) {
           const a = this.autoplay
-          this.dismissAutoplay()
           if (a) this.playAutoplay(a)
         }
       }, 1000)
@@ -1579,10 +1731,12 @@ export const useAnimeStore = defineStore('anime', {
     // Punto único de arranque del autoplay (lo usan el temporizador y el botón "Ver ahora").
     playAutoplay(a) {
       if (!a) return
+      this.dismissAutoplay(true)
       if (a.opts) return this.playNative(a.anime, a.ep, a.ep.pos || 0, a.opts)
       return this.play(a.anime, a.ep)
     },
-    dismissAutoplay() {
+    dismissAutoplay(switching = false) {
+      if (this.autoplay && !switching) this.exitNativeFullscreen()
       if (autoplayTimer) { clearInterval(autoplayTimer); autoplayTimer = null }
       this.autoplay = null
     },
@@ -1600,7 +1754,7 @@ export const useAnimeStore = defineStore('anime', {
         if (ev.duration) ep.duration = ev.duration
       }
       if (ev.last_watched_at) anime.last_watched_at = ev.last_watched_at
-      anime.last_ep = Number(ev.ep_str) || anime.last_ep
+      anime.last_ep = ev.last_ep ?? (Number(ev.ep_str) || anime.last_ep)
       // MPV finished → autoplay next.
       // OJO: sólo para el mpv EXTERNO (sin overlay in-app). Con el reproductor NATIVO
       // abierto no debemos lanzar aquí el modal: el backend marca `watched` ya en los
@@ -1608,7 +1762,8 @@ export const useAnimeStore = defineStore('anime', {
       // encima del player nativo y sin poder clickearlo. El fin REAL del nativo lo
       // encadena su propio handler de 'time' (closeNative → showAutoplay), ya clickeable.
       if (ev.from_mpv && ev.watched && !this.nativePlayer && !this.autoplay) {
-        const next = nextUnwatchedEp(anime)
+        const batch = batchInfo(anime.episodes)
+        const next = nextEpisodeAfter(anime.episodes, ep, e => isEpisodePlayable(e, batch))
         if (next) this.showAutoplay(anime, next)
       }
     },
@@ -1619,6 +1774,7 @@ export const useAnimeStore = defineStore('anime', {
         animeEpisodeKey(e) === String(ev.ep_str) ||
         (!String(ev.ep_str).startsWith('s') && String(e.num) === String(ev.ep_str)))
       if (ep) {
+        if (ev.watched !== undefined) ep.watched = !!ev.watched
         ep.resume_pos = ev.position || 0
         if (ev.duration) ep.duration = ev.duration
       }
@@ -1627,7 +1783,7 @@ export const useAnimeStore = defineStore('anime', {
       if (ev.last_watched_at) anime.last_watched_at = ev.last_watched_at
       // …y CUÁL era el episodio, que es lo que ancla "Seguir viendo". Sin esto el ancla no se
       // movería hasta la siguiente recarga de la biblioteca.
-      anime.last_ep = Number(ev.ep_str) || anime.last_ep
+      anime.last_ep = ev.last_ep ?? (Number(ev.ep_str) || anime.last_ep)
     },
 
     /* ── qBittorrent ────────────────────────────────────────────────────── */
@@ -1635,42 +1791,44 @@ export const useAnimeStore = defineStore('anime', {
       return this.library.some(a => (a.episodes || []).some(e => e.in_qbt && e.progress < 100))
     },
     // Progreso de descarga EN VIVO: el backend NO emite SSE de progreso de qBittorrent, así que
-    // sondeamos /qbt/list mientras haya torrents activos y parcheamos los episodios por info_hash.
-    // Al completar un torrent recargamos la biblioteca (para reflejar in_local) y paramos el poll.
+    // Sondea /qbt/list y pide los índices de archivo solo para las selecciones activas.
+    // Al completar archivos se vuelven a consultar las series afectadas para obtener sus rutas.
     _patchDlProgress(torrents) {
-      const byHash = {}
-      for (const t of (torrents || [])) byHash[(t.hash || '').toLowerCase()] = t
-      let active = false, justDone = false
-      for (const a of this.library) {
-        for (const e of (a.episodes || [])) {
-          const h = (e.info_hash || '').toLowerCase()
-          const t = h && byHash[h]
-          if (!t) continue
-          // A selected batch episode has file-level progress. The global torrent
-          // percentage must never paint every S01E01/S02E01 alike.
-          if (e.file_index !== undefined && e.file_index !== null) {
-            if (e.in_qbt && e.progress < 100) active = true
+      const byHash = new Map(torrents.map(t => [(t.hash || '').toLowerCase(), t]))
+      const completed = new Set()
+      for (const anime of this.library) {
+        for (const ep of anime.episodes || []) {
+          const torrent = byHash.get((ep.info_hash || '').toLowerCase())
+          if (!torrent) {
+            // Si qBittorrent retira el torrent al finalizar, comprobar el disco.
+            if (ep.in_qbt && ep.info_hash && ep.progress < 100) completed.add(String(anime.id))
             continue
           }
-          if ((e.progress ?? 0) < 100 && t.progress >= 100) justDone = true
-          e.progress = t.progress; e.in_qbt = true
-          if (t.progress < 100) active = true
+          const progress = ep.file_index != null ? torrent.file_progress?.[ep.file_index] : torrent.progress
+          if (!Number.isFinite(progress)) continue
+          if ((ep.progress ?? 0) < 100 && progress >= 100) completed.add(String(anime.id))
+          else {
+            ep.progress = progress
+            if (torrent.state) ep.state = torrent.state
+            ep.in_qbt = true
+          }
         }
       }
-      return { active, justDone }
+      return completed
     },
     async _applyQbtProgress(torrents) {
       this.qbtTorrents = torrents
-      const granular = this.library.some(a => (a.episodes || []).some(e =>
-        e.file_index != null && e.in_qbt && (e.progress ?? 0) < 100))
-      if (granular) {
-        // /qbt/list sólo conoce el porcentaje del torrent; el pulso compacto consulta el
-        // progreso real de los file_index en backend y conserva las rutas ya cargadas.
-        await this.loadLibrary(true, true)
-        return
-      }
-      const { justDone } = this._patchDlProgress(torrents)
-      if (justDone) await this.loadLibrary(true, true)
+      const completed = this._patchDlProgress(torrents)
+      if (!completed.size) return
+      const mode = useUiStore().hiddenModeActive
+      try {
+        const version = this._libraryWriteVersion
+        const query = new URLSearchParams([...completed].slice(0, 64).map(id => ['id', id]))
+        const rows = await api.get(`/api/anime/library?${query}`)
+        if (version !== this._libraryWriteVersion || mode !== useUiStore().hiddenModeActive || !Array.isArray(rows)) return
+        const updates = new Map(rows.map(row => [String(row.id), row]))
+        this.library = retainLibraryIdentity(this.library, this.library.map(row => updates.get(String(row.id)) || row))
+      } catch (_) { /* Keep polling completed files until local paths can be reconciled. */ }
     },
     _ensureDlPolling() {
       if (dlPollBusy) return
@@ -1681,7 +1839,7 @@ export const useAnimeStore = defineStore('anime', {
         dlPollDelay = 0
         return
       }
-      const delay = active ? 3000 : 5000
+      const delay = active ? (this.detail?.episodes?.some(e => e.in_qbt && e.progress < 100) ? 1500 : 3000) : 5000
       if (dlPoll && dlPollDelay === delay) return
       if (dlPoll) clearTimeout(dlPoll)
       dlPollDelay = delay
@@ -1732,9 +1890,14 @@ export const useAnimeStore = defineStore('anime', {
       if (qbtRequest) return qbtRequest
       this.qbtLoading = true
       this.qbtError = ''
-      qbtRequest = api.get('/api/anime/qbt/list')
+      const hashes = new Set(this.library.flatMap(a => (a.episodes || [])
+        .filter(e => e.file_index != null && e.in_qbt && e.progress < 100 && e.info_hash)
+        .map(e => e.info_hash.toLowerCase())))
+      const files = hashes.size ? `?files=${encodeURIComponent([...hashes].slice(0, 64).join(','))}` : ''
+      qbtRequest = api.get(`/api/anime/qbt/list${files}`)
         .then(torrents => {
-          this.qbtTorrents = Array.isArray(torrents) ? torrents : []
+          if (!Array.isArray(torrents)) throw new Error('Respuesta de qBittorrent no válida')
+          this.qbtTorrents = torrents
           return this.qbtTorrents
         })
         .catch(e => {
@@ -1751,6 +1914,7 @@ export const useAnimeStore = defineStore('anime', {
     async qbtAction(action, hash, deleteFiles = false) {
       try {
         await api.post('/api/anime/qbt/action', { action, hash, delete_files: deleteFiles })
+        if (action === 'priority') useUiStore().toast('Torrent colocado primero en la cola', 'ok')
         if (action === 'delete') {
           const removed = String(hash).toLowerCase()
           this.addedHashes = this.addedHashes.filter((key) => key.toLowerCase() !== removed)
@@ -1763,30 +1927,27 @@ export const useAnimeStore = defineStore('anime', {
         // Also refresh the library so episode states (e.g. "descargando") update in the
         // series detail when a torrent is paused/deleted, not just the Downloads list.
         await this.loadLibrary(true)
-      } catch (e) { useUiStore().toast('Error: ' + (e.message || 'qBittorrent'), 'error') }
-    },
-    // Pausar/reanudar una selección sin refrescar la lista por cada torrent. Sólo se usa para
-    // acciones reversibles; el borrado de archivos conserva la confirmación individual.
-    async qbtActionBatch(action, hashes) {
-      const unique = [...new Set((hashes || []).map(String).filter(Boolean))]
-      if (!unique.length) return { total: 0, successful: 0, failed: 0 }
-      let successful = 0
-      for (const hash of unique) {
-        try {
-          await api.post('/api/anime/qbt/action', { action, hash, delete_files: false })
-          successful++
-        } catch (_) {}
+        return true
+      } catch (e) {
+        useUiStore().toast('Error: ' + (e.message || 'qBittorrent'), 'error')
+        return false
       }
-      await this.loadQbt()
-      await this.loadLibrary(true)
-      const failed = unique.length - successful
-      const ui = useUiStore()
-      if (failed) ui.toast(`${failed} torrent${failed === 1 ? '' : 's'} no se pudo actualizar`, 'error')
-      else ui.toast(`${successful} torrent${successful === 1 ? '' : 's'} actualizado${successful === 1 ? '' : 's'}`, 'ok')
-      return { total: unique.length, successful, failed }
+    },
+    async qbtActionBatch(action, hashes) {
+      const unique = [...new Set((hashes || []).filter(Boolean))]
+      const total = unique.length
+      if (!total || !['pause', 'resume'].includes(action)) return { total, successful: 0, failed: total }
+      const ok = await this.qbtAction(action, unique.join('|'))
+      if (ok) useUiStore().toast(total === 1 ? '1 torrent actualizado' : `${total} torrents actualizados`, 'ok')
+      return { total, successful: ok ? total : 0, failed: ok ? 0 : total }
     },
 
     async addToLibrary(anime) {
+      const key = anime.al_id || anime.mal_id || anime.title
+      if (this.addingAnime[key] || this.isInLibrary(anime)) return
+      this.addingAnime[key] = true
+      const isCurrent = () => this.previewAnime && this.previewAnime.id === anime.id &&
+        this.previewAnime.title === anime.title
       try {
         const d = await api.post('/api/anime/library/add', {
           al_id: anime.al_id, mal_id: anime.mal_id,
@@ -1795,12 +1956,39 @@ export const useAnimeStore = defineStore('anime', {
           total_episodes: typeof anime.episodes === 'number' ? anime.episodes : (anime.total_episodes || null),
           format: anime.format || '', track_only: true,
         })
-        if (d.ok) { useUiStore().toast(`"${anime.title}" añadido a Mi Anime`, 'ok'); await this.loadLibrary(true) }
+        if (!d.ok || !d.id) throw new Error('Alta sin confirmar')
+        if (d.entry) {
+          this._libraryWriteVersion++
+          const idx = this.library.findIndex(item => String(item.id) === String(d.id))
+          if (idx < 0) this.library.unshift({ ...anime, ...d.entry, banner: anime.banner || '' })
+        } else {
+          await this.loadLibrary(true)
+        }
+        const local = this.library.find(item => String(item.id) === String(d.id))
+        if (isCurrent()) this._promotePreview(local)
+        useUiStore().toast(`"${anime.title}" añadido a Mi Anime`, 'ok')
+        if (d.entry) void this.loadLibrary(true)
       } catch (_) { useUiStore().toast('Error al añadir a biblioteca', 'error') }
+      finally { delete this.addingAnime[key] }
     },
 
     /* ── Search + torrents ──────────────────────────────────────────────── */
-    async searchAnime() {
+    loadAnimeSearchHistory() {
+      this.recentAnimeSearches = readAnimeSearchHistory(useUiStore().hiddenModeActive)
+      this.searchHistoryError = ''
+    },
+    saveAnimeSearchHistory(entries) {
+      this.recentAnimeSearches = cleanSearchHistory(entries)
+      this.searchHistoryError = writeAnimeSearchHistory(this.recentAnimeSearches, useUiStore().hiddenModeActive)
+        ? '' : 'El historial cambió en esta sesión, pero no pudo guardarse en este equipo.'
+    },
+    rememberAnimeSearch() {
+      if (this.searchCompleted && !this.searchError && this.searchQuery.trim().length >= 2) {
+        this.saveAnimeSearchHistory([this.searchQuery.trim(), ...this.recentAnimeSearches])
+      }
+    },
+    removeAnimeSearch(query) { this.saveAnimeSearchHistory(this.recentAnimeSearches.filter(entry => entry !== query)) },
+    async searchAnime(remember = false) {
       const q = this.searchQuery.trim()
       // Al BORRAR hasta menos de 2 letras hay que limpiar, o se quedan colgados los resultados
       // de la consulta anterior bajo una caja que ya no dice eso.
@@ -1815,7 +2003,10 @@ export const useAnimeStore = defineStore('anime', {
       try {
         const d = await api.get(`/api/anime/search?q=${encodeURIComponent(q)}`)
         if (rid !== this._searchReqId) return
-        if (Array.isArray(d)) { this.searchResults = d; this.searchCompleted = true }
+        if (Array.isArray(d)) {
+          this.searchResults = d; this.searchCompleted = true
+          if (remember) this.rememberAnimeSearch()
+        }
       } catch (e) {
         if (rid !== this._searchReqId) return
         // Una búsqueda que revienta NO es una búsqueda sin resultados: decir «nada coincide»
@@ -1839,9 +2030,29 @@ export const useAnimeStore = defineStore('anime', {
       this.searchLoading = false
       this._searchTimer = setTimeout(() => this.searchAnime(), 350)
     },
-    submitSearch() { clearTimeout(this._searchTimer); this.searchAnime() },
+    submitSearch() { clearTimeout(this._searchTimer); return this.searchAnime(true) },
 
-    closeTorrents() { this.torrentAnime = null; this.batchSelector = null },
+    closeTorrents() {
+      this.torrentSearchId++
+      torrentInspection?.abort()
+      this.torrentContentLoading = false
+      this.torrentContentProgress = null
+      this.torrentAnime = null
+      this.batchSelector = null
+    },
+    setTorrentPreference(field, value) {
+      if (!Object.hasOwn(TORRENT_PREF_DEFAULTS, field)) return
+      this.flt[field] = value
+      if (!writeTorrentPrefs(this.torrentAnime, this.flt, useUiStore().hiddenModeActive)) {
+        useUiStore().toast('El filtro se aplicó, pero no se pudo guardar para esta serie', 'error')
+      }
+    },
+    resetTorrentPreferences() {
+      Object.assign(this.flt, TORRENT_PREF_DEFAULTS)
+      if (!writeTorrentPrefs(this.torrentAnime, this.flt, useUiStore().hiddenModeActive)) {
+        useUiStore().toast('Los filtros se restablecieron, pero no se pudo guardar el cambio', 'error')
+      }
+    },
     closeBatchSelector() { this.batchSelector = null },
     async _ensureAnimeLibrary(anime) {
       const current = this.library.find(a =>
@@ -1865,31 +2076,33 @@ export const useAnimeStore = defineStore('anime', {
       if (this.batchSelector) return
       const anime = this.torrentAnime
       this.batchSelector = { torrent, animeId: '', hash: (torrent.info_hash || '').toLowerCase(), status: 'adding', files: [], error: '' }
-      let selectorHash = this.batchSelector.hash
+      // Dos temporadas pueden abrir el mismo hash. Cada apertura tiene su propia selección.
+      const pendingSelector = this.batchSelector
       try {
         const entry = await this._ensureAnimeLibrary(anime)
+        if (this.batchSelector !== pendingSelector) return
         if (!entry?.id) throw new Error('No se pudo identificar la ficha del anime')
         this.batchSelector.animeId = entry.id
         const added = await api.post('/api/anime/batch/add', {
           magnet: torrent.magnet || '', torrent_url: torrent.torrent_url || '',
           info_hash: torrent.info_hash || '', anime_id: entry.id,
         })
+        if (this.batchSelector !== pendingSelector) return
         if (added.hash) this.batchSelector.hash = added.hash
         if (!this.batchSelector.hash) throw new Error('Nyaa no devolvió el hash del torrent')
-        selectorHash = this.batchSelector.hash
         this.batchSelector.status = 'waiting_metadata'
         const batchHash = this.batchSelector.hash
         for (let attempt = 0; attempt < 30; attempt++) {
-          if (this.batchSelector?.hash !== batchHash) return
+          if (this.batchSelector !== pendingSelector) return
           let files
           try {
-            files = await api.get(`/api/anime/batch/files?hash=${encodeURIComponent(batchHash)}`)
+            files = await api.get(`/api/anime/batch/files?hash=${encodeURIComponent(batchHash)}&anime_id=${encodeURIComponent(this.batchSelector.animeId)}`)
           } catch (e) {
             if (e?.status !== 404) throw e
             files = { metadata_pending: true, files: [] }
           }
           if (!files.metadata_pending && files.files?.length) {
-            if (this.batchSelector?.hash !== batchHash) return
+            if (this.batchSelector !== pendingSelector) return
             this.batchSelector = { ...this.batchSelector, status: 'ready', files: files.files, groups: files.groups || [], error: '' }
             return
           }
@@ -1897,26 +2110,32 @@ export const useAnimeStore = defineStore('anime', {
         }
         throw new Error('qBittorrent aún no ha entregado la metadata del torrent')
       } catch (e) {
-        if (this.batchSelector?.hash !== selectorHash) return
+        if (this.batchSelector !== pendingSelector) return
         this.batchSelector = { ...this.batchSelector, status: 'error', error: e?.message || 'No se pudo leer el batch' }
       }
     },
-    async applyBatchSelection(fileIds) {
+    async applyBatchSelection(fileIds, matches = null) {
       const selector = this.batchSelector
       if (!selector || selector.status !== 'ready') return
       const ui = useUiStore()
       this.batchSelector = { ...selector, status: 'applying', error: '' }
+      const applying = this.batchSelector
       try {
+        const confirmed = await confirmDownloadSpace(ui, { hash: selector.hash, selected_file_ids: fileIds })
+        if (this.batchSelector !== applying) return
+        if (!confirmed) { this.batchSelector = selector; return }
         await api.post('/api/anime/batch/apply', {
           hash: selector.hash, anime_id: selector.animeId, selected_file_ids: fileIds,
+          ...(matches ? { matches } : {}),
         })
         const key = selector.torrent.info_hash || selector.torrent.torrent_url
         if (key && !this.addedHashes.includes(key)) this.addedHashes.push(key)
         ui.toast('Batch configurado ✓', 'ok')
-        this.batchSelector = null
+        if (this.batchSelector === applying) this.batchSelector = null
         await this.loadLibrary(true)
       } catch (e) {
-        this.batchSelector = { ...selector, status: 'error', error: e?.message || 'No se pudieron aplicar las prioridades' }
+        if (this.batchSelector !== applying) { ui.toast(e?.message || 'No se pudo actualizar el lote', 'error'); return }
+        this.batchSelector = { ...selector, status: 'ready', error: e?.message || 'No se pudieron aplicar las prioridades' }
       }
     },
 
@@ -1924,12 +2143,14 @@ export const useAnimeStore = defineStore('anime', {
     // group releases that the user's selected category (1_2 = English-translated) would miss.
     async _nyaaMultiFetch(queries, extraQueries = []) {
       const cat = this.torrentCategory
+      const seasonal = new Set(seasonQueries(this.torrentVariants))
       const allFetches = [
         ...queries.map(q => ({ q, cat })),
-        ...extraQueries.map(q => ({ q, cat: '1_0' })),
+        ...extraQueries.map(q => ({ q, cat: '1_0', batchesOnly: q.endsWith(' multi') || seasonal.has(q) })),
       ]
-      const lists = await Promise.all(allFetches.map(({ q, cat: c }) =>
-        api.get(`/api/anime/torrents?${new URLSearchParams({ q, category: c })}`).catch(() => [])))
+      const lists = await Promise.all(allFetches.map(({ q, cat: c, batchesOnly }) =>
+        api.get(`/api/anime/torrents?${new URLSearchParams({ q, category: c })}`)
+          .then(list => batchesOnly ? list.filter(t => t.episode <= 0) : list).catch(() => [])))
       const seen = new Set(); const merged = []
       for (const list of lists) for (const t of (list || [])) {
         const key = t.info_hash || t.title
@@ -1986,11 +2207,17 @@ export const useAnimeStore = defineStore('anime', {
       const { fullTitle, baseTitle, sub, synonyms } = this._titleParts()
 
       const extra = new Set()
+      for (const query of seasonQueries(this.torrentVariants)) extra.add(query)
       extra.add(fullTitle + ' batch')
       if (baseTitle) extra.add(baseTitle + ' batch')
       if (sub) extra.add(sub + ' batch')
       if (baseTitle) extra.add(`${baseTitle} - 01`)
       for (const syn of synonyms) extra.add(syn)
+      // Short seasonal aliases locate older franchise bundles without mixing single episodes from other seasons.
+      for (const alias of this.torrentVariants) {
+        const base = this._stripSeasonSuffix(alias)
+        if (base !== alias && base.length >= 3 && /[a-z]/i.test(base)) extra.add(`${base} multi`)
+      }
 
       const varLower = new Set(this.torrentVariants.map(v => v.toLowerCase().replace(/\s+/g, ' ')))
       return [...extra].filter(q => !varLower.has(q.toLowerCase().replace(/\s+/g, ' ')))
@@ -2018,24 +2245,55 @@ export const useAnimeStore = defineStore('anime', {
       if (!epNum || epNum <= 0) return
       if (this.epFetch[epNum]) return            // already loading or done
       if (!this.torrentVariants.length) return
+      const searchId = this.torrentSearchId
       this.epFetch = { ...this.epFetch, [epNum]: 'loading' }
       try {
         const queries = this._episodeQueries(epNum)
         const lists = await Promise.all(queries.map(q =>
           api.get(`/api/anime/torrents?${new URLSearchParams({ q, category: '1_0' })}`).catch(() => [])))
+        if (searchId !== this.torrentSearchId) return
         const seen = new Set(this.torrents.map(t => t.info_hash || t.title))
         const additions = []
         for (const list of lists) for (const t of (list || [])) {
           const key = t.info_hash || t.title
           if (!seen.has(key)) { seen.add(key); additions.push(t) }
         }
-        if (additions.length) this.torrents = [...this.torrents, ...additions]
+        if (additions.length) {
+          this.torrents = [...this.torrents, ...additions]
+          void this._inspectTorrentContent()
+        }
       } catch (_) {
       } finally {
-        this.epFetch = { ...this.epFetch, [epNum]: 'done' }
+        if (searchId === this.torrentSearchId) this.epFetch = { ...this.epFetch, [epNum]: 'done' }
+      }
+    },
+    async _inspectTorrentContent() {
+      torrentInspection?.abort()
+      const controller = new AbortController()
+      torrentInspection = controller
+      const searchId = this.torrentSearchId
+      this.torrentContentLoading = true
+      this.torrentContentProgress = null
+      try {
+        await inspectTorrentContent(this.torrents, {
+          get: api.get, signal: controller.signal,
+          progress: state => {
+            if (searchId === this.torrentSearchId && !controller.signal.aborted) this.torrentContentProgress = state
+          },
+          update: (row, patch) => {
+            if (searchId !== this.torrentSearchId) return
+            this.torrents = this.torrents.map(t => t.info_hash === row.info_hash ? { ...t, ...patch } : t)
+          },
+        })
+      } finally {
+        if (torrentInspection === controller) this.torrentContentLoading = false
       }
     },
     async openTorrents(anime, targetEpisode = null) {
+      const searchId = ++this.torrentSearchId
+      torrentInspection?.abort()
+      this.torrentContentLoading = false
+      this.torrentContentProgress = null
       this.hidePreview()
       // Drill into the torrent panel under the 'search' sub-tab. A history entry is
       // pushed so back returns to where we came from (the panel is transient — any
@@ -2043,22 +2301,30 @@ export const useAnimeStore = defineStore('anime', {
       this.detailId = null
       this.sub = 'search'
       this.torrentAnime = anime
-      useUiStore().pushNav()
       this.torrents = []
       // ep:'all' even with a target — the targetEp group filter keeps the episode + batches.
-      this.flt = { lang: 'all', hideDead: true, quality: '', group: '', ep: 'all', sort: 'relevance' }
+      this.flt = { ...readTorrentPrefs(anime, useUiStore().hiddenModeActive), hideDead: true, ep: 'all', sort: 'relevance' }
       const fmt = anime.format || ''
       this.targetEp = (fmt === 'MOVIE' || fmt === 'MUSIC') ? null : (targetEpisode && targetEpisode > 0 ? targetEpisode : null)
+      this.torrentQuery = anime.title_romaji || anime.title || ''
+      this.torrentVariants = []; this.torrentAllVariants = []; this.epFetch = {}
+      useUiStore().pushNav()
       const allVariants = await this._resolveTorrentVariants(anime)
+      if (searchId !== this.torrentSearchId) return
       this.torrentAllVariants = allVariants
       const variants = allVariants.slice(0, 5)  // first 5 for main search + alias display
       this.torrentVariants = variants
       this.torrentQuery = variants[0] || ''
       this.torrentsLoading = true
       this.epFetch = {}
-      try { this.torrents = await this._nyaaMultiFetch(variants, this._buildExtraQueries()) }
+      try {
+        const torrents = await this._nyaaMultiFetch(variants, this._buildExtraQueries())
+        if (searchId !== this.torrentSearchId) return
+        this.torrents = torrents
+        void this._inspectTorrentContent()
+      }
       catch (_) { useUiStore().toast('Error buscando en Nyaa', 'error') }
-      finally { this.torrentsLoading = false }
+      finally { if (searchId === this.torrentSearchId) this.torrentsLoading = false }
       // When opened on a specific episode, deep-fetch it immediately so its group is complete.
       if (this.targetEp) this.fetchEpisodeTorrents(this.targetEp)
     },
@@ -2090,17 +2356,23 @@ export const useAnimeStore = defineStore('anime', {
     async searchTorrents() {
       const q = this.torrentQuery.trim()
       if (!q) return
+      const searchId = ++this.torrentSearchId
+      torrentInspection?.abort()
+      this.torrentContentProgress = null
       const custom = q !== (this.torrentVariants[0] || '').trim()
       this.torrentsLoading = true; this.torrents = []; this.epFetch = {}
       try {
         // Custom query: search literally without extras (user is explicitly filtering)
         // Default query: re-run all variants plus supplementary batch/episode queries
-        this.torrents = custom
+        const torrents = custom
           ? (await api.get(`/api/anime/torrents?${new URLSearchParams({ q, category: this.torrentCategory })}`) || [])
           : await this._nyaaMultiFetch(this.torrentVariants.length ? this.torrentVariants : [q], this._buildExtraQueries())
+        if (searchId !== this.torrentSearchId) return
+        this.torrents = torrents
+        void this._inspectTorrentContent()
       }
       catch (_) { useUiStore().toast('Error buscando en Nyaa', 'error') }
-      finally { this.torrentsLoading = false }
+      finally { if (searchId === this.torrentSearchId) this.torrentsLoading = false }
       if (!custom && this.targetEp) this.fetchEpisodeTorrents(this.targetEp)
     },
 
@@ -2115,21 +2387,23 @@ export const useAnimeStore = defineStore('anime', {
       return !!(lib?.episodes || []).find(e => e.info_hash === key && e.in_qbt)
     },
     async addToQbt(torrent) {
-      if (torrent.episode === 0) return this.openBatchSelector(torrent)
+      if (torrent.episode <= 0) return this.openBatchSelector(torrent)
       const ui = useUiStore()
       if (!this.qbt.connected) { ui.toast('qBittorrent no conectado — ve a Descargas para configurarlo', 'error'); return }
       const key = torrent.info_hash || torrent.torrent_url
       if (this.addingHashes.includes(key)) return
       this.addingHashes.push(key)
+      const anime = this.torrentAnime
       try {
+        if (!await confirmDownloadSpace(ui, { anime_title: anime?.title || '', required_bytes: torrent.size_bytes > 0 ? torrent.size_bytes : null })) return
         const d = await api.post('/api/anime/qbt/add', {
           magnet: torrent.magnet || '', torrent_url: torrent.torrent_url,
-          anime_title: this.torrentAnime?.title || '',
+          anime_title: anime?.title || '',
         })
         if (d.ok) {
           ui.toast('Torrent agregado ✓', 'ok')
           this.addedHashes.push(key)
-          const a = this.torrentAnime
+          const a = anime
           if (a) {
             api.post('/api/anime/library/add', {
               al_id: a.al_id, mal_id: a.mal_id, title: a.title, title_romaji: a.title_romaji || '',
@@ -2152,11 +2426,13 @@ export const useAnimeStore = defineStore('anime', {
     /* `opts.onPick(choice)` convierte el modal en un SELECTOR: en vez de lanzar la traducción al
      * instante, devuelve la fuente elegida a quien lo abrió (lo usa el lote para dejar que elijas
      * fuente episodio a episodio). Sin `onPick` se comporta como siempre. */
+    ...animeSubtitleActions,
     async translateSubs(anime, ep, opts = {}) {
       const ui = useUiStore()
       const key = this.subKey(anime, ep)
       this.subFetching = key
-      const loadId = ui.toast('Buscando subtítulos en español…', 'loading', 0)
+      const soloIA = opts.policy === 'solo_ia'
+      const loadId = ui.toast(soloIA ? 'Leyendo pistas incrustadas…' : 'Buscando subtítulos en español…', 'loading', 0)
       const p = new URLSearchParams({
         info_hash: ep.info_hash || '', episode: ep.num, episode_key: animeEpisodeKey(ep), relative_path: ep.relative_path || '', anime_id: anime.id || '',
         ep_type: ep.ep_type || 'episode', ...(ep.local_path ? { local_path: ep.local_path } : {}),
@@ -2164,15 +2440,17 @@ export const useAnimeStore = defineStore('anime', {
       // Series/películas occidentales no están en la biblioteca de anime: mandan su propia
       // identidad. `season` importa de verdad — sin ella OpenSubtitles asume S01 y devuelve
       // el subtítulo de otro episodio (ver comentario en subtitle.py).
+      if (soloIA) p.set('policy', 'solo_ia')
       if (ep.season) p.set('season', ep.season)
       for (const t of ep.titles || []) p.append('titles', t)
       try {
         const d = await api.get(`/api/subtitle/tracks?${p}`)
         const tracks = d.tracks || [], ext = d.external_tracks || [], spa = d.spanish_tracks || []
         const embedded = d.embedded_spanish || []
-        if (spa.length || tracks.length || ext.length || embedded.length) {
-          this.subTrackModal = { anime, ep, tracks, externalTracks: ext, spanishTracks: spa,
+        if (soloIA || spa.length || tracks.length || ext.length || embedded.length || d.managed_subtitle) {
+          this.subTrackModal = { anime, ep, policy: opts.policy, tracks, externalTracks: ext, spanishTracks: spa,
                                  embeddedSpanish: embedded, missingKeys: d.sources_missing_key || [],
+                                 managedSubtitle: !!d.managed_subtitle, translation: d.translation,
                                  sourcesReport: d.sources_report || [],
                                  onPick: opts.onPick || null }
           // El español que YA viene dentro del archivo manda sobre lo que se pueda descargar:
@@ -2203,6 +2481,7 @@ export const useAnimeStore = defineStore('anime', {
         })
         if (d.error) { this.subTasks[key] = { status: 'error', progress: 0, message: d.error }; ui.toast(d.error, 'error'); return }
         this.subTasks[key] = { status: 'done', progress: 100, message: '¡Completado!' }
+        await this.refreshNativeSubtitles(key)
         ui.toast(`✓ Subtítulos ESP añadidos: ${d.file || ''}`, 'ok')
       } catch (_) { this.subTasks[key] = { status: 'error', progress: 0, message: 'Error' }; ui.toast('Error al inyectar', 'error') }
     },
@@ -2246,19 +2525,27 @@ export const useAnimeStore = defineStore('anime', {
 
     _subPoll(key, taskId) {
       if (subPollers[key]) clearInterval(subPollers[key])
-      subPollers[key] = setInterval(async () => {
+      let busy = false
+      const timer = subPollers[key] = setInterval(async () => {
+        if (busy) return
+        busy = true
         try {
           const d = await api.get(`/api/subtitle/status/${taskId}`)
+          if (subPollers[key] !== timer) return
           this.subTasks[key] = { ...d, task_id: taskId }
           if (['done', 'error', 'cancelled'].includes(d.status)) {
             clearInterval(subPollers[key]); delete subPollers[key]
-            if (d.status === 'done') useUiStore().toast(`✓ Subtítulos ESP: ${(d.output || '').split('/').pop() || ''}`, 'ok')
+            if (d.status === 'done') {
+              this.refreshNativeSubtitles(key)
+              useUiStore().toast(`✓ Subtítulos ESP: ${(d.output || '').split('/').pop() || ''}`, 'ok')
+            }
             else if (d.status === 'error') useUiStore().toast(`Error: ${d.message}`, 'error')
           }
         } catch (_) {
+          if (subPollers[key] !== timer) return
           clearInterval(subPollers[key]); delete subPollers[key]
           this.subTasks[key] = { status: 'cancelled', message: 'Tarea perdida', task_id: taskId }
-        }
+        } finally { busy = false }
       }, 1500)
     },
 
@@ -2273,6 +2560,7 @@ export const useAnimeStore = defineStore('anime', {
           ...(ep.local_path ? { local_path: ep.local_path } : {}), force: true,
         })
         this.subTasks[key] = { status: 'done', progress: 100, message: 'Re-inyectado ✓' }
+        await this.refreshNativeSubtitles(key)
         ui.toast('Subtítulo español re-inyectado ✓', 'ok')
       } catch (e) { this.subTasks[key] = { status: 'error', progress: 0, message: e.body || 'Error' }; ui.toast('Error al re-inyectar', 'error') }
     },
@@ -2286,7 +2574,7 @@ export const useAnimeStore = defineStore('anime', {
     },
 
     /* ── Local scan paths ───────────────────────────────────────────────── */
-    async attachLocalFolder(anime, path) {
+    async attachLocalFolder(anime, path, review = null) {
       const folder = (path || '').trim()
       const ui = useUiStore()
       if (!folder) return false
@@ -2294,9 +2582,14 @@ export const useAnimeStore = defineStore('anime', {
         ui.toast('Esta serie no tiene un ID de AniList', 'error')
         return false
       }
+      if (!review) {
+        await useAnimeImportReviewStore().open(folder, anime, (payload, target) => this.attachLocalFolder(target, folder, payload))
+        return true
+      }
       try {
         await api.post('/api/anime/scan/match', {
           folder, anilist_id: anime.al_id, title: anime.title || '', cover: anime.cover || '',
+          review,
         })
         await this.loadLibrary(true)
         ui.toast(`Carpeta añadida a "${anime.title}"`, 'ok')
@@ -2311,17 +2604,24 @@ export const useAnimeStore = defineStore('anime', {
       await this.loadScanFolders()
     },
     async loadScanFolders() {
+      const mine = ++this.scan.sequence
+      this.scan.error = ''
       this.scan.loading = true
       try {
-        this.scan.paths = await api.get('/api/anime/scanpaths') || []
+        const paths = await api.get('/api/anime/scanpaths')
+        if (mine !== this.scan.sequence) return
+        this.scan.paths = paths
         // `_q`/`_results`/`_searching` son de la búsqueda manual, uno por fila.
-        this.scan.folders = (await api.get('/api/anime/scan/folders') || [])
-          .map(f => ({ ...f, _q: '', _results: [], _searching: false, _sugLoading: false }))
-      } catch (_) { this.scan.folders = [] }
+        const folders = await api.get('/api/anime/scan/folders')
+        if (mine !== this.scan.sequence) return
+        this.scan.folders = folders.map(f => ({ ...f, _q: '', _results: [], _searching: false, _sugLoading: false }))
+      } catch (e) {
+        if (mine === this.scan.sequence) this.scan.error = e.message || 'Error al consultar carpetas'
+      }
       // Las carpetas se PINTAN ya. Las sugerencias son una llamada a AniList por carpeta y antes
       // iban en serie DENTRO del `loading`: con 56 sin enlazar, el modal se quedaba en blanco
       // medio minuto por un adorno. Ahora caen de fondo, cada fila con su propia rueda.
-      finally { this.scan.loading = false }
+      finally { if (mine === this.scan.sequence) this.scan.loading = false }
     },
     /* Sugerencia de UNA fila, pedida cuando esa fila entra en pantalla.
      *
@@ -2348,11 +2648,12 @@ export const useAnimeStore = defineStore('anime', {
       }
     },
     async addScanPath(path) {
-      const p = (path || this.scan.newPath || '').trim(); if (!p) return
+      const p = (path || this.scan.newPath || '').trim(); if (!p || this.scan.adding) return
       const ui = useUiStore()
       this.scan.adding = true
       try {
         await api.post('/api/anime/scanpaths', { path: p })
+        this.closeBrowser()
         this.scan.newPath = ''
         ui.toast('Ruta añadida, buscando carpetas…', 'ok')
         await this.loadScanFolders()
@@ -2363,14 +2664,19 @@ export const useAnimeStore = defineStore('anime', {
       finally { this.scan.adding = false }
     },
     async removeScanPath(path) {
-      try { await api.del('/api/anime/scanpaths', { body: { path } }); await this.loadScanFolders() } catch (_) {}
+      try { await api.del('/api/anime/scanpaths', { body: { path } }); await this.loadScanFolders() }
+      catch (e) { useUiStore().toast(e.message || 'No se pudo quitar la ruta', 'error') }
     },
     // La fila se pone en verde AL INSTANTE y el resto se hace por detrás. Antes se esperaba a
     // recargar la biblioteca Y volver a escanear las carpetas: segundos mirando una fila que
     // seguía diciendo "Sin coincidencia" cuando ya estaba enlazada. Si el servidor falla, la fila
     // se deshace sola y se avisa — que es la única razón para no ser optimista.
-    async matchFolder(folder, sug) {
+    async matchFolder(folder, sug, review = null) {
       if (!sug) return
+      if (!review) {
+        await useAnimeImportReviewStore().open(folder.folder, { ...sug, al_id: sug.id }, (payload, target) => this.matchFolder(folder, { ...target, id: target.al_id || target.id }, payload))
+        return
+      }
       const antes = { id: folder.mapped_id, title: folder.matched_title, cover: folder.matched_cover }
       folder.mapped_id = String(sug.id)
       folder.matched_title = sug.title
@@ -2378,12 +2684,14 @@ export const useAnimeStore = defineStore('anime', {
       folder._results = []; folder._q = ''; folder._justMatched = true
       setTimeout(() => { folder._justMatched = false }, 1200)
       try {
-        await api.post('/api/anime/scan/match', { folder: folder.folder, anilist_id: sug.id, title: sug.title, cover: sug.cover })
+        await api.post('/api/anime/scan/match', { folder: folder.folder, anilist_id: sug.id, title: sug.title, cover: sug.cover, review })
         useUiStore().toast(`"${sug.title}" enlazado`, 'ok')
         this.loadLibrary(true)                   // por detrás: la fila ya está bien
+        return true
       } catch (e) {
         folder.mapped_id = antes.id; folder.matched_title = antes.title; folder.matched_cover = antes.cover
         useUiStore().toast(e?.message || 'No se pudo enlazar', 'error')
+        return false
       }
     },
     // Buscar la serie a mano cuando la sugerencia falla o no hay ninguna. Estaba en la app vieja
@@ -2417,12 +2725,15 @@ export const useAnimeStore = defineStore('anime', {
         useUiStore().toast(e?.message || 'No se pudo desenlazar', 'error')
       }
     },
+    closeBrowser() { this.scan.browseSequence++; this.scan.browseOpen = false },
     async browse(path = '') {
+      const mine = ++this.scan.browseSequence
       try {
         const d = await api.get(`/api/anime/browse?path=${encodeURIComponent(path)}`)
+        if (mine !== this.scan.browseSequence) return
         this.scan.browseOpen = true
         this.scan.browsePath = d.path; this.scan.browseWin = d.win_path; this.scan.browseParent = d.parent; this.scan.browseItems = d.items || []
-      } catch (_) { useUiStore().toast('No se pudo explorar', 'error') }
+      } catch (_) { if (mine === this.scan.browseSequence) useUiStore().toast('No se pudo explorar', 'error') }
     },
 
     /* ── History ────────────────────────────────────────────────────────── */
@@ -2435,6 +2746,15 @@ export const useAnimeStore = defineStore('anime', {
     async clearHistory() {
       try { await api.post('/api/anime/history/clear', {}); this.history = [] }
       catch (_) { useUiStore().toast('No se pudo limpiar el historial', 'error') }
+    },
+    async removeHistoryEntry(item) {
+      try {
+        await api.post('/api/anime/history/remove', {
+          anime_id: item.anime_id, episode: item.episode, watched_at: item.watched_at,
+        })
+        this.history = this.history.filter(h => !(String(h.anime_id) === String(item.anime_id)
+          && String(h.episode) === String(item.episode) && h.watched_at === item.watched_at))
+      } catch (e) { useUiStore().toast(e.message || 'No se pudo quitar el registro', 'error') }
     },
   },
 })

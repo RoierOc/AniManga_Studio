@@ -7,15 +7,20 @@ import { useAnimeStore } from '@/stores/anime'
 import { useSettingsStore } from '@/stores/settings'
 import { formatBytes } from '@/lib/format'
 import Icon from '@/components/ui/Icon.vue'
+import StorageCleanup from '@/components/settings/StorageCleanup.vue'
 import SubStyleCard from '@/components/anime/SubStyleCard.vue'
+import UpscaleModelPicker from '@/components/manga/UpscaleModelPicker.vue'
 import MangaRootsCard from '@/components/settings/MangaRootsCard.vue'
 import HealthCard from '@/components/settings/HealthCard.vue'
+import TranslationSettingsCard from '@/components/settings/TranslationSettingsCard.vue'
 import NovelSourcesCard from '@/components/settings/NovelSourcesCard.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import FolderPicker from '@/components/ui/FolderPicker.vue'
 import Select from '@/components/ui/Select.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
-import { filterSettingsSections } from '@/lib/settingsSearch'
+import AnimeRelocationModal from '@/components/anime/AnimeRelocationModal.vue'
+import ErrorState from '@/components/ui/ErrorState.vue'
+import { filterSettingsSections, normalizeSettingsSearch } from '@/lib/settingsSearch'
 import { isNative } from '@/lib/nativeBridge'
 import { readTaskNotificationsEnabled, setTaskNotificationsEnabled } from '@/lib/taskNotifications'
 
@@ -33,7 +38,7 @@ function saveTaskNotifications(enabled) {
 // Settings categories (left rail). Persisted so you land where you left off.
 const TABS = [
   { id: 'general', label: 'General', icon: 'spark', description: 'Escalado 4K, avisos y biblioteca oculta', keywords: ['modelo', 'modo eco', 'código secreto', 'manga', 'notificaciones', 'trabajos'] },
-  { id: 'anime', label: 'Anime', icon: 'film', description: 'Descargas, qBittorrent y subtítulos', keywords: ['carpeta', 'ruta', 'episodios', 'servidor'] },
+  { id: 'anime', label: 'Anime', icon: 'film', description: 'Descargas, qBittorrent y subtítulos', keywords: ['carpeta', 'ruta', 'episodios', 'servidor', 'traducción', 'luna', 'cohere', 'prompt', 'ollama', 'chatgpt'] },
   { id: 'conexiones', label: 'Conexiones', icon: 'globe', description: 'Claves API e importación de .env', keywords: ['servicios', 'api', 'token', 'credenciales'] },
   { id: 'salud', label: 'Salud', icon: 'check', description: 'Servicios, fuentes e integridad de torrents', keywords: ['diagnóstico', 'verificar', 'errores'] },
   { id: 'novelas', label: 'Novelas', icon: 'book', description: 'Fuentes e idiomas', keywords: ['capítulos', 'literatura', 'web'] },
@@ -128,19 +133,37 @@ async function toggleHidden() {
 // ── Almacenamiento ──────────────────────────────────────────────────────────
 const storage = ref(null)
 const storageLoading = ref(false)
-const storageBusy = ref('')
+const storageError = ref('')
 const stgFilter = ref('all')   // 'all' | 'manga' | 'anime'
+const stgDisk = ref('all')
+const stgQuery = ref('')
+const visited = ref(new Set())
+const stgMove = ref(null)
+const stgDisks = computed(() => [...new Map((storage.value?.series || []).flatMap(s => (s.locations || []).map(l => [l.drive.id, l.drive]))).values()])
+function moveStorageSeries(series) {
+  stgMove.value = { anime: { id: series.anime_id, title: series.name }, sources: stgDisk.value === 'all' ? [] :
+    series.locations.filter(l => l.drive.id === stgDisk.value && l.available).map(l => l.path) }
+}
+watch(() => Object.entries(manga.animeMoves || {}).filter(([, job]) => ['done', 'cleanup_pending'].includes(job.state)).map(([id, job]) => `${id}:${job.state}`).join('|'),
+  (current, previous) => { if (visited.value.has('almacenamiento') && current.split('|').some(key => key && !(previous || '').split('|').includes(key))) loadStorage() })
 async function loadStorage() {
   storageLoading.value = true
-  try { storage.value = await api.get('/api/storage/summary') }
-  catch (_) { storage.value = null }
+  try {
+    storage.value = await api.get('/api/storage/summary')
+    if (!stgDisks.value.some(d => d.id === stgDisk.value)) stgDisk.value = 'all'
+    storageError.value = ''
+  } catch (e) {
+    storageError.value = e?.message || 'No se pudo obtener el resumen.'
+  }
   finally { storageLoading.value = false }
 }
 // Series filtradas por tipo + subtotales por sección, para ver junto o por separado.
 const stgSeries = computed(() => {
   const list = storage.value?.series || []
   const f = stgFilter.value
-  return f === 'all' ? list : list.filter((s) => (s.kind || 'manga') === f)
+  const query = normalizeSettingsSearch(stgQuery.value)
+  return list.filter(s => (!query || normalizeSettingsSearch(s.name).includes(query)) && (f === 'all' || (s.kind || 'manga') === f) &&
+    (stgDisk.value === 'all' || (s.locations || []).some(l => l.drive.id === stgDisk.value)))
 })
 const stgCounts = computed(() => {
   const list = storage.value?.series || []
@@ -149,45 +172,36 @@ const stgCounts = computed(() => {
     anime: list.filter((s) => s.kind === 'anime').length,
   }
 })
-async function purgeStreamCache() {
-  storageBusy.value = 'stream_cache'
-  try {
-    const res = await api.post('/api/storage/purge', { target: 'stream_cache' })
-    ui.toast(`Liberado ${formatBytes(res.freed || 0)}`, 'ok')
-    await loadStorage()
-  } catch (_) { ui.toast('No se pudo liberar espacio', 'error') }
-  finally { storageBusy.value = '' }
-}
-async function purgeStorageCache(target, label) {
-  const bytes = target === 'image_cache' ? storage.value?.totals.image_cache : storage.value?.totals.export_orphan
-  if (!bytes) return
-  if (!await ui.confirm({
-    title: `Limpiar ${label}`,
-    danger: false,
-    body: `Se liberarán hasta ${formatBytes(bytes)}. El contenido se puede regenerar.`,
-    confirmLabel: 'Limpiar',
-  })) return
-  storageBusy.value = target
-  try {
-    const res = await api.post('/api/storage/purge', { target })
-    ui.toast(`Liberado ${formatBytes(res.freed || 0)}`, 'ok')
-    await loadStorage()
-  } catch (e) { ui.toast(e?.message || 'No se pudo liberar espacio', 'error') }
-  finally { storageBusy.value = '' }
+function rootUsedPercent(root) {
+  return root.total ? Math.max(0, Math.min(100, 100 * (root.total - root.free) / root.total)) : 0
 }
 
-onMounted(() => {
-  if (!Object.keys(manga.models).length) manga.loadModels()
-  manga.loadDestinations()
-  anime.loadDlSettings()
-  anime.checkQbt()
-  loadQa()
-  loadStorage()
-  settings.loadKeys()
-  settings.loadSyncStatus()
-  ui.refreshHiddenStatus()
-  loadPair()
-})
+
+// Montar al entrar y conservar el formulario si se cambia de categoría.
+function visit(id) {
+  if (visited.value.has(id)) return
+  visited.value.add(id)
+  switch (id) {
+    case 'general':
+      if (!Object.keys(manga.models).length) manga.loadModels()
+      ui.refreshHiddenStatus()
+      break
+    case 'anime':
+      anime.loadDlSettings()
+      anime.checkQbt()
+      break
+    case 'almacenamiento': loadStorage(); break
+    case 'conexiones': settings.loadKeys(); break
+    case 'copia':
+      manga.loadDestinations()
+      settings.loadSyncStatus()
+      loadPair()
+      break
+    case 'interno': loadQa(); break
+  }
+}
+onMounted(() => visit(tab.value))
+watch(tab, visit)
 
 // ── API keys ──────────────────────────────────────────────────────────────
 const keyEdits = ref({})   // { KEY: typedValue } — only typed fields are sent
@@ -325,8 +339,8 @@ async function onImportFile(e) {
     </header>
 
     <div class="set__shell">
-      <nav class="set__rail">
-        <button v-for="t in visibleTabs" :key="t.id" type="button" class="set__tab" :class="{ 'is-active': tab === t.id }" @click="setTab(t.id)">
+      <nav class="set__rail" aria-label="Categorías de ajustes">
+        <button v-for="t in visibleTabs" :key="t.id" type="button" class="set__tab" :aria-current="tab === t.id ? 'page' : undefined" :class="{ 'is-active': tab === t.id }" @click="setTab(t.id)">
           <Icon :name="t.icon" :size="16" /><span>{{ t.label }}</span>
         </button>
       </nav>
@@ -337,7 +351,7 @@ async function onImportFile(e) {
                     hint="Prueba con palabras como carpeta, API, idioma, disco o respaldo." />
         <template v-else>
         <!-- General -->
-        <div v-show="tab === 'general'" class="set__cat">
+        <div v-if="visited.has('general')" v-show="tab === 'general'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="spark" :size="18" /></span>
             <div><h2>General</h2><p>Escalado 4K de manga y herramientas de traducción.</p></div>
@@ -345,13 +359,8 @@ async function onImportFile(e) {
 <!-- Upscaling -->
     <section class="card">
       <div class="card__title"><Icon name="spark" :size="16" /> Escalado 4K (manga)</div>
+      <UpscaleModelPicker :models="manga.models" :colors="manga.modelsColor" :available="manga.modelsAvailable" :previews="manga.modelsPreviews" :model-value="manga.activeModel" :busy="manga.modelChanging" :error="manga.modelsError" @apply="manga.setModel" @retry="manga.loadModels" />
       <div class="row">
-        <label class="fld">
-          <span>Modelo</span>
-          <Select block :model-value="manga.activeModel" aria-label="Modelo de escalado"
-                  :options="Object.entries(manga.models).map(([key, label]) => ({ value: key, label, hint: manga.modelsColor[key] ? 'Color' : 'B&N' }))"
-                  @change="manga.setModel($event)" />
-        </label>
         <label class="fld fld--chk">
           <span>Modo eco <em>· deja correr MPV mientras escala</em></span>
           <input type="checkbox" :checked="manga.eco" @change="manga.setEco($event.target.checked)" />
@@ -434,12 +443,14 @@ async function onImportFile(e) {
         </div>
 
         <!-- Anime -->
-        <div v-show="tab === 'anime'" class="set__cat">
+        <div v-if="visited.has('anime')" v-show="tab === 'anime'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="film" :size="18" /></span>
             <div><h2>Anime</h2><p>Carpeta de descargas, conexión con qBittorrent y estilo de subtítulos.</p></div>
           </div>
 
+    <TranslationSettingsCard :active="tab === 'anime'" />
+    <div class="sep" />
     <SubStyleCard />
     <div class="sep" />
 <!-- Anime downloads -->
@@ -476,7 +487,7 @@ async function onImportFile(e) {
         </div>
 
         <!-- Conexiones -->
-        <div v-show="tab === 'conexiones'" class="set__cat">
+        <div v-if="visited.has('conexiones')" v-show="tab === 'conexiones'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="globe" :size="18" /></span>
             <div><h2>Conexiones</h2><p>Claves API de cada servicio. Se aplican al instante, sin reiniciar.</p></div>
@@ -494,7 +505,7 @@ async function onImportFile(e) {
 
       <div v-if="settings.keysLoading && !settings.keyGroups.length" class="stg__loading"><Spinner :size="20" /> Cargando…</div>
 
-      <div v-for="grp in settings.keyGroups" :key="grp.group" class="keygrp">
+      <div v-for="grp in settings.keyGroups.filter(g => g.group !== 'Traducción')" :key="grp.group" class="keygrp">
         <div class="keygrp__head">
           <span class="keygrp__name">{{ grp.group }}</span>
           <span class="keygrp__state" :class="{ 'is-on': grp.fields.some(f => f.set) }">
@@ -531,7 +542,7 @@ async function onImportFile(e) {
         </div>
 
         <!-- Salud de la biblioteca -->
-        <div v-show="tab === 'salud'" class="set__cat">
+        <div v-if="visited.has('salud')" v-show="tab === 'salud'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="check" :size="18" /></span>
             <div><h2>Salud de la biblioteca</h2><p>Comprueba servicios, fuentes, identidades e integridad de archivos sin modificar nada.</p></div>
@@ -540,7 +551,7 @@ async function onImportFile(e) {
         </div>
 
         <!-- Novelas -->
-        <div v-show="tab === 'novelas'" class="set__cat">
+        <div v-if="visited.has('novelas')" v-show="tab === 'novelas'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="book" :size="18" /></span>
             <div><h2>Novelas</h2><p>Elige de qué fuentes se buscan las novelas y en qué idiomas.</p></div>
@@ -549,7 +560,7 @@ async function onImportFile(e) {
         </div>
 
         <!-- Almacenamiento -->
-        <div v-show="tab === 'almacenamiento'" class="set__cat">
+        <div v-if="visited.has('almacenamiento')" v-show="tab === 'almacenamiento'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="folder" :size="18" /></span>
             <div><h2>Almacenamiento</h2><p>Uso de disco por serie y limpieza de cachés prescindibles.</p></div>
@@ -564,14 +575,18 @@ async function onImportFile(e) {
       <div class="card__title">
         <Icon name="folder" :size="16" /> Almacenamiento
         <span v-if="storage" class="stg__total">{{ formatBytes(storage.totals.total) }}</span>
-        <button class="btn btn--xs stg__refresh" :disabled="storageLoading" @click="loadStorage" data-tip="Recalcular">
+        <button class="btn btn--xs stg__refresh" :disabled="storageLoading" @click="loadStorage" aria-label="Recalcular almacenamiento" data-tip="Recalcular">
           <Icon name="refresh" :size="13" />
         </button>
       </div>
 
-      <div v-if="storageLoading && !storage" class="stg__loading"><Spinner :size="22" /> Calculando uso de disco…</div>
+      <div v-if="storageLoading && !storage && !storageError" class="stg__loading"><Spinner :size="22" /> Calculando uso de disco…</div>
+      <ErrorState v-if="storageError"
+                  :title="storage ? 'No se pudo actualizar el almacenamiento.' : 'No se pudo cargar el almacenamiento.'"
+                  :hint="storage ? 'Se conserva el último resumen cargado.' : 'Comprueba que el servidor esté disponible y vuelve a intentarlo.'"
+                  :detail="storageError" @retry="loadStorage" />
 
-      <template v-else-if="storage">
+      <template v-if="storage">
         <!-- Desglose por tipo -->
         <div class="stg__bar" :aria-label="'Uso de disco'">
           <span class="stg__seg stg__seg--orig" :style="{ flexGrow: storage.totals.original || 0.0001 }" data-tip="Originales descargados" />
@@ -586,35 +601,36 @@ async function onImportFile(e) {
           <span><i class="stg__dot stg__dot--cache" /> Cachés <b>{{ formatBytes(storage.totals.cache_total) }}</b></span>
         </div>
 
-        <!-- Espacio del disco -->
-        <div v-if="storage.totals.disk_total" class="stg__disk">
-          <div class="stg__diskbar">
-            <span class="stg__diskfill" :style="{ width: (100 * storage.totals.disk_used / storage.totals.disk_total) + '%' }" />
+        <div v-if="storage.roots?.length" class="stg__roots">
+          <div class="stg__roots-title">Manga por unidad</div>
+          <div v-for="root in storage.roots" :key="root.id" class="stg__disk">
+            <div class="stg__diskhead">
+              <b>{{ root.label }}</b>
+              <span v-if="root.online && root.total"><b>{{ formatBytes(root.free) }} libres</b><em>&nbsp;de {{ formatBytes(root.total) }}</em></span>
+              <span v-else class="stg__offline">{{ root.online ? 'Capacidad no disponible' : 'Unidad no disponible' }}</span>
+            </div>
+            <div v-if="root.online && root.total" class="stg__diskbar" role="meter" :aria-label="'Espacio usado en ' + root.label" :aria-valuenow="Math.round(rootUsedPercent(root))" aria-valuemax="100">
+              <span class="stg__diskfill" :style="{ width: rootUsedPercent(root) + '%' }" />
+            </div>
+            <div class="stg__root-sizes">
+              <span><i class="stg__dot stg__dot--orig" />Originales <b>{{ formatBytes(root.original_bytes) }}</b></span>
+              <span><i class="stg__dot stg__dot--up" />Escalado 4K <b>{{ formatBytes(root.upscaled_bytes) }}</b></span>
+            </div>
+            <span v-if="root.capped_by" class="stg__diskn">
+              En WSL, {{ formatBytes(root.fs_free) }} visibles; el espacio disponible está limitado por {{ root.capped_by }}
+            </span>
           </div>
-          <span class="stg__diskn">
-            {{ formatBytes(storage.totals.disk_used) }} usados · <b>{{ formatBytes(storage.totals.disk_free) }} libres</b><em>&nbsp;de {{ formatBytes(storage.totals.disk_total) }}</em>
-          </span>
         </div>
 
-        <!-- Limpieza segura -->
-        <div class="row stg__actions">
-          <button class="btn" :disabled="storageBusy === 'stream_cache' || !storage.totals.stream_cache" @click="purgeStreamCache">
-            <Icon name="close" :size="13" /> Vaciar caché de streaming
-            <span class="stg__free">{{ formatBytes(storage.totals.stream_cache) }}</span>
-          </button>
-          <button class="btn" :disabled="storageBusy === 'image_cache' || !storage.totals.image_cache" @click="purgeStorageCache('image_cache', 'la caché de imágenes')">
-            <Icon name="trash" :size="13" /> Limpiar caché de imágenes
-            <span class="stg__free">{{ formatBytes(storage.totals.image_cache) }}</span>
-          </button>
-          <button class="btn" :disabled="storageBusy === 'export_temp' || !storage.totals.export_orphan" @click="purgeStorageCache('export_temp', 'temporales huérfanos')">
-            <Icon name="trash" :size="13" /> Limpiar temporales huérfanos
-            <span class="stg__free">{{ formatBytes(storage.totals.export_orphan) }}</span>
-          </button>
-        </div>
-        <p class="hint">Las cachés se regeneran solas. Los temporales de exportación que aún pertenecen a una tarea —incluidos tomos terminados aún no guardados— se conservan; sólo se limpian huérfanos.</p>
+        <StorageCleanup :totals="storage.totals" @finished="loadStorage" />
 
         <!-- Series que más ocupan — con filtros por tipo (junto / por separado) -->
         <div v-if="storage.series.length" class="sep" />
+        <label v-if="storage.series.length" class="set__search stg__search">
+          <Icon name="search" :size="16" />
+          <input v-model="stgQuery" type="search" aria-label="Buscar serie en almacenamiento" placeholder="Buscar anime o manga…" />
+          <span role="status">{{ stgSeries.length }} de {{ storage.series.length }}</span>
+        </label>
         <div v-if="storage.series.length" class="stg__filters">
           <button type="button" class="stg__chip" :class="{ 'is-on': stgFilter === 'all' }" @click="stgFilter = 'all'">
             Todo <span class="stg__chipn">{{ formatBytes(storage.totals.original + storage.totals.upscaled + storage.totals.anime) }}</span>
@@ -624,14 +640,19 @@ async function onImportFile(e) {
             <span class="stg__chipn">{{ formatBytes(storage.totals.original + storage.totals.upscaled) }}</span>
             <em class="stg__chipc">{{ stgCounts.manga }}</em>
           </button>
-          <button v-if="storage.totals.anime" type="button" class="stg__chip" :class="{ 'is-on': stgFilter === 'anime' }" @click="stgFilter = 'anime'">
+          <button v-if="stgCounts.anime" type="button" class="stg__chip" :class="{ 'is-on': stgFilter === 'anime' }" @click="stgFilter = 'anime'">
             <i class="stg__dot stg__dot--anime" /> Anime
             <span class="stg__chipn">{{ formatBytes(storage.totals.anime) }}</span>
             <em class="stg__chipc">{{ stgCounts.anime }}</em>
           </button>
         </div>
+        <div v-if="stgDisks.length" class="stg__filters" role="group" aria-label="Filtrar por disco">
+          <button class="stg__chip" :class="{ 'is-on': stgDisk === 'all' }" :aria-pressed="stgDisk === 'all'" @click="stgDisk = 'all'">Todos los discos</button>
+          <button v-for="disk in stgDisks" :key="disk.id" class="stg__chip" :class="{ 'is-on': stgDisk === disk.id }" :aria-pressed="stgDisk === disk.id" @click="stgDisk = disk.id">{{ disk.label }}</button>
+        </div>
         <div class="stg__list">
-          <div v-for="s in stgSeries.slice(0, 20)" :key="(s.kind || 'manga') + s.name" class="stg__row">
+          <p v-if="stgSeries.some(s => s.locations?.some(l => l.shared_with?.length))" class="hint">Las carpetas compartidas aparecen en cada serie, pero cuentan una sola vez en el total.</p>
+          <div v-for="s in stgSeries" :key="s.anime_id || (s.kind || 'manga') + s.name" class="stg__row">
             <div class="stg__row-main">
               <span class="stg__name" :data-tip="s.name">{{ s.name }}</span>
               <span class="stg__meta">
@@ -642,10 +663,17 @@ async function onImportFile(e) {
                   <template v-if="s.translated_chapters"> · <span class="stg__tr">ES {{ s.translated_chapters }}</span></template>
                 </template>
               </span>
+              <span v-if="new Set((s.locations || []).map(l => l.drive.id)).size > 1" class="stg__meta">Repartida entre discos</span>
+              <span v-for="location in s.locations || []" :key="location.path" class="stg__meta" :data-tip="location.path">
+                {{ location.drive.label }} · {{ location.available ? formatBytes(location.bytes) : 'No disponible' }}
+                <template v-if="location.shared_with?.length"> · Carpeta compartida con {{ location.shared_with.map(row => row.title).join(', ') }}</template>
+              </span>
+              <span v-if="s.shared_torrents?.length" class="stg__meta">Torrent asociado a varias series · se revisará antes de mover</span>
             </div>
             <span class="stg__rowsize">{{ formatBytes(s.original_bytes + s.upscaled_bytes) }}</span>
+            <button v-if="s.kind === 'anime'" class="btn" :aria-label="`Mover ${s.name}`" :disabled="!s.locations?.some(l => l.available && (stgDisk === 'all' || l.drive.id === stgDisk))" @click="moveStorageSeries(s)">Mover…</button>
           </div>
-          <p v-if="!stgSeries.length" class="hint">No hay series de este tipo.</p>
+          <p v-if="!stgSeries.length" class="hint">No hay series con estos filtros.</p>
         </div>
       </template>
     </section>
@@ -654,7 +682,7 @@ async function onImportFile(e) {
         </div>
 
         <!-- Copia y sincronización -->
-        <div v-show="tab === 'copia'" class="set__cat">
+        <div v-if="visited.has('copia')" v-show="tab === 'copia'" class="set__cat">
           <div class="set__cathead">
             <span class="set__catic"><Icon name="refresh" :size="18" /></span>
             <div><h2>Copia y sincronización</h2><p>Guarda tu perfil en la nube, expórtalo a un archivo o a un tomo.</p></div>
@@ -788,7 +816,7 @@ async function onImportFile(e) {
 
     
         </div>
-        <div v-show="tab === 'interno'" class="set__cat">
+        <div v-if="visited.has('interno')" v-show="tab === 'interno'" class="set__cat">
       <section class="card">
         <div class="card__title"><Icon name="palette" :size="16" /> Cocina del diseño <span class="tag">interno</span></div>
         <p class="hint">Todos los componentes del sistema en todos sus estados (vacío, cargando, error,
@@ -819,6 +847,7 @@ async function onImportFile(e) {
     <FolderPicker v-model:open="dlBrowse" title="Elegir carpeta de descargas de anime"
                   @pick="p => anime.saveDlPath(p.win || p.path)" />
   </div>
+  <AnimeRelocationModal v-if="stgMove" :open="true" :anime="stgMove.anime" :initial-sources="stgMove.sources" @update:open="stgMove = null" />
 </template>
 
 <style scoped>
@@ -925,12 +954,21 @@ async function onImportFile(e) {
 .stg__chipn { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-soft); }
 .stg__chip.is-on .stg__chipn { color: var(--ink); }
 .stg__chipc { font-style: normal; font-size: var(--fs-2xs); color: var(--ink-ghost); background: var(--base); border-radius: var(--r-pill); padding: 1px 0.375rem; }
-.stg__disk { display: flex; flex-direction: column; gap: 0.3125rem; margin-bottom: var(--s-4); }
+.stg__roots { margin-bottom: var(--s-4); }
+.stg__roots-title { margin-bottom: var(--s-2); color: var(--ink-soft); font-size: var(--fs-sm); font-weight: 600; }
+.stg__disk { display: flex; flex-direction: column; gap: 0.3125rem; margin-bottom: var(--s-3); }
+.stg__diskhead { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s-3); font-size: var(--fs-xs); }
+.stg__diskhead > b { color: var(--ink); }
+.stg__diskhead > span { color: var(--ink-faint); }
+.stg__offline { color: var(--warn) !important; }
 .stg__diskbar { height: 0.5rem; border-radius: var(--r-pill); overflow: hidden; background: var(--surface-2); border: 1px solid var(--line); }
 .stg__diskfill { display: block; height: 100%; background: linear-gradient(90deg, var(--azure), var(--cyan)); border-radius: var(--r-pill); }
 .stg__diskn { font-size: var(--fs-xs); color: var(--ink-faint); }
 .stg__diskn b { color: var(--jade); font-weight: 600; }
 .stg__diskn em { font-style: normal; color: var(--ink-ghost); }
+.stg__root-sizes { display: flex; flex-wrap: wrap; gap: var(--s-3); color: var(--ink-faint); font-size: var(--fs-2xs); }
+.stg__root-sizes span { display: inline-flex; align-items: center; gap: var(--s-1); }
+.stg__root-sizes b { color: var(--ink-soft); font-weight: 600; }
 .stg__actions { margin-bottom: var(--s-2); }
 .stg__free { font-family: var(--font-mono); font-size: var(--fs-2xs); opacity: .7; margin-left: 4px; }
 .stg__rowsize { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--ink-soft); flex-shrink: 0; }
@@ -938,6 +976,11 @@ async function onImportFile(e) {
 .stg__row { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-2); border-radius: var(--r-sm); }
 .stg__row:hover { background: var(--surface-2); }
 .stg__row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.stg__row-main .stg__meta { overflow-wrap: anywhere; }
+@media (max-width: 40rem) {
+  .stg__row { flex-wrap: wrap; }
+  .stg__row-main { flex-basis: 100%; }
+}
 .stg__name { font-size: var(--fs-sm); color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stg__meta { font-size: var(--fs-2xs); color: var(--ink-faint); font-family: var(--font-mono); }
 .stg__up { color: var(--cyan); font-weight: 600; }

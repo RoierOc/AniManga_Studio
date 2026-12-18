@@ -5,6 +5,7 @@ No API keys required for AniList or Nyaa.
 qBittorrent WebUI credentials: QBT_URL / QBT_USERNAME / QBT_PASSWORD env vars.
 """
 import os
+from hero_quality import backdrop_quality as _backdrop_quality
 import re
 import time
 import json
@@ -21,7 +22,7 @@ from urllib.parse import urlencode, quote
 
 import requests as _http
 from api.resilient_http import http as _rhttp  # retry + backoff + per-host rate limiting (AniList/Jikan)
-from flask import Blueprint, has_request_context, jsonify, request, send_file
+from flask import Blueprint, g, has_request_context, jsonify, request, send_file
 
 from api.imgproxy import warm as _warm_img, invalidate as _invalidate_img
 from api.platform import is_wsl as _is_wsl, is_macos as _is_macos
@@ -31,6 +32,8 @@ from api.observability import record_error, swallow  # hace VISIBLE el fallo sil
 from api.genre_tags import pick_tags  # géneros específicos (GL/BL, Isekai…) desde las tags de AniList
 from api.anilist import _cover as _al_cover  # AniList: extraLarge (460x650) antes que large (230x325)
 from api.imgproxy import hd_url as _hd       # sube el tamaño de las URLs de TMDB ya guardadas
+from api.anime_storage import DocumentSnapshot, read_snapshot, write_snapshot
+from api.anime_file_usage import acquire_usage, release_usage, native_usage_journal, uses_video, run_using_token
 
 # ── Estado de seguimiento: un solo convenio ───────────────────────────────────
 # MEDIDO sobre la biblioteca real (87 series): 22 sin estado, más un 'FINISHED' y un '' sueltos.
@@ -85,6 +88,7 @@ _seasonal_refreshing: set = set()   # claves con refresh en background en vuelo
 _SEASONAL_DISK_TTL = 6 * 3600       # tolerancia del stale servido desde disco
 _qbt_files_cache: dict = {}   # info_hash → {ep_num: stem}; immutable per torrent, pruned to live hashes
 _qbt_file_details_cache: dict = {}  # info_hash → {file_index: raw qBittorrent file}
+_qbt_file_details_at: dict = {}  # progress is mutable, unlike the filename map
 _SEASONAL_TTL = 600  # 10 min
 
 _THUMBS_DIR = _Path.home() / '.cache' / 'manga-upscaler' / 'thumbs'
@@ -131,22 +135,17 @@ def _lib_path() -> _Path:
     from api.runtime import manga_dir
     return _Path(manga_dir()) / 'anime_library.json'
 
-def _lib_read() -> dict:
-    p = _lib_path()
-    # "No hay biblioteca todavía" (fichero ausente) es un vacío LEGÍTIMO: no se loguea.
-    # Un fichero presente pero ilegible/corrupto SÍ es un fallo — y hasta ahora devolvía {}
-    # igual que el vacío, así que toda la app (storage, backup, progreso nativo) veía "0 animes"
-    # sin rastro. Se sigue devolviendo {} (comportamiento intacto) pero ahora deja huella.
-    if not p.exists():
-        return {}
+def _lib_read(path=None) -> dict:
+    p = path if path is not None else _lib_path()
     try:
-        return json.loads(p.read_text(encoding='utf-8'))
+        return read_snapshot(p)
     except Exception as e:
         record_error('anime', e, op='lib_read', path=str(p))
-        return {}
+        # Legacy readers may degrade gracefully; writers must never save this fallback.
+        return DocumentSnapshot(p, {}, writable=False)
 
 def _lib_write(data: dict):
-    write_json_atomic(_lib_path(), data, indent=2, keep_backup=True)
+    write_snapshot(data)
 
 
 # ── Identidad de una obra en la biblioteca ────────────────────────────────────
@@ -178,8 +177,9 @@ def _lib_key(lib: dict, al_id=None, mal_id=None, title: str = '') -> str:
 
 # ── Una serie, VARIAS carpetas ────────────────────────────────────────────────
 # ⚠️ `local_path` era UNA carpeta, y una serie se reparte entre discos con toda naturalidad:
-# basta con cambiar la carpeta de descargas a mitad de temporada. Si la entrada apunta solo a
-# la carpeta nueva, los episodios de la carpeta anterior desaparecen de la vista.
+# basta con cambiar la carpeta de descargas a mitad de temporada. Medido: los episodios 1-7 de
+# «Class de 2-banme…» estaban en `C:\Users\Example\Downloads\…` y los 8-12 en `D:\…`; la entrada
+# apuntaba a la de D: y la app enseñaba SÓLO los nuevos, como si los viejos no existieran.
 # `local_path` sigue siendo la carpeta principal (todo lo demás la usa); las otras van en
 # `local_paths` y se recorren siempre juntas.
 
@@ -231,8 +231,8 @@ def _escanear_carpetas(anime: dict) -> list:
     fusion = {}
     for carpeta in carpetas:
         for ep in _scan_local_episodes(carpeta, anime.get('episode_overrides', {})):
-            fusion.setdefault((ep.get('ep_type', 'episode'), ep['num']), ep)
-    return [fusion[k] for k in sorted(fusion, key=lambda t: (t[0] != 'episode', t[1]))]
+            fusion.setdefault((ep.get('ep_type', 'episode'), ep.get('season') or 0, ep['num']), ep)
+    return [fusion[k] for k in sorted(fusion, key=lambda t: (t[0] != 'episode', t[1], t[2]))]
 
 
 def _buscar_video(anime: dict, episode: int, subpath: str = '') -> str:
@@ -324,13 +324,14 @@ def _history_read() -> list:
     from api import history_store
     return history_store.read_live('watch')
 
-def _history_append(anime_id: str, title: str, episode: int, cover: str = ''):
+def _history_append(anime_id: str, title: str, episode: int, cover: str = '', watched_at=None):
     from api import history_store
     history_store.append('watch', {
         'anime_id': anime_id,
         'title': title,
         'episode': episode,
         'cover': cover,
+        'watched_at': watched_at,
     }, dedup_keys=('anime_id', 'episode'))
 
 # ── Subtitle helpers ───────────────────────────────────────────────────────────
@@ -537,6 +538,15 @@ def anime_preview_file(fn):
     return send_file(str(f), max_age=86400)
 
 
+def _ranked_backdrops(imgs):
+    from hero_quality import select_backdrop
+    pool = [b for b in imgs.get('backdrops') or [] if b.get('file_path')]
+    if not pool:
+        return []
+    best = select_backdrop(pool, _backdrop_quality)
+    return [best, *sorted((b for b in pool if b is not best), key=_backdrop_quality, reverse=True)]
+
+
 def _tmdb_images(tmdb_id, media_type='tv'):
     """For a known TMDB tv/movie id pick the best text-free wide backdrop, the
     best English logo (transparent PNG title treatment, Crunchyroll-style), and
@@ -549,11 +559,9 @@ def _tmdb_images(tmdb_id, media_type='tv'):
         imgs = _http.get(
             f"https://api.themoviedb.org/3/{media_type}/{tmdb_id}/images",
             params={'api_key': _tmdb_key(), 'include_image_language': 'en,null'}, timeout=8).json()
-        backdrops = imgs.get('backdrops') or []
-        textless = [b for b in backdrops if b.get('iso_639_1') is None]
-        pool = textless or backdrops
+        pool = _ranked_backdrops(imgs)
         if pool:
-            best = max(pool, key=lambda b: (b.get('vote_average') or 0, b.get('width') or 0))
+            best = pool[0]
             # `original`, no `w1280`: este backdrop se pinta a SANGRE (hero de Mi Anime y de la
             # Portada). En un monitor de 2560 un w1280 se estira al doble y se ve blando —
             # justo lo que delata una imagen mal servida. El proxy de imágenes lo cachea en
@@ -561,9 +569,11 @@ def _tmdb_images(tmdb_id, media_type='tv'):
             out['backdrop'] = f"https://image.tmdb.org/t/p/original{best['file_path']}"
         logos = imgs.get('logos') or []
         # Prefer English, then PNG (transparent) over SVG, then most-voted.
-        eng = [l for l in logos if l.get('iso_639_1') == 'en'] or logos
+        eng = [l for l in logos if l.get('file_path')]
         if eng:
-            blogo = max(eng, key=lambda l: ((l.get('file_path') or '').lower().endswith('.png'),
+            blogo = max(eng, key=lambda l: (l.get('iso_639_1') == 'en',
+                                            l['file_path'].lower().endswith('.png'),
+                                            min(l.get('width') or 0, (l.get('height') or 0) * 4),
                                             l.get('vote_average') or 0))
             # `original`: el logo se pinta hasta 42 rem de ancho sobre el hero de la Portada y de
             # Mi Anime. Es un PNG con transparencia y trazos finos — es justo donde peor se ve un
@@ -858,13 +868,13 @@ def _fetch_airing(al_ids):
     return out
 
 
-def _backfill_anime_metadata():
+def _backfill_anime_metadata(library_path=None):
     """Background enrichment of library entries: AniList metadata (episodes, format,
     genres, season, hi-res cover, wide bannerImage) plus a TMDB backdrop when one
     matches. Runs once per process and skips already-enriched entries. The resolved
     hero banner is cached per entry (banner / banner_source / tmdb_id)."""
     global _backfill_done
-    lib = _lib_read()
+    lib = _lib_read(library_path) if library_path is not None else _lib_read()
     changed = False
     processed = 0
 
@@ -990,7 +1000,7 @@ def _backfill_anime_metadata():
     # Al final: el backfill acaba de resolver `al_id` para las entradas que sólo tenían
     # mal_id, así que es aquí donde se pueden reclavar y fundir los clones ya en disco.
     # Sobre una RELECTURA: este hilo puede llevar minutos y algo se ha podido dar de alta.
-    fresca = _lib_read()
+    fresca = _lib_read(library_path) if library_path is not None else _lib_read()
     if _canonizar_lib(fresca):
         print('[anime] biblioteca canonizada: clones unificados', flush=True)
         _lib_write(fresca)
@@ -1004,19 +1014,20 @@ def _scanpaths_path() -> _Path:
 
 def _scanpaths_read() -> dict:
     p = _scanpaths_path()
-    if not p.exists():
-        return {'paths': [], 'mappings': {}}     # sin rutas configuradas aún ≠ fallo
     try:
-        return json.loads(p.read_text(encoding='utf-8'))
+        data = read_snapshot(p)
+        if not data:
+            data.update(paths=[], mappings={})
+        return data
     except Exception as e:
         # Config corrupta: se degrada a "sin rutas" (comportamiento intacto), pero YA deja rastro
         # — antes esto perdía en silencio TODAS las carpetas de escaneo del usuario.
         record_error('anime', e, op='scanpaths_read', path=str(p))
-        return {'paths': [], 'mappings': {}}
+        return DocumentSnapshot(p, {'paths': [], 'mappings': {}}, writable=False)
 
 def _scanpaths_write(data: dict):
-    _scan_cache.clear()          # cambió la lista de raíces: lo memoizado ya no vale
-    write_json_atomic(_scanpaths_path(), data, indent=2, keep_backup=True)
+    write_snapshot(data)
+    _root_scan_cache.clear()          # invalidar solo tras guardar correctamente
 
 
 def _anime_settings_path() -> _Path:
@@ -1128,7 +1139,7 @@ def _walk_anime(subs: list, depth: int, budget: list) -> list:
 
 # Recorrer `D:\` entero son cientos de `scandir` sobre DrvFS: el resultado se memoiza para que
 # abrir el modal dos veces no lo pague dos veces. Se tira al añadir o quitar una raíz.
-_scan_cache: dict = {}
+_root_scan_cache: dict = {}
 _SCAN_TTL = 300
 
 
@@ -1141,13 +1152,13 @@ def _list_anime_folders(root: str, depth: int = _SCAN_MAX_DEPTH) -> list:
     carpeta no tenga vídeos propios, y se para en cuanto los tiene: esa es la obra.
     """
     root = _norm_scan_root(root)
-    hit = _scan_cache.get(root)
+    hit = _root_scan_cache.get(root)
     if hit and time.time() - hit[0] < _SCAN_TTL:
         return hit[1]
     if not _Path(root).is_dir():
         return []
     out = _walk_anime(_peek_dir(root)[1], depth - 1, [_SCAN_MAX_DIRS])
-    _scan_cache[root] = (time.time(), out)
+    _root_scan_cache[root] = (time.time(), out)
     return out
 
 
@@ -1263,21 +1274,6 @@ _FOLDER_MTIME_TTL = 10.0
 _folder_checked_at: dict = {}
 
 
-def _folder_mtime(p: _Path) -> float:
-    """Get max mtime of a folder and all immediate subdirs — detects new files."""
-    try:
-        mtimes = [p.stat().st_mtime]
-        for sub in p.iterdir():
-            if sub.is_dir():
-                try:
-                    mtimes.append(sub.stat().st_mtime)
-                except Exception:
-                    pass
-        return max(mtimes)
-    except Exception:
-        return 0.0
-
-
 def _size_of(f) -> int:
     """Tamaño de un archivo ya localizado por el escaneo. Se toma AQUÍ, dentro del recorrido que
     de todos modos abre la carpeta, y viaja en el resultado cacheado: el endpoint sumaba
@@ -1311,6 +1307,10 @@ def _scan_local_episodes(folder_path: str, overrides: dict = None) -> list:
     # siguiente petición (el front re-pide cada 15 s mientras descarga, y en cada
     # navegación); un episodio nuevo tarda un poll en aparecer, no un segundo en cada open.
     now = time.time()
+    if has_request_context() and hasattr(g, 'startup_index'):
+        if wsl_path not in g.startup_scans or g.startup_scans[wsl_path][1] != overrides_key:
+            _scan_local_episodes_sync(wsl_path, overrides)
+        return g.startup_scans[wsl_path][2]
     cached = _scan_cache.get(wsl_path)
     if cached and cached[1] == overrides_key:
         if now - _folder_checked_at.get(wsl_path, 0) < _FOLDER_MTIME_TTL:
@@ -1354,25 +1354,47 @@ def _scan_local_episodes_sync(wsl_path: str, overrides: dict) -> list:
     now = time.time()
     cached = _scan_cache.get(wsl_path)
 
+    from api.anime_startup import folder_stamp
     p = _Path(wsl_path)
-    if not p.exists():
-        return []
+    startup = has_request_context() and hasattr(g, 'startup_index')
+    try:
+        fmtime = folder_stamp(p)
+    except FileNotFoundError:
+        fmtime = {}
+    except OSError as exc:
+        record_error('anime', exc, op='folder_stamp')
+        if startup:
+            g.startup_scans[wsl_path] = cached if cached and cached[1] == overrides_key else (None, overrides_key, [])
+        return cached[2] if cached and cached[1] == overrides_key else []
 
-    fmtime = _folder_mtime(p)
+    if startup and not cached:
+        saved = g.startup_index.folders.get(wsl_path)
+        if isinstance(saved, list) and len(saved) == 3 and isinstance(saved[2], list):
+            cached = saved
     _folder_checked_at[wsl_path] = now
-    if cached and cached[0] == fmtime and cached[1] == overrides_key:
-        return cached[2]
+    if not fmtime or (cached and cached[0] == fmtime and cached[1] == overrides_key):
+        episodes = cached[2] if fmtime else []
+        entry = (fmtime, overrides_key, episodes)
+        if startup:
+            g.startup_scans[wsl_path] = entry
+        if not fmtime:
+            _scan_cache.pop(wsl_path, None)
+        return episodes
 
     # Las horneadas con Anime4K no son episodios aparte: son OTRA VERSIÓN del mismo. Se sacan del
     # listado aquí y cada episodio recoge la suya más abajo (si no, el capítulo 1 salía dos veces y
     # el segundo se numeraba como el 2).
     files = sorted(f for f in p.rglob('*')
-                   if f.is_file() and f.suffix.lower() in _VIDEO_EXTS and not _es_a4k(f))
+                   if f.suffix.lower() in _VIDEO_EXTS and not _es_a4k(f) and f.is_file())
     seen: set = set()
     episodes = []
     sp_counter = 0
     for f in files:
-        manual = overrides.get(f.name)  # None | 'episode' | 'special' | 'hidden'
+        manual = overrides.get(str(f), overrides.get(f.name))
+        if isinstance(manual, dict):
+            episodes.append({'num': manual['num'], 'season': manual.get('season'), 'path': str(f),
+                             'ep_type': manual['ep_type'], 'reviewed': True, 'filename': f.name, 'size': _size_of(f)})
+            continue
         if manual == 'hidden':
             continue
 
@@ -1410,6 +1432,8 @@ def _scan_local_episodes_sync(wsl_path: str, overrides: dict) -> list:
 
     result = sorted(episodes, key=lambda e: (e['ep_type'] != 'episode', e['num']))
     _scan_cache[wsl_path] = (fmtime, overrides_key, result)
+    if startup:
+        g.startup_scans[wsl_path] = _scan_cache[wsl_path]
     return result
 
 
@@ -1420,10 +1444,15 @@ _VIDEO_EXTS = {'.mkv', '.mp4', '.avi', '.mov', '.wmv', '.m4v', '.webm', '.flv', 
 
 def _win_to_wsl(path: str) -> str:
     """Convert a Windows path (C:\\...) to a WSL path (/mnt/c/...)."""
+    cache = g.setdefault('_anime_path_conversions', {}) if has_request_context() else {}
+    if path in cache:
+        return cache[path]
     try:
-        return subprocess.check_output(
+        converted = subprocess.check_output(
             ['wslpath', '-u', path], stderr=subprocess.DEVNULL, timeout=3
         ).decode().strip()
+        cache[path] = converted
+        return converted
     except Exception:
         return path
 
@@ -1485,14 +1514,20 @@ def _qbt_file_path(torrent: dict, relative_path: str) -> str:
         return ''
     if _is_wsl() and re.match(r'^[A-Za-z]:[/\\]', base_raw):
         base_raw = _win_to_wsl(base_raw)
-    base = _Path(base_raw)
-    if base.is_file():
+    bases = g.setdefault('_anime_qbt_bases', {}) if has_request_context() else {}
+    if base_raw not in bases:
+        base = _Path(base_raw)
+        is_file = base.is_file()
+        if not is_file and not base.is_dir():
+            return ''
+        # Only this request shares root checks; every candidate still resolves symlinks.
+        bases[base_raw] = (base if is_file else base.resolve(), is_file)
+    base, is_file = bases[base_raw]
+    if is_file:
         return _prefiere_a4k(str(base)) if base.name == _Path(rel).name else ''
-    if not base.is_dir():
-        return ''
     candidate = (base / rel).resolve()
     try:
-        if base.resolve() not in candidate.parents or not candidate.is_file():
+        if base not in candidate.parents or not candidate.is_file():
             return ''
     except OSError:
         return ''
@@ -1520,6 +1555,9 @@ def _local_relative_file(anime: dict, relative_path: str) -> str:
 
 def _local_episode_identity(ep: dict) -> tuple[str, int | None]:
     """Infer a stable season-aware key for an unregistered local scan item."""
+    if ep.get('reviewed'):
+        from api.anime_import_review import episode_slot
+        return episode_slot({'episode': ep['num'], 'season': ep.get('season'), 'ep_type': ep.get('ep_type')}), ep.get('season')
     raw = str(ep.get('original_path') or ep.get('path') or '').replace('\\', '/')
     match = re.search(r'(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?!\d)', raw, re.I)
     if match:
@@ -1554,7 +1592,7 @@ def _find_video(content_path: str, episode: int, subpath: str = '', adivinar: bo
         # Las horneadas se excluyen del emparejamiento y se recuperan al final con `_prefiere_a4k`:
         # si entraran aquí, `ep01.a4k.mkv` y `ep01.mkv` competirían por el mismo número.
         candidates = sorted(f for f in p.rglob('*')
-                            if f.is_file() and f.suffix.lower() in _VIDEO_EXTS and not _es_a4k(f))
+                            if f.suffix.lower() in _VIDEO_EXTS and not _es_a4k(f) and f.is_file())
         if not candidates:
             return ''
         if episode <= 0 or (adivinar and len(candidates) == 1):
@@ -1876,7 +1914,7 @@ def _is_watched(position, duration):
             and (duration - position) <= _WATCHED_TAIL_SECS)
 
 
-def _guardar_posicion(entrada: dict, ep_str: str, save_pos: int) -> None:
+def _guardar_posicion(entrada: dict, ep_str: str, save_pos: int, *, cuando=None) -> None:
     """La posición de un episodio — y la regla que faltaba: **retomarlo lo DESMARCA**.
 
     Los tres caminos que escriben progreso (MPV externo, reproductor nativo y player web)
@@ -1891,6 +1929,8 @@ def _guardar_posicion(entrada: dict, ep_str: str, save_pos: int) -> None:
     verlo, y desmarcarlo por eso reabriría en tu biblioteca algo que ya habías terminado — que es
     el error contrario y se nota más.
     """
+    from api.anime_progress import marcar_fecha
+    marcar_fecha(entrada, ep_str, cuando)
     if save_pos > 30:
         entrada.setdefault('positions', {})[ep_str] = save_pos
         if save_pos > _WATCHED_TAIL_SECS:
@@ -1949,7 +1989,7 @@ def _wait_for_mpv_close(wl_dir: str, timeout: float = 14400) -> float:
     return 0.0
 
 
-def _track_mpv_session(proc, wl_dir: str, anime_id: str, ep_str: str, duration: float):
+def _track_mpv_session(proc, wl_dir: str, anime_id: str, ep_str: str, duration: float, library_path=None):
     """Background thread: track MPV session, detect watched status, save resume position.
 
     WSL2: the interop shim exits in ~5s even though Windows MPV keeps running.
@@ -1996,7 +2036,7 @@ def _track_mpv_session(proc, wl_dir: str, anime_id: str, ep_str: str, duration: 
     print(f'[mpv] session end: pos={position:.0f}s dur={duration:.0f}s watched={watched} save_pos={save_pos}', flush=True)
 
     try:
-        lib = _lib_read()
+        lib = _lib_read(library_path) if library_path is not None else _lib_read()
         if anime_id not in lib:
             return
         # Always persist duration so frontend can compute progress %
@@ -2106,6 +2146,8 @@ def _jikan_search(q: str) -> list:
 
 def _parse_episode(title: str) -> int:
     """Episode number >0, 0=batch, -1=unknown."""
+    if re.search(r'\bS\d{1,2}\s*\+\s*S\d{1,2}\b', title, re.I):
+        return 0
     if re.search(r'\b(batch|complete|BD ?[Pp]ack|全話|COMPLETE|Pack)\b', title, re.I):
         return 0
     # Una carpeta local puede tener sus capítulos como `1.mkv`, `2.mkv`... El nombre completo
@@ -2124,7 +2166,7 @@ def _parse_episode(title: str) -> int:
     ):
         return 0
     # Numeric range (01-13, 001-026) → batch.  Both sides must be 2+ digits to avoid "Part 2 - 01"
-    if re.search(r'(?<!\d)\d{2,3}\s*[-~–]\s*\d{2,3}(?!\d)', title):
+    if re.search(r'(?<![A-Za-z\d])\d{2,3}\s*[-~–]\s*\d{2,3}(?!\d)', title):
         return 0
     # Episode range with E prefix: E01-E13, S01E01-E12 → batch
     if re.search(r'\b[Ee]\d{1,3}\s*[-~–]\s*[Ee]?\d{1,3}\b', title):
@@ -2137,11 +2179,13 @@ def _parse_episode(title: str) -> int:
     # Remove 6-8 char hex CRCs in brackets [A1B2C3D4] — never episode numbers
     clean = re.sub(r'\[[0-9A-Fa-f]{6,8}\]', ' ', clean)
     # SxxExx / SxxOVAxx patterns — extract episode part only
-    m = re.search(r'\bS\d{1,2}[Ee](\d{1,3})\b', clean, re.I)
+    m = re.search(r'\bS\d{1,2}[Ee](\d{1,3})(?:v\d+)?\b', clean, re.I)
     if m:
         n = int(m.group(1))
         if 1 <= n <= 999:
             return n
+    # S02/Season 02 identifies a season, never episode 2. Content inspection decides batches.
+    clean = re.sub(r'\b(?:S|Season\s+)\d{1,2}\b', ' ', clean, flags=re.I)
     # Dash-number: take the LAST match so "Part 2 - 01" returns 1 not 2
     matches = list(re.finditer(r'[-–]\s*(\d{1,3})(?:v\d+)?(?=\s|\[|\(|_|\.mkv|$)', clean))
     for m in reversed(matches):
@@ -2532,6 +2576,42 @@ def anime_settings_set():
     return jsonify({'ok': True, 'download_path': s.get('download_path', '')})
 
 
+def _download_percent(fraction):
+    # El 100 habilita la reproducción. No redondear un archivo parcial a completo.
+    return 100 if fraction >= 1 else min(99.9, round(fraction * 100, 1))
+
+
+def _qbt_file_snapshot(info_hash, torrent):
+    signature = (torrent.get('progress'), torrent.get('state'), torrent.get('size'))
+    stamp, previous = _qbt_file_details_at.get(info_hash, (0, None))
+    cached = _qbt_file_details_cache.get(info_hash)
+    ttl = 1 if (torrent.get('progress') or 0) < 1 else 15
+    if cached and previous == signature and time.monotonic() - stamp < ttl:
+        return _qbt_files_cache.get(info_hash, {}), cached
+
+    response = _q('get', '/torrents/files', params={'hash': info_hash})
+    raw_files = response.json()
+    if not isinstance(raw_files, list):
+        raise ValueError('Respuesta de archivos de qBittorrent inválida')
+    details, names = {}, {}
+    for file in raw_files:
+        try:
+            details[int(file.get('index'))] = file
+        except (TypeError, ValueError):
+            continue
+        stem = _Path(file.get('name', '')).stem
+        number = _parse_episode(stem)
+        if number > 0:
+            names.setdefault(number, stem)
+    if not names and len(raw_files) == 1:
+        names[-1] = _Path(raw_files[0].get('name', '')).stem
+    if details:
+        _qbt_files_cache[info_hash] = names
+        _qbt_file_details_cache[info_hash] = details
+        _qbt_file_details_at[info_hash] = (time.monotonic(), signature)
+    return names, details
+
+
 @anime_bp.route('/qbt/list')
 def qbt_list():
     try:
@@ -2540,7 +2620,7 @@ def qbt_list():
             'hash':       t.get('hash',''),
             'name':       t.get('name',''),
             'state':      t.get('state',''),
-            'progress':   round(t.get('progress',0)*100, 1),
+            'progress':   _download_percent(t.get('progress', 0)),
             'size':       t.get('size',0),
             'dlspeed':    t.get('dlspeed',0),
             'upspeed':    t.get('upspeed',0),
@@ -2548,8 +2628,25 @@ def qbt_list():
             'num_seeds':  t.get('num_seeds',0),
             'num_leechs': t.get('num_leechs',0),
             'added_on':   t.get('added_on',0),
+            'priority':   t.get('priority', 0),
             'save_path':  t.get('save_path',''),
         } for t in torrents]
+        requested = {h.lower() for h in request.args.get('files', '').split(',')[:64] if h}
+        if requested:
+            by_hash = {t['hash'].lower(): t for t in torrents if t.get('hash')}
+            for item in result:
+                key = item['hash'].lower()
+                if key not in requested:
+                    continue
+                try:
+                    _, details = _qbt_file_snapshot(key, by_hash[key])
+                    item['file_progress'] = {
+                        i: _download_percent(f['progress'])
+                        for i, f in details.items()
+                        if f.get('priority', 1) > 0 and isinstance(f.get('progress'), (int, float))
+                    }
+                except Exception as exc:
+                    record_error('anime', exc, op='qbt_file_progress')
         result.sort(key=lambda x: x['added_on'], reverse=True)
         return jsonify(result)
     except Exception as e:
@@ -2568,19 +2665,33 @@ def qbt_action():
     hash_  = data.get('hash', '')
     if not action or not hash_:
         return jsonify({'error': 'action+hash required'}), 400
+    if action not in ('delete', 'pause', 'resume', 'recheck', 'priority'):
+        return jsonify({'error': 'Acción no válida'}), 400
+    hashes = hash_.split('|') if isinstance(hash_, str) else []
+    if (not hashes or (len(hashes) > 1 and action not in ('pause', 'resume'))
+            or not all(re.fullmatch(r'[a-fA-F0-9]{40}', h) for h in hashes)):
+        return jsonify({'error': 'Torrent no válido'}), 400
     try:
-        if action == 'delete':
+        if action == 'priority':
+            prefs = _q('get', '/app/preferences')
+            prefs.raise_for_status()
+            if not prefs.json().get('queueing_enabled'):
+                return jsonify({'error': 'Activa la cola de descargas en qBittorrent → Opciones → BitTorrent para poder priorizar.'}), 409
+            result = _q('post', '/torrents/topPrio', data={'hashes': hash_})
+            result.raise_for_status()
+        elif action == 'delete':
             _q('post', '/torrents/delete',
-               data={'hashes': hash_, 'deleteFiles': str(data.get('delete_files', False)).lower()})
+               data={'hashes': hash_, 'deleteFiles': str(data.get('delete_files', False)).lower()}).raise_for_status()
         elif action in ('pause', 'resume'):
             # qBittorrent v5 renamed pause/resume → stop/start. Try the classic
             # endpoint first and fall back to the v5 alias on 404.
             v5 = {'pause': 'stop', 'resume': 'start'}[action]
             r = _q('post', f'/torrents/{action}', data={'hashes': hash_})
             if getattr(r, 'status_code', 200) == 404:
-                _q('post', f'/torrents/{v5}', data={'hashes': hash_})
+                r = _q('post', f'/torrents/{v5}', data={'hashes': hash_})
+            r.raise_for_status()
         elif action == 'recheck':
-            _q('post', '/torrents/recheck', data={'hashes': hash_})
+            _q('post', '/torrents/recheck', data={'hashes': hash_}).raise_for_status()
         return jsonify({'ok': True})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2598,7 +2709,7 @@ def anime_airing_get():
         return jsonify(_fetch_airing(al_ids))
     except Exception as e:
         # 🔴 Aquí había un `except Exception: return jsonify({})` mudo, que es EXACTAMENTE el error
-        # de confundir «falló» y «no había» devolviendo el mismo
+        # que ocultaba las causas: «falló» y «no había» devolviendo el mismo
         # valor. El carril «Emitido hoy» del móvil se quedaba vacío y decía «hoy no emite nada» con
         # la misma cara con la que diría «no pude preguntar a AniList» — y no aparecía ni en el log
         # ni en el contador de errores, así que desde fuera era indistinguible.
@@ -2617,17 +2728,12 @@ def _compact_library_result(result: list) -> list:
     ocupar decenas de KB repetidas en cada sondeo mientras qBittorrent está activo; el cliente
     conserva la última respuesta completa para reproducir y administrar esos episodios.
     """
-    compact = []
+    # Los episodios son diccionarios construidos para esta respuesta, no el documento de biblioteca.
     for anime in result:
-        item = dict(anime)
-        item['episodes'] = []
-        for episode in anime.get('episodes') or []:
-            value = dict(episode)
+        for episode in anime['episodes']:
             for field in ('local_path', 'filename', 'original_path'):
-                value.pop(field, None)
-            item['episodes'].append(value)
-        compact.append(item)
-    return compact
+                episode.pop(field, None)
+    return result
 
 
 def _qbt_local_episodes(torrent: dict) -> dict:
@@ -2672,14 +2778,32 @@ def _qbt_local_episodes(torrent: dict) -> dict:
     return {}
 
 
+@anime_bp.after_request
+def marcar_modo_biblioteca_anime(response):
+    if request.endpoint == 'anime.anime_library_get':
+        from api.runtime import get_library_mode
+        response.headers['X-Anime-Library-Mode'] = get_library_mode()
+    return response
+
+
 @anime_bp.route('/library')
 def anime_library_get():
     global _backfill_done
     if not _backfill_done:
-        threading.Thread(target=_backfill_anime_metadata, daemon=True).start()
+        threading.Thread(target=_backfill_anime_metadata, args=(_lib_path(),), daemon=True).start()
         _backfill_done = True  # prevent re-spawning; thread sets it True when done
 
     lib = _lib_read()
+    only = request.args.getlist('id')[:64]
+    startup = request.args.get('startup')
+    if startup in ('1', 'refresh') and not only and not request.args.get('summary') and getattr(lib, 'writable', True):
+        from api.anime_startup import StartupIndex
+        g.startup_index = StartupIndex(_lib_path(), lib)
+        if startup == '1' and g.startup_index.rows is not None:
+            return jsonify(cached=g.startup_index.rows)
+        g.startup_scans = {}
+    if only:
+        lib = {key: lib[key] for key in only if key in lib}
     # Cached episode thumbnails (one glob) → so the UI can show thumbs for episodes
     # whose files were freed, keeping a revisited series looking organic.
     try:
@@ -2705,45 +2829,17 @@ def anime_library_get():
     files_map: dict = {}
     file_details_map: dict = {}
     for ih in unique_hashes:
-        cached = _qbt_files_cache.get(ih)
-        details = _qbt_file_details_cache.get(ih)
-        if cached is not None and details is not None:
-            files_map[ih] = cached
-            file_details_map[ih] = details
-            continue
         try:
-            raw_files = _q('get', '/torrents/files', params={'hash': ih}).json()
-            details = {}
-            ep_files: dict = {}
-            for f in raw_files:
-                try:
-                    details[int(f.get('index'))] = f
-                except (TypeError, ValueError):
-                    continue
-                stem = _Path(f.get('name', '')).stem  # basename without extension
-                if not stem:
-                    continue
-                ep_num = _parse_episode(stem)
-                if ep_num > 0 and ep_num not in ep_files:
-                    # Legacy fallback only; new selected records use file_index.
-                    ep_files[ep_num] = stem
-            if not ep_files and len(raw_files) == 1:
-                ep_files[-1] = _Path(raw_files[0].get('name', '')).stem
-            files_map[ih] = ep_files
-            file_details_map[ih] = details
-            if ep_files:
-                _qbt_files_cache[ih] = ep_files
-            if details:
-                _qbt_file_details_cache[ih] = details
+            files_map[ih], file_details_map[ih] = _qbt_file_snapshot(ih, hash_map[ih])
         except Exception:
-            files_map[ih] = {}
-            file_details_map[ih] = {}
+            files_map[ih], file_details_map[ih] = {}, {}
     # Bound memory: forget cached hashes that are no longer in qBittorrent.
     if _qbt_files_cache:
         live = set(hash_map.keys())
         for h in [h for h in _qbt_files_cache if h not in live]:
             _qbt_files_cache.pop(h, None)
             _qbt_file_details_cache.pop(h, None)
+            _qbt_file_details_at.pop(h, None)
     result = []
     carpetas_nuevas: dict = {}
     qbt_local_cache: dict = {}
@@ -2751,11 +2847,18 @@ def anime_library_get():
         watched_map   = anime.get('watched', {})
         positions_map = anime.get('positions', {})
         durations_map = anime.get('durations', {})
+        selected_records = [e for e in (anime.get('episodes') or {}).values()
+                            if e.get('from_batch_selection') and e.get('relative_path')]
+        selected_hashes = {(e.get('info_hash') or '').lower() for e in selected_records}
+        selected_roots = {e['relative_path'].replace('\\', '/').split('/')[0]
+                          for e in selected_records if '/' in e['relative_path'].replace('\\', '/')}
         # Auto-reparación de una serie repartida entre discos: los `save_path` de sus PROPIOS
         # torrents dicen dónde están los episodios que la carpeta principal no ve. El dato ya
         # viene en `hash_map` (una sola llamada, hecha arriba): no cuesta ni una petición más.
         # El `isdir` sólo se paga por carpeta desconocida, y una vez registrada ya no vuelve.
         for ep_data in (anime.get('episodes') or {}).values():
+            if (ep_data.get('info_hash') or '').lower() in selected_hashes:
+                continue  # A shared batch save_path is not a folder owned by this season.
             t = hash_map.get((ep_data.get('info_hash') or '').lower())
             if not t or t.get('progress', 0) < 1:
                 continue
@@ -2767,18 +2870,35 @@ def anime_library_get():
         # OBSOLETO/inaccesible (p.ej. un /mnt/d de otra máquina o un disco no montado) ya
         # NO debe ensombrecer el enlace por TORRENT: si no hay archivos locales reales,
         # caemos a la rama qBittorrent y el episodio queda enlazado/reproducible igual.
+        # El sondeo pide solo las series que terminan. No devolver el escaneo
+        # anterior justo cuando deja de haber descargas que disparen otro sondeo.
+        if only:
+            for folder in _carpetas_de(anime):
+                invalidar_escaneo(folder)
         local_eps = _escanear_carpetas(anime)
-        has_granular = any(
-            e.get('from_batch_selection') and e.get('relative_path')
-            for e in (anime.get('episodes') or {}).values()
-        )
+        if local_eps and not selected_records:
+            # Un archivo preasignado por qBittorrent también puede aparecer en el escaneo.
+            hashes = {(row.get('info_hash') or '').lower() for row in (anime.get('episodes') or {}).values()}
+            partial = set()
+            for ih in hashes & hash_map.keys():
+                torrent = hash_map[ih]
+                if torrent.get('progress', 0) >= 1 or not torrent.get('save_path'):
+                    continue
+                base = _Path(_win_to_wsl(torrent['save_path']))
+                partial.update(str(base / f['name']) for f in file_details_map.get(ih, {}).values()
+                               if f.get('name') and f.get('progress', 0) < 1)
+            if partial:
+                local_eps = [ep for ep in local_eps if ep['path'] not in partial]
+        local_by_path = {path: row for row in local_eps for path in (row.get('path'), row.get('original_path')) if path}
+        has_granular = bool(selected_records)
         if local_eps and not has_granular:
             regular_count = sum(1 for ep in local_eps if ep.get('ep_type', 'episode') == 'episode')
             episodes_out = [
                 {
                     'num':        ep['num'],
-                    'episode_key': (f"s{int(ep.get('season') or 0):02d}e{ep['num']:03d}"
-                                    if ep.get('season') else str(ep['num'])),
+                    'episode_key': (_local_episode_identity(ep)[0] if ep.get('reviewed') or ep.get('ep_type') == 'special' else
+                                    (f"s{int(ep['season']):02d}e{ep['num']:03d}" if ep.get('season') else str(ep['num']))),
+                    'season': ep.get('season'),
                     # ⚠️ El título sale del ORIGINAL: el stem de una horneada acaba en `.a4k` y
                     # se colaba en el nombre visible del episodio.
                     'title':      _local_ep_title(_Path(ep.get('original_path') or ep['path']).stem,
@@ -2791,9 +2911,9 @@ def anime_library_get():
                     'in_local':   True,
                     'local_path': ep['path'],   # specific file path for direct playback
                     'added_on':   0,
-                    'watched':    bool(watched_map.get(str(ep['num']))),
-                    'resume_pos': positions_map.get(str(ep['num']), 0),
-                    'duration':   durations_map.get(str(ep['num']), 0),
+                    'watched':    bool(watched_map.get(_local_episode_identity(ep)[0] if ep.get('reviewed') else str(ep['num']))),
+                    'resume_pos': positions_map.get(_local_episode_identity(ep)[0] if ep.get('reviewed') else str(ep['num']), 0),
+                    'duration':   durations_map.get(_local_episode_identity(ep)[0] if ep.get('reviewed') else str(ep['num']), 0),
                     'ep_type':    ep.get('ep_type', 'episode'),
                     'filename':   ep.get('filename', _Path(ep['path']).name),
                     # También contra el ORIGINAL: el marcador de subtítulos se guardó con SU
@@ -2815,21 +2935,33 @@ def anime_library_get():
             # y lo cachea). Hacer aquí un stat por episodio costaba ~690 ms por carga sobre DrvFS.
             disk_size = sum(ep.get('size') or 0 for ep in local_eps)
 
-            # Add placeholder entries for episodes not yet downloaded
-            if series_total > 0:
-                known_ep_nums = {e['num'] for e in episodes_out if e.get('ep_type', 'episode') == 'episode'}
-                for n in range(1, series_total + 1):
-                    if n not in known_ep_nums:
-                        episodes_out.append({
-                            'num': n, 'title': '', 'info_hash': '', 'progress': 0,
-                            'state': 'missing', 'size': 0,
-                            'in_qbt': False, 'in_local': False,
-                            'added_on': 0, 'watched': False,
-                            'ep_type': 'episode',
-                        })
-                episodes_out.sort(key=lambda e: (e.get('ep_type', 'episode') != 'episode', e['num']))
+            # La carpeta y los torrents individuales pueden coexistir. Las selecciones
+            # por archivo se resuelven más abajo con su índice y temporada exactos.
+            known = {e['num'] for e in episodes_out if e['ep_type'] == 'episode'}
+            records = anime.get('episodes') or {}
+            pending = {int(k) for k, row in records.items() if k.isdecimal() and int(k) > 0
+                       and (row.get('info_hash') or '').lower() in hash_map}
+            for n in (set(range(1, series_total + 1)) | pending) - known:
+                record = records.get(str(n), {})
+                ih = (record.get('info_hash') or '').lower()
+                torrent = hash_map.get(ih, {})
+                progress = _download_percent(torrent.get('progress', 0))
+                episodes_out.append({
+                    'num': n, 'title': record.get('title', '') if torrent else '',
+                    'info_hash': ih if torrent else '', 'progress': progress,
+                    'state': torrent.get('state', 'missing'), 'size': torrent.get('size', 0),
+                    'in_qbt': bool(torrent), 'in_local': False,
+                    'added_on': record.get('added_on', 0), 'watched': bool(watched_map.get(str(n))),
+                    'resume_pos': positions_map.get(str(n), 0),
+                    'duration': durations_map.get(str(n), 0),
+                    'ep_type': 'episode',
+                })
+                if progress == 100:
+                    regular_count += 1
+            episodes_out.sort(key=lambda e: (e.get('ep_type', 'episode') != 'episode', e['num']))
 
             for e in episodes_out:
+                e['progress_ts'] = anime.get('progress_ts', {}).get(e.get('episode_key') or str(e['num']), 0)
                 e['has_thumb'] = _thumb_key(
                     anime_id, e['num'], e.get('ep_type') == 'special', e.get('episode_key', '')
                 ) in all_thumbs
@@ -2845,6 +2977,7 @@ def anime_library_get():
                 'cover_rev': anime.get('cover_rev', 0),
                 'banner': _hd(anime.get('banner', ''), hero=True),
                 'banner_source': anime.get('banner_source', ''),
+                'banner_locked': bool(anime.get('banner_locked')),
                 'banner_detail': _hd(anime.get('banner_detail', ''), hero=True),
                 'logo': _hd(anime.get('logo', ''), hero=True),
                 'synopsis': anime.get('synopsis', ''),
@@ -2854,7 +2987,7 @@ def anime_library_get():
                 'gen_tags': anime.get('gen_tags') or [],
                 'season': anime.get('season', ''),
                 'season_year': anime.get('season_year'),
-                'total_episodes': series_total or regular_count,
+                'total_episodes': series_total,
                 'format': anime.get('format', ''),
                 'status': _norm_status(anime.get('status'),
                                        sum(1 for v in (anime.get('watched') or {}).values() if v),
@@ -2897,7 +3030,7 @@ def anime_library_get():
                     file_detail = None
             if qbt:
                 file_progress = file_detail.get('progress') if file_detail else None
-                progress = round((file_progress if file_progress is not None else qbt.get('progress', 0)) * 100, 1)
+                progress = _download_percent(file_progress if file_progress is not None else qbt.get('progress', 0))
                 state = qbt.get('state', 'unknown')
                 in_qbt = True
             else:
@@ -2920,7 +3053,7 @@ def anime_library_get():
             # Un torrent completado puede seguir fuera de las carpetas registradas (por ejemplo,
             # si qBittorrent conservó otro `save_path`). En ese caso no perder el contrato local:
             # indexar el contenido una vez por hash y casar el episodio desde ese índice.
-            local_ep = None
+            local_ep = local_by_path.get(ep_data.get('local_path'))
             # New selections resolve by the exact torrent path, not by episode number.
             if qbt and ep_data.get('relative_path'):
                 video = _qbt_file_path(qbt, ep_data['relative_path'])
@@ -2944,8 +3077,13 @@ def anime_library_get():
                             or local_map.get(('episode', ep_num)))
                 if local_ep is None and ep_num in (-1, 0, 1):
                     local_ep = local_map.get(('episode', -1))
+            # qBittorrent puede crear el archivo a tamaño completo antes de terminar.
+            if in_qbt and progress < 100 and ep_data.get('from_batch_selection'):
+                local_ep = None
             local_path = local_ep.get('path', '') if local_ep else ''
             original_path = local_ep.get('original_path', '') if local_ep else ''
+            if local_ep and not in_qbt:
+                progress, state = 100, 'local'
 
             identity_key = episode_key
             episodes_out.append({
@@ -2957,6 +3095,7 @@ def anime_library_get():
                 'file_index': ep_data.get('file_index'),
                 'relative_path': ep_data.get('relative_path', ''),
                 'from_batch_selection': bool(ep_data.get('from_batch_selection')),
+                'ep_type': ep_data.get('ep_type', 'episode'),
                 'progress': progress,
                 'state': state,
                 'size': (file_detail.get('size', 0) if file_detail else (qbt.get('size', 0) if qbt else 0)),
@@ -2979,6 +3118,10 @@ def anime_library_get():
         for local in local_eps:
             path = str(local.get('path') or '')
             if not path or path in claimed_local:
+                continue
+            # The exact selected records own this package; scanning cannot add omitted files.
+            original = str(local.get('original_path') or path).replace('\\', '/')
+            if any(f'/{root}/' in '/' + original for root in selected_roots):
                 continue
             local_key, local_season = _local_episode_identity(local)
             if local_key in claimed_keys:
@@ -3010,7 +3153,8 @@ def anime_library_get():
         is_single = (total == 1 or fmt in ('MOVIE', 'MUSIC')
                      or (total == 0 and len(episodes_out) == 1 and episodes_out[0]['num'] < 1))
         if is_single:
-            dl = next((e for e in episodes_out if e.get('info_hash')), None)
+            dl = (next((e for e in episodes_out if e['num'] > 0 and e.get('info_hash')), None)
+                  or next((e for e in episodes_out if e.get('info_hash')), None))
             if dl:
                 dl['num'] = 1
                 episodes_out = [dl]
@@ -3024,7 +3168,9 @@ def anime_library_get():
                 if n not in known_ep_nums:
                     episodes_out.append({'num': n, 'title': '', 'info_hash': '', 'progress': 0,
                                          'state': 'missing', 'size': 0, 'in_qbt': False, 'added_on': 0,
-                                         'watched': False, 'episode_key': str(n)})
+                                         'watched': bool(watched_map.get(str(n))), 'episode_key': str(n),
+                                         'resume_pos': positions_map.get(str(n), 0),
+                                         'duration': durations_map.get(str(n), 0)})
             episodes_out.sort(key=lambda e: (e['num'] < 0, e.get('season') or 0, e['num']))
 
         # Propagate batch (ep 0) state to individual placeholder episodes so that
@@ -3056,6 +3202,7 @@ def anime_library_get():
                         e['filename'] = local_ep.get('filename', '')
 
         for e in episodes_out:
+            e['progress_ts'] = anime.get('progress_ts', {}).get(e.get('episode_key') or str(e['num']), 0)
             e['has_thumb'] = _thumb_key(
                 anime_id, e['num'], e.get('ep_type') == 'special', e.get('episode_key', '')
             ) in all_thumbs
@@ -3091,6 +3238,7 @@ def anime_library_get():
             'cover_rev': anime.get('cover_rev', 0),
             'banner': _hd(anime.get('banner', ''), hero=True),
             'banner_source': anime.get('banner_source', ''),
+            'banner_locked': bool(anime.get('banner_locked')),
             'banner_detail': _hd(anime.get('banner_detail', ''), hero=True),
             'logo': _hd(anime.get('logo', ''), hero=True),
             'synopsis': anime.get('synopsis', ''),
@@ -3120,8 +3268,19 @@ def anime_library_get():
                     _anadir_carpeta(fresca[aid], carpeta)
         _lib_write(fresca)
         print(f'[anime] carpetas nuevas por save_path en {len(carpetas_nuevas)} serie(s)', flush=True)
+    from api.storage_locations import disk_labels
+    for item in result:
+        episodes = item['episodes']
+        item['storage_disks'] = disk_labels(e.get('local_path') for e in episodes if e.get('in_local')
+                                             and (not e.get('in_qbt') or e.get('progress', 0) >= 100))
+        item['download_disks'] = disk_labels(
+            hash_map.get(e.get('info_hash'), {}).get('save_path') for e in episodes
+            if e.get('in_qbt') and e.get('progress', 0) < 100
+            and not (e.get('num') == 0 and e.get('from_batch_selection')))
     if request.args.get('summary') == '1':
         return jsonify(_compact_library_result(result))
+    if hasattr(g, 'startup_index'):
+        g.startup_index.save(result, g.startup_scans)
     return jsonify(result)
 
 
@@ -3222,6 +3381,13 @@ def anime_library_add():
                         }
 
     _lib_write(lib)
+    if data.get('track_only'):
+        entry = lib[anime_id]
+        return jsonify({'ok': True, 'id': anime_id, 'entry': {
+            'id': anime_id, **{key: entry.get(key) for key in
+                ('al_id', 'mal_id', 'title', 'title_romaji', 'cover', 'format', 'total_episodes', 'status', 'added_at')},
+            'episodes': [], 'downloaded_count': 0,
+        }})
     return jsonify({'ok': True, 'id': anime_id})
 
 
@@ -3323,6 +3489,26 @@ def anime_ep_override(anime_id):
         return jsonify({'error': 'not found'}), 404
 
     overrides = lib[anime_id].setdefault('episode_overrides', {})
+    changed_slots = set()
+    reviewed = [path for path in overrides if _Path(path).name == filename and _Path(path).is_absolute()]
+    if reviewed:
+        from api.anime_import_review import apply_local_matches
+        changes = {}
+        for path in reviewed:
+            previous = overrides[path]
+            if ep_type == 'hidden':
+                changes[path] = 'hidden'
+            elif isinstance(previous, dict):
+                changes[path] = {**previous, 'ep_type': ep_type}
+            else:
+                # Restoring a hidden file falls back to the existing filename parser.
+                overrides.pop(path, None)
+        try:
+            changed_slots = apply_local_matches(lib[anime_id], changes)
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        for folder in _carpetas_de(lib[anime_id]):
+            invalidar_escaneo(folder)
     if ep_type == 'episode':
         overrides.pop(filename, None)   # reset → remove override
     else:
@@ -3332,6 +3518,8 @@ def anime_ep_override(anime_id):
         lib[anime_id].pop('episode_overrides', None)
 
     _lib_write(lib)
+    for slot in changed_slots:
+        _borrar_thumbs(anime_id, slot)
     return jsonify({'ok': True})
 
 
@@ -3567,13 +3755,29 @@ def _backdrop_candidates(v: dict) -> list:
         try:
             imgs = _http.get(f"https://api.themoviedb.org/3/{tmdb_type}/{tmdb_id}/images",
                               params={'api_key': _tmdb_key(), 'include_image_language': 'en,null'}, timeout=8).json()
-            backdrops = sorted(imgs.get('backdrops') or [], key=lambda b: -(b.get('vote_average') or 0))
+            backdrops = _ranked_backdrops(imgs)
             for b in backdrops[:12]:
                 add(f"https://image.tmdb.org/t/p/w1280{b['file_path']}", 'tmdb', 'TMDB')
         except Exception:
             pass
 
     return out
+
+
+@anime_bp.get('/library/<anime_id>/hero-art')
+def anime_hero_art(anime_id):
+    """Arte de la serie ya identificada, sin modificar el fondo de la temporada."""
+    from api.media_art import _art_de
+    entry = _lib_read().get(anime_id)
+    if not entry:
+        return jsonify(error='not found'), 404
+    if not entry.get('tmdb_id') or not _tmdb_key():
+        return jsonify({})
+    kind = 'movie' if entry.get('tmdb_type') == 'movie' else 'series'
+    art = _art_de(kind, entry['tmdb_id'])
+    if art is None:
+        return jsonify(error='Arte de TMDB no disponible'), 503
+    return jsonify(logo=art.get('logo'), banner=None if entry.get('banner_locked') else art.get('backdrop'))
 
 
 @anime_bp.route('/library/<anime_id>/backdrop_options', methods=['GET'])
@@ -3638,14 +3842,15 @@ def anime_clear_episodes(anime_id):
     # video files and unlinking the folder (+ its scan mapping) so it isn't re-linked.
     # The entry is kept (cover/status/watch progress) → re-downloadable via torrents.
     carpetas = _carpetas_de(entry)
-    if carpetas and delete_files:
-        # TODAS sus carpetas: una serie repartida entre discos dejaría los ficheros de la
-        # otra ocupando espacio sin que nada volviese a mencionarlos.
-        for ep in _escanear_carpetas(entry):
-            try:
-                _Path(ep['path']).unlink()
-            except Exception:
-                pass
+    if delete_files:
+        from api.anime_release import release_files
+        try:
+            release_files(anime_id, lib, remove_from_qbt)
+        except ValueError as error:
+            return jsonify(error=str(error)), 409
+        except Exception as error:
+            record_error('anime', error, op='release_files', anime_id=anime_id)
+            return jsonify(error='No se pudieron borrar todos los archivos. La ficha y el progreso se conservan; reintenta.'), 500
         entry.pop('local_path', None)
         entry.pop('local_paths', None)
         entry.pop('episode_overrides', None)
@@ -3654,7 +3859,7 @@ def anime_clear_episodes(anime_id):
         if any(q is not None for q in quitados):
             _scanpaths_write(sp)
 
-    if remove_from_qbt:
+    if remove_from_qbt and not delete_files:
         seen_hashes = set()
         for ep in entry.get('episodes', {}).values():
             ih = ep.get('info_hash', '')
@@ -3894,6 +4099,7 @@ def anime_scan_suggest():
 @anime_bp.route('/browse', methods=['GET'])
 def anime_browse():
     path = request.args.get('path', '').strip()
+    from api.roots import _usage
 
     def _to_win(p: str) -> str:
         if not _is_wsl():
@@ -3920,6 +4126,7 @@ def anime_browse():
                         'path': str(mp),
                         'win_path': f'{letter.upper()}:\\',
                         'is_drive': True,
+                        **_usage(str(mp)),
                     })
             return jsonify({'path': '', 'win_path': '', 'parent': None, 'items': drives})
         else:
@@ -3948,6 +4155,7 @@ def anime_browse():
         'win_path': _to_win(str(p)),
         'parent': parent,
         'items': items,
+        **_usage(str(p)),
     })
 
 
@@ -3968,6 +4176,22 @@ def anime_scan_match():
         return jsonify({'error': 'anilist_id must be positive'}), 400
     if not _Path(folder).is_dir():
         return jsonify({'error': f'No existe la carpeta: {folder}'}), 400
+
+    overrides = None
+    if 'review' in body:
+        from api.anime_import_review import reviewed_overrides
+        try:
+            overrides = reviewed_overrides(folder, body['review'])
+        except (ValueError, OSError) as error:
+            return jsonify({'error': str(error)}), 400
+        from api.anime_import_review import apply_local_matches
+        from copy import deepcopy
+        existing_lib = _lib_read()
+        existing = existing_lib.get(_lib_key(existing_lib, al_id=anilist_num, title=title), {})
+        try:
+            apply_local_matches(deepcopy(existing), overrides)
+        except ValueError as error:
+            return jsonify({'error': str(error)}), 409
 
     data = _scanpaths_read()
     mappings = data.setdefault('mappings', {})
@@ -4012,6 +4236,10 @@ def anime_scan_match():
     if library_id not in lib:
         lib[library_id] = {'title': title, 'cover': cover, 'episodes': {}}
     _anadir_carpeta(lib[library_id], folder)
+    changed_slots = set()
+    if overrides is not None:
+        changed_slots = apply_local_matches(lib[library_id], overrides)
+        invalidar_escaneo(folder)
     lib[library_id]['al_id'] = anilist_num
     for k, v in al_meta.items():
         if v and (not lib[library_id].get(k)):
@@ -4022,6 +4250,8 @@ def anime_scan_match():
     if al_meta.get('format'):
         lib[library_id]['format'] = al_meta['format']
     _lib_write(lib)
+    for slot in changed_slots:
+        _borrar_thumbs(library_id, slot)
     return jsonify({'ok': True, 'id': library_id})
 
 
@@ -4260,14 +4490,19 @@ def anime_play():
             start_pos = 0.0
 
         def _launch_and_track(video):
-            ok, proc, wl_dir = _launch_mpv(video, sub_file, start_pos)
-            if not ok:
-                return False
-            if anime_id:
+            token = acquire_usage('mpv', [_Path(video)])
+            try:
+                ok, proc, wl_dir = _launch_mpv(video, sub_file, start_pos)
+                if not ok:
+                    release_usage(token)
+                    return False
                 dur = _video_duration(video)
-                threading.Thread(target=_track_mpv_session,
-                                 args=(proc, wl_dir, anime_id, ep_str, dur),
+                threading.Thread(target=run_using_token,
+                                 args=(_track_mpv_session, token, proc, wl_dir, anime_id, ep_str, dur, _lib_path()),
                                  daemon=True).start()
+            except Exception:
+                release_usage(token)
+                raise
             return True
 
         video, err = resolve_episode_video(data)
@@ -4284,11 +4519,18 @@ def _video_to_win(path: str) -> str:
     """Convierte una ruta WSL (/mnt/d/..) a Windows (D:\\..) para libmpv en la shell
     nativa. Fuera de WSL devuelve la ruta tal cual."""
     try:
-        return subprocess.check_output(
+        converted = subprocess.check_output(
             ['wslpath', '-w', path], stderr=subprocess.DEVNULL, timeout=3
         ).decode().strip()
     except Exception:
         return path
+    # libmpv hereda el límite MAX_PATH del ejecutable que lo aloja, no el de mpv.exe.
+    if len(converted.encode('utf-16-le')) // 2 >= 260 and not converted.startswith('\\\\?\\'):
+        if re.match(r'^[A-Za-z]:\\', converted):
+            return '\\\\?\\' + converted
+        if converted.startswith('\\\\'):
+            return '\\\\?\\UNC\\' + converted[2:]
+    return converted
 
 
 def _sidecar_subs(path: str) -> list:
@@ -4367,6 +4609,8 @@ def _probe_tracks(path: str) -> dict:
     for i, ext in enumerate(_sidecar_subs(path)):
         ext['index'] = len(subs)
         subs.append(ext)
+    from api.subtitle_timing import annotate
+    annotate(_Path(path), subs)
     # Pista española preferida (sid 1-based) calculada aquí, no en mpv: --slang sólo mira el
     # código de idioma, pero el español latino vive muchas veces sólo en el TÍTULO ('LAT',
     # 'SPA-LAT', 'Spanish (LAT)'…). sub_lang mira código Y título y prioriza latino. 0 = ninguna.
@@ -4389,6 +4633,7 @@ def _scrub_key(video: str) -> str:
     return hashlib.md5(video.encode('utf-8', 'ignore')).hexdigest()[:16]
 
 
+@uses_video('video')
 def _gen_scrub_thumbs(video: str, key: str):
     """Genera t_00001.jpg… (una cada _SCRUB_IV s, ancho 240) para el scrubbing del
     reproductor nativo, en un ffmpeg de fondo. Idempotente: si ya está hecho no repite;
@@ -4405,7 +4650,9 @@ def _gen_scrub_thumbs(video: str, key: str):
         tdir.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+             '-threads', '2', '-filter_threads', '1',
              '-i', video, '-vf', f'fps=1/{_SCRUB_IV},scale=240:-2', '-q:v', '5',
+             '-threads', '1',
              str(tdir / 't_%05d.jpg')],
             stderr=subprocess.DEVNULL, timeout=600,
         )
@@ -4520,7 +4767,21 @@ def anime_stream(anime_id, episode):
     video, err = video_de_biblioteca(anime_id, episode, episode_key)
     if err:
         return jsonify({'error': err[0]}), err[1]
-    return send_file(video, conditional=True)
+    token = None
+    try:
+        token = acquire_usage('stream móvil', [_Path(video)])
+        response = send_file(video, conditional=True)
+        response.direct_passthrough = False
+        response.call_on_close(lambda: release_usage(token))
+        return response
+    except ValueError as error:
+        if token:
+            release_usage(token)
+        return jsonify(error=str(error)), 409
+    except Exception:
+        if token:
+            release_usage(token)
+        raise
 
 
 @anime_bp.route('/episode_torrents/<anime_id>/<int:episode>')
@@ -4539,6 +4800,10 @@ def anime_episode_torrents(anime_id, episode):
     if not anime:
         return jsonify({'error': 'anime not in library'}), 404
 
+    return jsonify(_episode_torrent_choices(anime, episode))
+
+
+def _episode_torrent_choices(anime, episode):
     base = [t for t in (anime.get('title_romaji'), anime.get('title')) if t]
     # Los sinónimos sólo se piden POR ID. Buscar en AniList por nombre trae la ficha de otra obra
     # cuando el título es genérico, y entonces las consultas de Nyaa se llenan de alias ajenos.
@@ -4564,7 +4829,7 @@ def anime_episode_torrents(anime_id, episode):
             salida.append(torrent)
 
     salida.sort(key=lambda t: (not t['trusted'], -t['seeders']))
-    return jsonify(salida[:30])
+    return salida[:30]
 
 
 @anime_bp.route('/episode_download/<anime_id>/<int:episode>', methods=['POST'])
@@ -4585,6 +4850,22 @@ def anime_episode_download(anime_id, episode):
     if not link:
         return jsonify({'error': 'no link'}), 400
 
+    # Reuse the server's cached Nyaa choices, never the client's batch flag/title/link.
+    choices = _episode_torrent_choices(anime, episode)
+    requested_hash = str(datos.get('info_hash') or '').lower()
+    torrent = next((row for row in choices if
+        (requested_hash and str(row.get('info_hash') or '').lower() == requested_hash)
+        or link in (row.get('magnet'), row.get('torrent_url'))), None)
+    if torrent is None:
+        return jsonify(error='Vuelve a consultar los torrents de este episodio'), 409
+    if torrent.get('episode') == 0:
+        return jsonify(error='Elige los archivos del lote antes de descargar', batch_required=True), 409
+    if torrent.get('episode') != episode:
+        return jsonify(error='El torrent no corresponde a este episodio'), 409
+    link = (torrent.get('magnet') or torrent.get('torrent_url') or '').strip()
+    if not link:
+        return jsonify(error='El torrent verificado no tiene un enlace de descarga'), 409
+
     try:
         ok, msg = _qbt_add_link(link, _anime_save_dir(anime.get('title') or anime.get('title_romaji') or ''))
     except Exception as e:
@@ -4592,11 +4873,9 @@ def anime_episode_download(anime_id, episode):
     if not ok:
         return jsonify({'ok': False, 'msg': msg}), 502
 
-    # Se apunta bajo el episodio PEDIDO aunque el torrent sea un lote: lo que el usuario quiere ver
-    # es ese episodio, y el resto del lote lo recoge igual el escaneo de la carpeta local.
     anime.setdefault('episodes', {})[str(episode)] = {
-        'title':     datos.get('torrent_title', ''),
-        'info_hash': (datos.get('info_hash') or '').lower(),
+        'title':     torrent.get('title', ''),
+        'info_hash': (torrent.get('info_hash') or '').lower(),
         'added_on':  int(time.time()),
     }
     _lib_write(lib)
@@ -4608,11 +4887,13 @@ def anime_native_resolve():
     """Resuelve la ruta del vídeo para el reproductor NATIVO embebido (libmpv en la
     shell Windows), SIN lanzar mpv externo — el motor vive en la shell y recibe la
     ruta por IPC. Devuelve la ruta Windows + la posición de reanudación."""
+    usage_token = None
     try:
         data = request.get_json(silent=True) or {}
         video, err = resolve_episode_video(data)
         if err:
             return jsonify({'error': err[0]}), err[1]
+        usage_token = acquire_usage('native', [_Path(video)], journal=native_usage_journal())
         anime_id = data.get('anime_id', '')
         ep_str   = str(data.get('episode_key') or data.get('episode', -1))
         if data.get('start_pos') is not None:
@@ -4627,6 +4908,7 @@ def anime_native_resolve():
         threading.Thread(target=_gen_scrub_thumbs, args=(video, key), daemon=True).start()
         return jsonify({
             'ok': True,
+            'usage_token': usage_token,
             'path': video,
             'win_path': _video_to_win(video),
             'resume_pos': resume,
@@ -4635,6 +4917,8 @@ def anime_native_resolve():
             **_probe_tracks(video),
         })
     except Exception as e:
+        if usage_token:
+            release_usage(usage_token)
         return jsonify({'error': f'internal error: {e}'}), 500
 
 
@@ -4684,9 +4968,10 @@ def anime_native_progress():
             if not was_watched:   # solo la PRIMERA vez que pasa a visto (evita duplicados)
                 _history_append(anime_id, lib[anime_id].get('title', anime_id),
                                 _episode_number(ep_str), lib[anime_id].get('cover', ''))
+            # El reproductor nativo ya encadena episodios al terminar. Solo mpv externo usa from_mpv.
             push_sse_event('watched', anime_id=anime_id, ep_str=ep_str,
                            last_watched_at=now, watched=True,
-                           duration=int(duration), from_mpv=True)
+                           duration=int(duration))
         else:
             # Progreso parcial: bump de last_watched_at para que "Continuar viendo"
             # muestre/reordene la serie al instante (no solo al completar).
@@ -4854,7 +5139,7 @@ def _fetch_seasonal(season, year, sort_by, gql_sort):
 
 
 def _episode_number(value) -> int:
-    match = re.fullmatch(r'[sS]\d{1,2}[eE](\d{1,4})', str(value or ''))
+    match = re.fullmatch(r'[sS]p?\d{1,2}[eE](\d{1,4})', str(value or ''))
     if match:
         return int(match.group(1))
     try:
@@ -4871,6 +5156,8 @@ def anime_watched_toggle(anime_id):
     if anime_id not in lib:
         return jsonify({'error': 'anime not found'}), 404
     watched = lib[anime_id].setdefault('watched', {})
+    from api.anime_progress import marcar_fecha
+    marcar_fecha(lib[anime_id], episode)
     if episode in watched:
         del watched[episode]
         state = False
@@ -5073,10 +5360,15 @@ def anime_thumb(anime_id, episode):
     if not ep_data:
         ep_data = (anime.get('episodes') or {}).get(str(episode)) or {}
 
-    if is_special and _carpetas_de(anime):
+    if ep_data.get('from_import_review'):
+        video, err = video_de_biblioteca(anime_id, episode, episode_key)
+        if err:
+            video = ''
+    elif is_special and _carpetas_de(anime):
         scanned = _escanear_carpetas(anime)
         matched = next((e for e in scanned
-                        if e.get('ep_type') == 'special' and e['num'] == episode), None)
+                        if e.get('ep_type') == 'special' and e['num'] == episode
+                        and (not episode_key or _local_episode_identity(e)[0] == episode_key)), None)
         video = matched['path'] if matched else ''
     elif ep_data.get('info_hash') or ep_data.get('relative_path'):
         video, err = resolve_episode_video({
@@ -5162,22 +5454,31 @@ threading.Thread(target=_pregen_thumbs, daemon=True).start()
 # ── AniSkip — OP/ED timestamp lookup ──────────────────────────────────────────
 
 _ANISKIP = 'https://api.aniskip.com/v2'
-_aniskip_cache: dict = {}   # (mal_id, episode) → {op_start, op_end, ed_start, ed_end}
+_aniskip_cache: dict = {}   # (mal_id, episode) → (intervals, expiry); confirmed misses expire
+_ANISKIP_MISS_TTL = 300
+_ANISKIP_CACHE_MAX = 2048
 
 
 @anime_bp.route('/skip_times/<int:mal_id>/<int:episode>')
 def anime_skip_times(mal_id, episode):
     key = (mal_id, episode)
-    if key in _aniskip_cache:
-        return jsonify(_aniskip_cache[key])
+    cached = _aniskip_cache.get(key)
+    if cached and (cached[1] is None or time.monotonic() < cached[1]):
+        return jsonify(cached[0])
+    _aniskip_cache.pop(key, None)
     try:
         r = _http.get(
             f'{_ANISKIP}/skip-times/{mal_id}/{episode}',
             params=[('types[]', 'op'), ('types[]', 'ed'), ('episodeLength', '0')],
             timeout=6,
         )
-        r.raise_for_status()
-        data = r.json()
+        missing = False
+        if getattr(r, 'status_code', 200) == 404:
+            data = r.json()
+            missing = data.get('found') is False and data.get('results') == [] and data.get('statusCode') == 404
+        if not missing:
+            r.raise_for_status()
+            data = r.json()
         result: dict = {}
         for item in (data.get('results') or []):
             iv  = item.get('interval') or {}
@@ -5188,7 +5489,9 @@ def anime_skip_times(mal_id, episode):
             elif st in ('ed', 'recap'):
                 result['ed_start'] = round(iv.get('startTime', 0), 2)
                 result['ed_end']   = round(iv.get('endTime',   0), 2)
-        _aniskip_cache[key] = result
+        _aniskip_cache[key] = (result, time.monotonic() + _ANISKIP_MISS_TTL if missing else None)
+        while len(_aniskip_cache) > _ANISKIP_CACHE_MAX:
+            _aniskip_cache.pop(next(iter(_aniskip_cache)), None)
         return jsonify(result)
     except Exception as e:
         record_error('anime', e, op='aniskip', mal_id=mal_id, episode=episode)
@@ -5576,7 +5879,8 @@ def recs_for_al(al_id: int) -> list:
     cached = _al_cache_get('recs', al_id)
     if cached is not None:
         return cached
-    resp = _http.post(_ANILIST, json={'query': _REC_QUERY, 'variables': {'id': al_id}}, timeout=10)
+    resp = _anilist_post(_REC_QUERY, {'id': al_id})
+    resp.raise_for_status()
     nodes = (resp.json().get('data', {}).get('Media', {})
              .get('recommendations', {}).get('nodes', []))
     recs = []
@@ -5608,36 +5912,7 @@ def anime_recommendations(al_id):
     if cached is not None:
         return jsonify(cached)
     try:
-        resp = _http.post(
-            _ANILIST,
-            json={'query': _REC_QUERY, 'variables': {'id': al_id}},
-            timeout=10,
-        )
-        nodes = (resp.json()
-                 .get('data', {})
-                 .get('Media', {})
-                 .get('recommendations', {})
-                 .get('nodes', []))
-        recs = []
-        for node in nodes:
-            if not node.get('rating'):
-                continue
-            m = node.get('mediaRecommendation')
-            if not m:
-                continue
-            recs.append({
-                'al_id':        m['id'],
-                'title':        m['title'].get('english') or m['title'].get('romaji', ''),
-                'title_romaji': m['title'].get('romaji', ''),
-                'cover':        _al_cover(m),
-                'score':        m.get('averageScore') or 0,
-                'genres':       (m.get('genres') or [])[:3],
-                'format':       m.get('format', ''),
-                'episodes':     m.get('episodes') or 0,
-                'status':       m.get('status', ''),
-                'rating':       node['rating'],
-            })
-        threading.Thread(target=_al_cache_set, args=('recs', al_id, recs), daemon=True).start()
+        recs = recs_for_al(al_id)
         for rec in recs:
             if rec['cover']:
                 threading.Thread(target=_warm_img, args=(rec['cover'],), daemon=True).start()
@@ -5664,8 +5939,15 @@ def anime_franchise(al_id):
     """Todas las entregas de la franquicia (recorriendo relaciones de AniList)
     en ORDEN DE ESTRENO, marcando las que tienes en la biblioteca. Cache 24h."""
     cached = _al_cache_get('franchise', al_id)
-    if cached is not None:
-        return jsonify(cached)
+    if cached is not None and not (request.args.get('connections') == '1' and 'links' not in cached):
+        if not cached.get('truncated') and 'shared' not in cached:
+            cached = {**cached, 'shared': True}
+            _al_cache_set('franchise', al_id, cached, aliases=[item['al_id'] for item in cached['items']])
+        owned = {int(v['al_id']) for v in _lib_read().values() if v.get('al_id')}
+        return jsonify({**cached, 'items': [
+            {**item, 'is_current': item['al_id'] == al_id, 'in_library': item['al_id'] in owned}
+            for item in cached['items']
+        ]})
 
     nodes, visited, queue = {}, set(), [al_id]
     queries, MAX_NODES, MAX_QUERIES = 0, 40, 25
@@ -5711,9 +5993,14 @@ def anime_franchise(al_id):
             'in_library': m['id'] in owned,
             'is_current': m['id'] == al_id,
         })
-    result = {'items': items, 'truncated': bool(queue)}
+    complete = not queue and len(nodes) == len(visited)
+    links = [{'from': m['id'], 'to': edge['node']['id'], 'type': edge['relationType']}
+             for m in nodes.values() for edge in (m.get('relations') or {}).get('edges') or []
+             if edge.get('relationType') in _FRANCHISE_REL and (edge.get('node') or {}).get('id') in nodes]
+    result = {'items': items, 'links': links, 'truncated': bool(queue), 'shared': complete}
     if al_id in nodes:   # solo cachear si al menos se resolvió la raíz
-        threading.Thread(target=_al_cache_set, args=('franchise', al_id, result), daemon=True).start()
+        # Persistir antes de responder; compartir solo un recorrido completo de la saga.
+        _al_cache_set('franchise', al_id, result, aliases=nodes if complete else ())
     return jsonify(result)
 
 
@@ -5788,11 +6075,8 @@ def anime_tags(al_id):
     if cached is not None:
         return jsonify(cached)
     try:
-        resp = _http.post(
-            _ANILIST,
-            json={'query': _TAGS_QUERY, 'variables': {'id': al_id}},
-            timeout=10,
-        )
+        resp = _anilist_post(_TAGS_QUERY, {'id': al_id})
+        resp.raise_for_status()
         media = (resp.json().get('data', {}).get('Media', {}) or {})
         tags  = media.get('tags') or []
         mal_id = media.get('idMal')
@@ -5918,6 +6202,7 @@ _load_stacks_cache()
 
 _AL_CACHE_PATH = _Path.home() / '.animanga_cache.json'
 _AL_CACHE_TTL  = 7 * 86400  # 7 days — tags/recs rarely change
+_al_cache_lock = threading.Lock()
 
 
 def _al_cache_get(section: str, key) -> object:
@@ -5933,15 +6218,17 @@ def _al_cache_get(section: str, key) -> object:
     return None
 
 
-def _al_cache_set(section: str, key, value):
+def _al_cache_set(section: str, key, value, *, aliases=()):
     """Persist a value in the AniList disk cache under (section, key)."""
-    with swallow('anime', 'al_cache_set', path=str(_AL_CACHE_PATH), section=section):
+    with _al_cache_lock, swallow('anime', 'al_cache_set', path=str(_AL_CACHE_PATH), section=section):
         try:
             with open(_AL_CACHE_PATH) as f:
                 data = json.load(f)
         except Exception:
             data = {}         # caché corrupta al escribir: se arranca de cero (auto-sana), esperado
         data.setdefault(section, {})[str(key)] = {'data': value, 'ts': int(time.time())}
+        for alias in aliases:
+            data[section][str(alias)] = data[section][str(key)]
         write_json_atomic(_AL_CACHE_PATH, data, durable=False)
 
 

@@ -82,3 +82,47 @@ describe('lote de subtítulos: fuente elegida a mano', () => {
     expect(s.choices).toEqual({ 2: { kind: 'track', sub_index: 0 } })
   })
 })
+
+it('Solo IA abre las pistas locales sin buscar en la web y descarta fuentes externas previas', async () => {
+  setActivePinia(createPinia())
+  const s = seed(), anime = useAnimeStore()
+  s.policy = 'solo_ia'
+  s.choices = { 1: { kind: 'premade', info: { source: 'subdivx' } } }
+  s.selected = new Set([1])
+  anime.translateSubs = vi.fn()
+  await s.pickSource(1)
+  expect(anime.translateSubs.mock.calls[0][2].policy).toBe('solo_ia')
+  post.mockClear()
+  await s.start()
+  expect(post.mock.calls[0][1].items[0].choice).toBeUndefined()
+})
+
+it('translateSubs Solo IA pide solo pistas incrustadas y conserva el selector manual', async () => {
+  setActivePinia(createPinia())
+  const { api } = await import('@/lib/api')
+  api.get.mockResolvedValue({ tracks: [{ sub_index: 3, language: 'eng' }], translation: { label: 'IA' } })
+  const anime = useAnimeStore(), onPick = vi.fn()
+  await anime.translateSubs({ id: '11771', title: 'Kuroko' }, { num: 1 }, { policy: 'solo_ia', onPick })
+  expect(new URL(api.get.mock.calls.at(-1)[0], 'http://local').searchParams.get('policy')).toBe('solo_ia')
+  expect(anime.subTrackModal).toMatchObject({ policy: 'solo_ia', tracks: [{ sub_index: 3 }], onPick })
+})
+
+it('el escaneo sustituye los items obsoletos por la selección autoritativa del backend', async () => {
+  setActivePinia(createPinia())
+  const s = seed()
+  post.mockResolvedValueOnce({ items: [ITEMS[0]], episodes: [{ ...ITEMS[0], file_present: true, recommended: 'process' }] })
+  await s.runScan()
+  expect(s.items).toEqual([ITEMS[0]])
+  post.mockClear()
+  await s.start()
+  expect(post.mock.calls[0][1].items).toEqual([ITEMS[0]])
+})
+
+it('Solo IA permite abrir el selector sin pistas y comunica ese estado sin búsquedas alternativas', async () => {
+  setActivePinia(createPinia())
+  const { api } = await import('@/lib/api')
+  api.get.mockResolvedValueOnce({ tracks: [], external_tracks: [], spanish_tracks: [] })
+  const anime = useAnimeStore()
+  await anime.translateSubs({ id: '11771' }, { num: 1 }, { policy: 'solo_ia', onPick: vi.fn() })
+  expect(anime.subTrackModal).toMatchObject({ policy: 'solo_ia', tracks: [] })
+})

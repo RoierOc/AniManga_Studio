@@ -40,7 +40,7 @@ async function read(n) { await store.addToLibrary(n, n.name); store.openReader({
 
 <template>
   <Teleport to="body">
-    <Transition name="modal">
+    <Transition name="modal" appear>
       <div v-if="store.browseOpen" class="nb__ov" @click.self="store.closeBrowse()">
         <div ref="boxEl" class="nb" role="dialog" aria-label="Catálogo de SkyNovels">
           <header class="nb__head">

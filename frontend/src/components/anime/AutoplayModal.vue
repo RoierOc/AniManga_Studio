@@ -11,7 +11,6 @@ const offset = computed(() => C * (1 - store.autoplaySeconds / 10))
 
 function playNow() {
   const a = store.autoplay
-  store.dismissAutoplay()
   store.playAutoplay(a)
 }
 </script>

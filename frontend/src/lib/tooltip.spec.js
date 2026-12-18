@@ -66,3 +66,13 @@ describe('tooltip propio', () => {
     expect(burbuja.textContent).toContain('<img')
   })
 })
+
+it('retira el aviso si desaparece el botón que tenía el foco', async () => {
+  document.body.innerHTML = '<button data-tip="Limpiar búsqueda"></button>'
+  const button = document.querySelector('button')
+  button.dispatchEvent(new window.FocusEvent('focusin', { bubbles: true }))
+  expect(document.querySelector('.tipbubble.is-on')).toBeTruthy()
+  button.remove()
+  await fotograma()
+  expect(document.querySelector('.tipbubble.is-on')).toBeNull()
+})

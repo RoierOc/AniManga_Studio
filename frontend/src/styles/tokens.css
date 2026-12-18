@@ -154,3 +154,13 @@ html.mode-cine {
   --azure-haze:  rgba(91, 110, 232, 0.13);
   --ice:         #b3bcff;
 }
+
+:root[data-theme="prisma"] {
+  --prisma-accent: var(--hero-accent, #87baff);
+  --prisma-deep: var(--hero-deep, #080c15);
+  --prisma-light: var(--hero-light, #c7dcff);
+  --prisma-contrast: var(--hero-contrast, #99deea);
+  --prisma-panel: color-mix(in srgb, var(--hero-base,#101727) 92%, white);
+  --prisma-haze: color-mix(in srgb, var(--prisma-accent) 14%, transparent);
+  --prisma-halo: color-mix(in srgb, var(--prisma-accent) 24%, transparent);
+}

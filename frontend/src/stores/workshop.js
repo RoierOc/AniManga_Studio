@@ -22,6 +22,11 @@ export const useWorkshopStore = defineStore('workshop', {
     committing: false,
     // staged = { token, filename, title, method, count, cover, chapters:[{chapter,start,count}], busy }
     staged: null,
+    stagedFiles: [],
+    importError: '',
+    analyzedCount: 0,
+    analyzingTotal: 0,
+    reviewId: 0,
   }),
   getters: {
     methodLabel: (s) => METHOD_LABEL[s.staged?.method] || s.staged?.method || '',
@@ -47,28 +52,46 @@ export const useWorkshopStore = defineStore('workshop', {
       return this.staged ? `/api/import/thumb?token=${this.staged.token}&idx=${idx}` : ''
     },
 
-    // Sube UN archivo y obtiene la división detectada (sin escribir nada todavía).
-    async analyze(file) {
+    // Analiza en serie para no multiplicar la memoria de archivos grandes.
+    async analyzeFiles(files, title = '') {
+      if (this.analyzing || this.committing) return
+      this.cancelStaged()
+      const reviewId = this.reviewId
       this.analyzing = true
+      this.analyzedCount = 0
+      this.analyzingTotal = files.length
       try {
-        const fd = new FormData()
-        fd.append('file', file)
-        const d = await api.upload('/api/import/analyze', fd)
-        this.staged = {
-          token: d.token, filename: d.filename, title: d.suggestedTitle || '',
-          method: d.method, count: d.count, cover: d.cover,
-          chapters: (d.chapters || []).map(c => ({ ...c })), busy: false,
+        for (const file of files) {
+          const fd = new FormData()
+          fd.append('file', file)
+          const d = await api.upload('/api/import/analyze', fd)
+          if (reviewId !== this.reviewId) return
+          this.stagedFiles.push({
+            token: d.token, filename: d.filename, title: title || d.suggestedTitle || '',
+            suggestedTitle: d.suggestedTitle || '',
+            method: d.method, count: d.count, cover: d.cover,
+            chapters: (d.chapters || []).map(c => ({ ...c })), busy: false,
+          })
+          this.analyzedCount++
         }
+        this.staged = this.stagedFiles[0] || null
       } catch (e) {
+        if (reviewId !== this.reviewId) return
         let m = 'No se pudo analizar el archivo'
         try { m = JSON.parse(e.body)?.error || m } catch {}
+        m = `${this.analyzedCount} de ${this.analyzingTotal} archivos analizados. ${m}`
+        this.importError = m
+        this.staged = this.stagedFiles[0] || null
         useUiStore().toast(m, 'error')
       } finally {
-        this.analyzing = false
+        if (reviewId === this.reviewId) this.analyzing = false
       }
     },
 
-    cancelStaged() { this.staged = null },
+    cancelStaged() { this.reviewId++; this.analyzing = false; this.staged = null; this.stagedFiles = []; this.importError = '' },
+
+    selectFile(file) { this.staged = file },
+    setTarget(title) { for (const file of this.stagedFiles) file.title = title || file.suggestedTitle },
 
     // Recalcula los counts (cada capítulo llena hasta el inicio del siguiente / fin).
     _rebuild(starts) {
@@ -114,15 +137,16 @@ export const useWorkshopStore = defineStore('workshop', {
     // capítulo (de una fuente) dentro del archivo por dHash.
     async anchor(startChapter, anilistId) {
       if (!this.staged) return
-      this.staged.busy = true
+      const staged = this.staged
+      staged.busy = true
       try {
         const d = await api.post('/api/import/anchor', {
-          token: this.staged.token, title: this.staged.title,
+          token: staged.token, title: staged.title,
           startChapter, anilistId: anilistId || null,
         })
         if (d.chapters?.length) {
-          this.staged.method = d.method; this.staged.cover = d.cover
-          this.staged.chapters = d.chapters.map(c => ({ ...c }))
+          staged.method = d.method; staged.cover = d.cover
+          staged.chapters = d.chapters.map(c => ({ ...c }))
           useUiStore().toast(`Detectados ${d.chapters.length} capítulo(s) por contenido`, 'success')
         } else if (d.error) {
           useUiStore().toast(d.error, 'info')
@@ -130,26 +154,30 @@ export const useWorkshopStore = defineStore('workshop', {
       } catch (e) {
         useUiStore().toast('No se pudo auto-detectar por contenido', 'error')
       } finally {
-        this.staged.busy = false
+        staged.busy = false
       }
     },
 
-    async commit() {
+    async commit(sourceMeta = null) {
       if (!this.staged) return
-      if (!this.staged.title.trim()) { useUiStore().toast('Ponle un título a la serie', 'error'); return }
+      if (this.analyzing || this.committing || this.stagedFiles.some(file => file.busy)) return false
+      if (this.stagedFiles.some(file => !file.title.trim())) { useUiStore().toast('Ponle un título a cada serie', 'error'); return false }
       this.committing = true
+      this.importError = ''
       try {
         const d = await api.post('/api/import/commit', {
-          token: this.staged.token, title: this.staged.title.trim(),
-          cover: this.staged.cover, chapters: this.staged.chapters,
+          files: this.stagedFiles.map(file => ({ token: file.token, title: file.title.trim(), cover: file.cover, chapters: file.chapters, source_meta: sourceMeta })),
         })
         useUiStore().toast(`"${d.title}" importado (${d.chapter_count} cap.)`, 'success')
-        this.staged = null
+        this.cancelStaged()
         await this.loadList()
+        return true
       } catch (e) {
         let m = 'Error al importar'
         try { m = JSON.parse(e.body)?.error || m } catch {}
+        this.importError = m
         useUiStore().toast(m, 'error')
+        return false
       } finally {
         this.committing = false
       }

@@ -26,6 +26,20 @@ describe('estados del lector de novelas', () => {
     api.post.mockReset()
   })
 
+  it('solo confirma la lectura cuando se guarda y permite reintentar si falla', async () => {
+    const s = useNovelsStore()
+    s.novel = { path: '/obra', cover: '/cover' }
+    s.reader = { novelId: 'novel:src:/obra', title: 'Obra', pluginId: 'src', chapterIndex: 0, chapterName: 'Uno' }
+    api.post.mockRejectedValueOnce(new Error('Sin conexión')).mockResolvedValueOnce({ success: true })
+    await s.markChapterRead()
+    expect(s.reader.read).not.toBe(true)
+    await s.markChapterRead()
+    expect(s.reader.read).toBe(true)
+    expect(api.post).toHaveBeenLastCalledWith('/api/history/novel', expect.objectContaining({
+      id: 'novel:src:/obra', path: '/obra', chapterIndex: 0,
+    }))
+  })
+
   it('conserva la biblioteca anterior y declara el fallo al refrescar', async () => {
     const s = useNovelsStore()
     s.library = [{ id: 'n1', title: 'Novela' }]

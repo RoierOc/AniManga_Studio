@@ -7,6 +7,7 @@ import Icon from '@/components/ui/Icon.vue'
 import ActivityIndicator from '@/components/ui/ActivityIndicator.vue'
 import StatsPanel from '@/components/layout/StatsPanel.vue'
 
+defineProps({ horizontal: Boolean })
 const ui = useUiStore()
 const anime = useAnimeStore()
 const statsOpen = ref(false)
@@ -14,7 +15,7 @@ const statsOpen = ref(false)
    de la sección). Sin esto, estar en Estrenos y que la barra dijera «Mi Anime» era lo normal: el
    `find` por `sub` no encontraba nada y caía al primer ítem de la sección. */
 const SUELTAS = {
-  anime: { schedule: { label: 'Estrenos', icon: 'clock' }, history: { label: 'Historial', icon: 'heart' } },
+  anime: { schedule: { label: 'Estrenos', icon: 'clock' }, history: { label: 'Historial', icon: 'heart' }, historyList: { label: 'Historial · Lista de anime', icon: 'heart' } },
 }
 // De qué store sale la sub-vista de cada sección. Antes esto era un `if` que sólo contemplaba
 // anime, así que en Cine la barra decía «Mi Biblioteca» estuvieras donde estuvieras — CONTRADICIENDO
@@ -34,8 +35,10 @@ const current = computed(() => {
 </script>
 
 <template>
-  <header class="topbar">
-    <button class="topbar__burger" @click="ui.sidebarMobileOpen = !ui.sidebarMobileOpen">
+  <header class="topbar" :class="{ 'is-prisma': horizontal }">
+    <slot v-if="horizontal" />
+    <template v-else>
+    <button class="topbar__burger" aria-label="Menú principal" :aria-expanded="ui.sidebarMobileOpen" @click="ui.sidebarMobileOpen = !ui.sidebarMobileOpen">
       <Icon name="menu" :size="20" />
     </button>
 
@@ -44,13 +47,14 @@ const current = computed(() => {
       <h2>{{ current?.label }}</h2>
     </div>
 
+    </template>
     <div class="topbar__actions">
       <ActivityIndicator />
       <div class="topbar__stats-wrap">
         <button
           class="topbar__gear"
           :class="{ 'is-active': statsOpen }"
-          data-tip="Estadísticas"
+          aria-label="Estadísticas" data-tip="Estadísticas"
           @click.stop="statsOpen = !statsOpen"
         >
           <Icon name="chart" :size="18" />
@@ -68,7 +72,7 @@ const current = computed(() => {
       <button
         class="topbar__gear"
         :class="{ 'is-active': ui.currentView === 'settings' }"
-        data-tip="Ajustes"
+        aria-label="Ajustes" data-tip="Ajustes"
         @click="ui.goto('settings')"
       >
         <Icon name="settings" :size="18" />

@@ -7,14 +7,15 @@
  * destacado, qué hace el botón según se pueda reproducir o haya que buscar torrents — y el pintado
  * es el compartido. La API pública no cambia: `bleed` + evento `tint`.
  */
+import { heroArtFor, improveHero } from '@/lib/animeHeroArt'
 import { computed, watch } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { animeFormatLabel, SEASON_ES } from '@/lib/anime'
 import { relativeTime } from '@/lib/format'
 import MediaHero from '@/components/media/MediaHero.vue'
 
-defineProps({ bleed: { type: Boolean, default: false } })
-const emit = defineEmits(['tint'])
+const props = defineProps({ spotlight: [String, Number], bleed: { type: Boolean, default: false } })
+const emit = defineEmits(['tint', 'release', 'featured'])
 
 const store = useAnimeStore()
 
@@ -78,13 +79,12 @@ function actionsFor(it) {
   ]
 }
 
-const items = computed(() => store.heroItems.map((it) => {
+function heroItem(it) {
   const a = it.anime || {}
   return {
     id: a.id,
-    art: a.banner || '',                        // sólo arte ANCHO: si no hay, el hero difumina
+    ...heroArtFor(store.heroArtwork, a),
     artFallback: [a.cover_xl, a.cover].filter(Boolean),
-    logo: a.logo || '',
     overline: EYEBROW[it.kind] || '',
     title: a.title,
     meta: [
@@ -103,7 +103,17 @@ const items = computed(() => store.heroItems.map((it) => {
     titleAction: (it.kind === 'seasonal' || it.kind === 'recommendation')
       ? null : () => store.openDetail(a),
   }
-}))
+}
+function onArtLoaded(id, image) {
+  const anime = store.library.find(item => item.id === id)
+  if (anime) improveHero(store.heroArtwork, anime, image)
+}
+const items = computed(() => store.heroItems.map(heroItem))
+const highlighted = computed(() => {
+  if (props.spotlight == null) return null
+  const cw = store.continueWatching.find(it => it.anime.id === props.spotlight)
+  return cw ? heroItem({ ...cw, kind: 'continue', hasFile: cw.ep.in_local || (cw.ep.in_qbt && cw.ep.progress >= 100) }) : null
+})
 
 // Las recomendaciones llegan sin arte de TMDB: pedirlo al entrar, no al llegarles el turno en el
 // carrusel (si no, la diapositiva aparece sin imagen y se rellena a la vista).
@@ -113,5 +123,5 @@ watch(() => store.heroItems, (list) => {
 </script>
 
 <template>
-  <MediaHero :items="items" :bleed="bleed" @tint="c => emit('tint', c)" />
+  <MediaHero aura @art-loaded="onArtLoaded" :highlighted="highlighted" @release="emit('release')" @featured="emit('featured', $event)" :items="items" :bleed="bleed" @tint="c => emit('tint', c)" />
 </template>

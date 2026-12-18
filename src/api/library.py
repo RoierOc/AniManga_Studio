@@ -109,6 +109,9 @@ def _cover_file_response(folder: Path):
         p = folder / f'cover.{ext}'
         if p.exists():
             data = p.read_bytes()
+            from api.manga_covers import valid_cover
+            if not valid_cover(data):
+                continue
             if len(data) > 1_200_000:
                 norm = _normalize_cover_bytes(data)
                 if norm is not None and len(norm) < len(data):
@@ -190,10 +193,7 @@ def _fetch_persist_cover(folder: Path) -> bool:
         except Exception:
             meta = {}
     url = (meta or {}).get('thumbnailUrl') or _load_cover_cache().get(folder.name.lower().strip())
-    if not url or not str(url).startswith('http'):
-        return False
-
-    is_suwayomi = 'localhost:4567' in url or '127.0.0.1:4567' in url
+    is_suwayomi = 'localhost:4567' in str(url) or '127.0.0.1:4567' in str(url)
     if is_suwayomi:
         try:
             from api.sources import ensure_suwayomi
@@ -201,7 +201,10 @@ def _fetch_persist_cover(folder: Path) -> bool:
         except Exception:
             pass
 
-    raw = _try_fetch_bytes(url)
+    raw = _try_fetch_bytes(url) if is_suwayomi else None
+    from api.manga_covers import remote_cover, valid_cover
+    if raw is not None and not valid_cover(raw):
+        raw = None
     # Suwayomi 404 → id caducado (DB reconstruida): re-resuelve por título y reintenta.
     if raw is None and is_suwayomi and meta.get('sourceId') and meta.get('title'):
         try:
@@ -219,15 +222,17 @@ def _fetch_persist_cover(folder: Path) -> bool:
     # portada OFICIAL de AniList/MangaDex (como "elegir portada"), mucho mejor que una página
     # interior en B/N. Solo si eso también falla, la 1ª página descargada como último recurso.
     if raw is None:
-        remote = _remote_cover_url(meta.get('title') or folder.name)
-        if remote:
-            raw = _try_fetch_bytes(remote)
+        remote = remote_cover(meta.get('title') or folder.name, url)
+        if remote is not None:
+            raw = remote.read_bytes()
     if raw is None:
         raw = _first_page_bytes(folder)
     if raw is None:
         return False
 
-    out = _normalize_cover_bytes(raw) or raw
+    out = _normalize_cover_bytes(raw)
+    if out is None:
+        return False
     try:
         (folder / 'cover.jpg').write_bytes(out)
         mark_changed()
@@ -302,21 +307,26 @@ def _scan_folders_fresh():
 
     from api.roots import roots as _roots, series_titles
 
+    from api.library_overview import read_folder_identity
+
+    active_roots = _roots()
+    identities = {}
     folders = []
     # Una obra es su NOMBRE DE CARPETA, esté en el disco que esté: `series_titles()` funde las
     # raíces, así que la misma obra repartida entre C: y D: sale UNA vez con sus cuentas sumadas
     # (los capítulos por prefijo, para no contar dos veces uno con páginas en ambos discos).
     for name, dirs in series_titles().items():
         f = dirs[0]
+        identities[name] = read_folder_identity(name, dirs)
         image_count = 0
         chapter_prefixes: set = set()
         upscaled_count = 0
         # Per-folder page/chapter counts are cached by mtime (index_db) so the whole
         # library listing stays instant instead of globbing every folder each call.
         # La clave lleva la raíz: dos discos con la misma obra son dos mediciones distintas.
-        for r in _roots():
+        for r in active_roots:
             d = Path(r['manga']) / name
-            if d.is_dir():
+            if d in dirs:
                 n, nch, extra = cached_measure(_libcount_key, f'{name}@{r["id"]}', str(d), _count_pages)
                 image_count += n
                 chs = (extra or {}).get('chs')
@@ -389,14 +399,18 @@ def _scan_folders_fresh():
 
     # Las claves del índice llevan `@raíz` (una medición por disco), así que podar con los
     # nombres pelados borraría TODAS las filas y forzaría un remedido en cada carga.
-    _keys = [f'{x["name"]}@{r["id"]}' for x in folders for r in _roots()]
+    _keys = [f'{x["name"]}@{r["id"]}' for x in folders for r in active_roots]
     prune(_libcount_key, _keys)
     prune(_libup_key, _keys)
     folders.sort(key=lambda x: x['name'].lower())
-    return folders
+    return folders, identities
 
 
 def _scan_folders():
+    return _folder_snapshot()[0]
+
+
+def _folder_snapshot():
     """Devuelve la instantánea de Biblioteca, con SWR y revisión por mutación."""
     mode = get_library_mode()
     key = _library_snapshot_key(mode)
@@ -423,7 +437,8 @@ def get_overview():
     """
     from api.library_overview import build_overview, safe_tracked
     from api.mangadex import load_local_library
-    return jsonify(build_overview(_scan_folders(), safe_tracked(load_local_library)))
+    folders, identities = _folder_snapshot()
+    return jsonify(build_overview(folders, safe_tracked(load_local_library), identities=identities))
 
 
 @library_bp.route('/duplicates')
@@ -533,6 +548,8 @@ def get_manga(title):
     if not folders:
         return jsonify({'error': 'Manga not found'}), 404
     name = folders[0].name
+    from api.roots import series_up_dirs
+    from api.storage_locations import disk_labels
 
     # Capítulos: la lista de cada disco, fundida por número (un capítulo con páginas en dos
     # discos suma sus páginas, no aparece dos veces).
@@ -602,6 +619,7 @@ def get_manga(title):
         'upscaled': upscaled,
         'source_meta': source_meta,
         'transplant_meta': transplant_meta,
+        'storage_disks': disk_labels([*folders, *series_up_dirs(name)]),
     })
 
 def get_chapters_from_folder(folder):
@@ -861,6 +879,8 @@ def edit_metadata(title):
                         new = Path(r[key]) / new_title
                         old.rename(new)
                         renamed.append((new, old))
+            from api.upscale_profiles import rename_profile
+            rename_profile(title, new_title)
         except OSError as e:
             for new, old in reversed(renamed):   # a medio renombrar es peor que sin renombrar
                 try:
@@ -1061,7 +1081,18 @@ def serve_manga_thumb(folder):
     from api.roots import series_dir, series_dirs
     dirs = series_dirs(folder)
     if not dirs:
-        return 'not found', 404
+        from api.manga_covers import remote_cover, tracked_entry
+        if not tracked_entry(folder):
+            return 'not found', 404
+        with _thumb_lock(folder):
+            remote = remote_cover(folder)
+        if remote is None:
+            return 'cover unavailable', 503, {'Cache-Control': 'no-store', 'Retry-After': '5'}
+        w = request.args.get('w', type=int)
+        if w and w > 0:
+            from api.imgproxy import render_cached
+            remote = render_cached(remote, f'manga-cover:{remote.name}', w) or remote
+        return send_file(str(remote), max_age=86400, conditional=True)
     # La portada puede estar en cualquiera de los discos de la obra; si hay que descargarla,
     # se persiste en el principal.
     base = next((d for d in dirs
@@ -1077,7 +1108,7 @@ def serve_manga_thumb(folder):
             if resp is None and _fetch_persist_cover(base):
                 resp = _cover_file_response(base)
     if resp is None:
-        return 'not found', 404
+        return 'cover unavailable', 503, {'Cache-Control': 'no-store', 'Retry-After': '5'}
 
     # `?w=` sirve tanto el blur-up (28 px) como la imagen real de la tarjeta (640): una portada
     # de 91 KB se pinta en una caja de ~250 px, así que servirla entera es tirar decodificación.

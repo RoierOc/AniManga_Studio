@@ -11,23 +11,38 @@
  * Sondeo, no SSE: Sonarr no empuja nada. Se para al desmontar y con la pestaña oculta, porque una
  * cola vacía sondeada cada 3 s durante horas es puro gasto.
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
 import { formatBytes } from '@/lib/format'
 import { imgProxy } from '@/lib/img'
 import Icon from '@/components/ui/Icon.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
+import { api } from '@/lib/api'
 
 const store = useMediaStore()
 const ui = useUiStore()
 let timer = null
 
-function tick() {
-  if (document.visibilityState === 'visible') store.loadQueue()
+function schedule() {
+  clearTimeout(timer)
+  if (document.hidden || store.queueLoading) return
+  const delay = store.queueError ? 15000 : store.queue.length ? 3000 : 30000
+  timer = setTimeout(refresh, delay)
 }
-onMounted(() => { store.loadQueue(); timer = setInterval(tick, 3000) })
-onUnmounted(() => clearInterval(timer))
+function refresh() {
+  clearTimeout(timer)
+  if (!document.hidden && !store.queueLoading) store.loadQueue()
+}
+watch(() => store.queueLoading, schedule, { flush: 'sync' })
+onMounted(() => {
+  document.addEventListener('visibilitychange', refresh)
+  refresh()
+})
+onUnmounted(() => {
+  clearTimeout(timer)
+  document.removeEventListener('visibilitychange', refresh)
+})
 
 const total = computed(() => store.queue.length)
 const bajando = computed(() => store.queue.filter(q => (q.pct ?? 0) < 100).length)
@@ -37,6 +52,8 @@ const bajando = computed(() => store.queue.filter(q => (q.pct ?? 0) < 100).lengt
 const ESTADO = {
   downloading: 'Bajando', importPending: 'Esperando import', importing: 'Importando',
   importBlocked: 'Import bloqueado', failedPending: 'Fallo pendiente', imported: 'Importado',
+  error: 'Importación pendiente de revisión',
+  cancel_error: 'Cancelación pendiente',
 }
 const estado = (q) => ESTADO[q.state] || (q.status === 'paused' ? 'En pausa' : q.status || '')
 
@@ -91,7 +108,7 @@ async function descartar(q) {
 
           <!-- Sin tamaño conocido la barra va INDETERMINADA: pintar un 0 % sería afirmar algo
                que no sabemos, y es justo cuando el usuario mira si va o no va. -->
-          <div class="qi__bar" :class="{ 'is-unknown': q.pct == null }">
+          <div class="qi__bar" role="progressbar" :aria-label="q.title" :aria-valuenow="q.pct ?? undefined" :class="{ 'is-unknown': q.pct == null }">
             <span :style="q.pct != null ? { width: q.pct + '%' } : null" />
           </div>
 
@@ -106,10 +123,11 @@ async function descartar(q) {
         </div>
 
         <div class="qi__acts">
-          <button class="qi__icon" data-tip="Cancelar la descarga" @click="cancelar(q)">
+          <button v-if="String(q.id).startsWith('batch:') && q.status === 'error'" class="qi__icon" data-tip="Reintentar importación" aria-label="Reintentar importación" @click="api.post(`/api/media/batch/jobs/${q.download_id}/retry`, {}).then(() => store.loadQueue()).catch(() => ui.toast('No se pudo reintentar', 'error'))"><Icon name="refresh" :size="14" /></button>
+          <button class="qi__icon" aria-label="Cancelar la descarga" data-tip="Cancelar la descarga" @click="cancelar(q)">
             <Icon name="close" :size="14" />
           </button>
-          <button class="qi__icon qi__icon--danger" data-tip="Cancelar y no volver a coger esta versión"
+          <button v-if="!String(q.id).startsWith('batch:')" class="qi__icon qi__icon--danger" data-tip="Cancelar y no volver a coger esta versión"
                   @click="descartar(q)">
             <Icon name="trash" :size="14" />
           </button>

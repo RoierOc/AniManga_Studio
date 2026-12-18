@@ -13,6 +13,8 @@ function render(overrides = {}) {
     torrentAnime: null, searchQuery: '', searchResults: [], searchError: '', searchLoading: false,
     searchCompleted: false, checkQbt: vi.fn(), searchAnime: vi.fn(), submitSearch: vi.fn(),
     onSearchInput: vi.fn(),
+    recentAnimeSearches: [], searchHistoryError: '', loadAnimeSearchHistory: vi.fn(),
+    saveAnimeSearchHistory: vi.fn(), removeAnimeSearch: vi.fn(), rememberAnimeSearch: vi.fn(),
     ...overrides,
   })
   useAnimeStore.mockReturnValue(store)
@@ -37,6 +39,15 @@ describe('búsqueda Anime · cero coincidencias', () => {
 
     expect(wrapper.find('.hint').exists()).toBe(true)
     expect(wrapper.find('.empty-state').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it('permite repetir y quitar una consulta únicamente desde Buscar anime', async () => {
+    const { wrapper, store } = render({ recentAnimeSearches: ['Nisekoi'] })
+    await wrapper.get('.recent__query').trigger('click')
+    expect(store.searchQuery).toBe('Nisekoi')
+    expect(store.submitSearch).toHaveBeenCalledOnce()
+    await wrapper.get('.recent__remove').trigger('click')
+    expect(store.removeAnimeSearch).toHaveBeenCalledWith('Nisekoi')
     wrapper.unmount()
   })
 })

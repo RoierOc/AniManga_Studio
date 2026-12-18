@@ -50,3 +50,19 @@ describe('horneado Anime4K · Centro de Actividad', () => {
     expect(s.historyTasks.filter(t => t.kind === 'anime_upscale')).toHaveLength(2)
   })
 })
+
+it('agrupa los escalados por manga con el capítulo en curso antes de la cola', () => {
+  setActivePinia(createPinia())
+  const store = useMangaStore()
+  const common = { title: 'Jardín', status: 'upscaling', total: 24 }
+  store.upscale = {
+    later: { ...common, chapter: '3', waiting: true },
+    active: { ...common, chapter: '2.5', progress: 12 },
+    other: { ...common, title: 'Otro', chapter: '1', waiting: true },
+  }
+  expect(store.processingGroups).toHaveLength(2)
+  const group = store.processingGroups[0]
+  expect(group.activeLabel).toBe('50%')
+  expect(group.tasks[0]).toMatchObject({ label: 'Cap. 2.5', pages: 12, pct: 50, status: 'running' })
+  expect(group.tasks[1].status).toBe('queued')
+})

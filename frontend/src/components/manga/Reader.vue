@@ -1,4 +1,7 @@
 <script setup>
+import { usePrisma } from '@/lib/usePrisma'
+import { tintArtwork } from '@/lib/prismaPalette'
+import { nearestReaderPage } from '@/lib/readerScroll'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useMangaStore } from '@/stores/manga'
 import { useCbzStore } from '@/stores/cbz'
@@ -10,6 +13,7 @@ import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import { smoothBehavior } from '@/lib/motion'
 
+const prisma = usePrisma()
 const store = useMangaStore()
 const cbzStore = useCbzStore()
 const ui = useUiStore()
@@ -32,21 +36,8 @@ watch(() => [store.reader?.kind, store.reader?.title, store.reader?.volumeFile,
     cbzStore.queueProgress(title, volume, page, total, page >= total - 1)
 }, { flush: 'sync' })
 
-// Ancho de imagen a pedir al backend: al tamaño del viewport (nítido) en lectura
-// normal, o full-res (w=0) al hacer zoom o en fit "original". El backend cachea el
-// reescalado por mtime → decodificar ~2000px en vez de ~5760px elimina el lag del
-// WebView2 al leer 4K (mismo contenido que en el navegador, que sí iba fluido).
-const reqWidth = computed(() => {
-  if (store.zoom > 1.01 || store.fit === 'original') return 0
-  const dpr = Math.min(2, window.devicePixelRatio || 1)
-  const vw = window.innerWidth || 1280
-  // Ancho REALMENTE pintado, no el de la ventana: en paginado la página se topa en 62.5rem
-  // (`.rd__img.fit-width`) y en tira ocupa el % que elige el usuario. Pedir el ancho de la
-  // ventana traía hasta 4× más píxeles de los que se ven — y cada píxel de más el WebView lo
-  // descomprime y lo guarda en RAM (una página de MangaDex son 5,9 MP ≈ 23 MB).
-  const css = store.mode === 'webtoon' ? vw * (store.webtoonWidth / 100) : Math.min(vw, 1000)
-  return Math.min(2560, Math.round(css * dpr))
-})
+// La lectura conserva el archivo completo en cualquier zoom; solo las miniaturas se reducen.
+const reqWidth = 0
 
 // Modo QA (testing): marcar la página actual como mal traducida. Solo sobre páginas locales.
 const qaCanFlag = computed(() => store.qaMode && isManga.value && !['online', 'compare'].includes(store.reader?.source))
@@ -118,7 +109,7 @@ const counterLabel = computed(() => {
 let preloaded = new Set()
 function warm(i) {
   if (i < 0 || i >= store.pages.length) return
-  const u = pageUrl(store.pages[i], reqWidth.value)
+  const u = pageUrl(store.pages[i], reqWidth)
   if (preloaded.has(u)) return
   preloaded.add(u)
   const img = new Image(); img.src = u
@@ -150,13 +141,14 @@ async function maybePrefetchNextChapter() {
   if (!isManga.value || !store.canNextChapter) return
   const near = store.mode === 'webtoon' || store.page >= store.pages.length - 3
   if (!near) return
+  const reader = store.reader
   const pages = await store.prefetchNextChapter()
-  if (!pages || !pages.length) return
+  if (store.reader !== reader || !pages || !pages.length) return
   const key = store.chapterListAsc[store.chapterIndex + 1]?.chapter
   if (warmedNextFor === key) return
   warmedNextFor = key
   for (let i = 0; i < Math.min(3, pages.length); i++) {
-    const img = new Image(); img.src = pageUrl(pages[i], reqWidth.value)
+    const img = new Image(); img.src = pageUrl(pages[i], reqWidth)
   }
 }
 // New chapter/file → reset the cache-key set, then warm the neighbours.
@@ -172,7 +164,12 @@ const turnClass = computed(() => {
   return fromRight ? 'rd__turn rd__turn--r' : 'rd__turn rd__turn--l'
 })
 
-watch(() => store.page, (n, o) => { turnDir.value = n === o ? 0 : (n > o ? 1 : -1); preloadNeighbors(); maybePrefetchNextChapter(); centerThumb() })
+watch(() => store.page, (n, o) => {
+  turnDir.value = n === o ? 0 : (n > o ? 1 : -1)
+  topPending = store.mode === 'paged' && store.zoom > 1.01
+  nextTick(alignPageTop)
+  preloadNeighbors(); maybePrefetchNextChapter(); centerThumb()
+})
 
 // La tira de miniaturas no seguía a la lectura: pasabas de página y el recuadro activo se
 // quedaba fuera de la vista. `nearest` (no `center`) para no zarandear la tira cuando la
@@ -195,6 +192,22 @@ function tryNext() {
 function goPrev() { endOpen.value = false; store.prevPage() }
 
 const wrap = ref(null)
+const pagedEl = ref(null)
+let topPending = false
+function pageMedia() { return pagedEl.value?.querySelector('.rd__img, .rd__spread, .rd__cmp') }
+function verticalLimit() {
+  const height = pageMedia()?.getBoundingClientRect().height || 0
+  return Math.max(0, (store.zoom - 1) * window.innerHeight * 0.6, (height - (pagedEl.value?.clientHeight || window.innerHeight)) / 2)
+}
+function alignPageTop() {
+  if (!topPending || store.mode !== 'paged' || store.zoom <= 1.01) return
+  const media = pageMedia()
+  if (!media) return
+  const images = media.tagName === 'IMG' ? [media] : [...media.querySelectorAll('img')]
+  if (images.some(img => !img.complete || !img.naturalHeight)) return
+  store.panY = Math.max(0, (media.getBoundingClientRect().height - pagedEl.value.clientHeight) / 2)
+  topPending = false
+}
 let barsTimer = null
 
 // ── transform for paged/compare layers ──
@@ -203,6 +216,7 @@ const transform = computed(() => `translate(${store.panX}px, ${store.panY}px) sc
 // ── drag-to-pan + click navigation ──
 let drag = { active: false, moved: false, ox: 0, oy: 0, px: 0, py: 0 }
 function onDown(e) {
+  if (e.button !== 0) return
   // En modo comparar permitimos paneo SOLO con zoom (para inspeccionar el detalle); sin
   // zoom no registramos arrastre para no estorbar al divisor/etiquetas. (El divisor usa
   // @mousedown.stop, así que agarrarlo no dispara este handler.)
@@ -217,8 +231,9 @@ function onMove(e) {
   const dx = e.clientX - drag.ox, dy = e.clientY - drag.oy
   if (Math.abs(dx) > 4 || Math.abs(dy) > 4) drag.moved = true
   if (drag.moved) {
+    topPending = false
     const mx = (store.zoom - 1) * window.innerWidth * 0.6
-    const my = (store.zoom - 1) * window.innerHeight * 0.6
+    const my = verticalLimit()
     store.panX = Math.max(-mx, Math.min(mx, drag.px + dx))
     store.panY = Math.max(-my, Math.min(my, drag.py + dy))
   }
@@ -230,9 +245,15 @@ function onUp(e) {
   const active = drag.active
   const wasDrag = drag.active && drag.moved
   drag.active = false
-  // Navigate only on a genuine click (mouse was pressed here, no drag, not compare/zoom)
-  if (!active || wasDrag || store.mode !== 'paged' || store.compareMode || store.zoom > 1.01) return
-  const x = e.clientX / window.innerWidth
+  // Los extremos navegan incluso con zoom; arrastrar o pulsar controles nunca navega.
+  if (!active || wasDrag || e.detail > 1 || store.mode !== 'paged' || store.compareMode || e.target?.closest?.('button, input')) return
+  if (setOpen.value || nightOpen.value || chOpen.value) return
+  const rect = pagedEl.value?.getBoundingClientRect()
+  const media = pageMedia()?.getBoundingClientRect()
+  const left = media?.width ? Math.max(rect?.left || 0, media.left) : rect?.left || 0
+  const right = media?.width ? Math.min((rect?.left || 0) + (rect?.width || window.innerWidth), media.right) : (rect?.left || 0) + (rect?.width || window.innerWidth)
+  const x = (e.clientX - left) / (right - left || window.innerWidth)
+  if (x > 0.25 && x < 0.75) return
   const goNext = isRTL.value ? x < 0.5 : x > 0.5
   lastClickNav = { ts: performance.now(), page: store.page }
   goNext ? tryNext() : goPrev()
@@ -248,7 +269,6 @@ function onUp(e) {
 const DBL_UNDO_MS = 400
 function onDblClick(e) {
   if (store.mode !== 'paged' || store.compareMode) return
-  if (store.zoom > 1.01) { store.resetZoom(); return }
   if (performance.now() - lastClickNav.ts < DBL_UNDO_MS) {
     // Se restaura la página EXACTA de antes del clic, no "una atrás": en doble página el paso es
     // de dos, y en la última el clic abre la tarjeta de fin sin mover nada.
@@ -256,6 +276,7 @@ function onDblClick(e) {
     endOpen.value = false
     lastClickNav = { ts: 0, page: 0 }
   }
+  if (store.zoom > 1.01) { store.resetZoom(); return }
   const z = 2.2
   store.zoom = z
   // Lleva el punto pulsado al centro, con el mismo tope que el paneo por arrastre.
@@ -281,7 +302,11 @@ function pageClick() {
 function onWheel(e) {
   if (store.mode === 'webtoon' && !(e.ctrlKey || e.metaKey)) return
   e.preventDefault()
-  store.zoomBy(e.deltaY < 0 ? 0.15 : -0.15)
+  if (e.ctrlKey || e.metaKey) { store.zoomBy(e.deltaY < 0 ? 0.15 : -0.15); return }
+  topPending = false
+  const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? (pagedEl.value?.clientHeight || window.innerHeight) : 1)
+  const limit = verticalLimit()
+  store.panY = Math.max(-limit, Math.min(limit, store.panY - delta))
 }
 
 // ── compare divider drag ──
@@ -348,16 +373,18 @@ function onScroll(e) {
   const c = e.target
   const imgs = c.querySelectorAll('.rd__wimg')
   const mid = c.scrollTop + c.clientHeight / 2
-  let best = 0, bd = Infinity
-  imgs.forEach((img, i) => { const d = Math.abs(img.offsetTop + img.offsetHeight / 2 - mid); if (d < bd) { bd = d; best = i } })
-  if (best !== store.page) store.setPage(best)
+  const best = nearestReaderPage(imgs, mid)
+  const pageChanged = best !== store.page
+  if (pageChanged) store.setPage(best)
   // En webtoon la ÚLTIMA página (a menudo corta) puede no ser NUNCA la "central", así que
   // setPage(pages.length-1) no llega a dispararse y el capítulo no se marcaba leído — afectaba
   // sobre todo a manhwas leídos ONLINE (no descargados). Marcamos al llegar al FONDO del scroll.
   const max = c.scrollHeight - c.clientHeight
   wtProgress.value = max > 0 ? Math.min(100, (c.scrollTop / max) * 100) : 0
   const atBottom = c.scrollTop + c.clientHeight >= c.scrollHeight - 48
-  if (isManga.value && atBottom) store.markRead(store.reader?.chapter)
+  // setPage already records completion when the central page is the last one.
+  const markedByPage = pageChanged && best === store.pages.length - 1
+  if (isManga.value && atBottom && !webtoonEnd.value && !markedByPage) store.markRead(store.reader?.chapter)
   // La tarjeta de fin solo aparece al ALCANZAR el fondo de verdad (no al abrir, cuando las
   // imágenes lazy aún no tienen altura y el fondo del scroll queda arriba).
   if (atBottom) webtoonEnd.value = true
@@ -366,10 +393,32 @@ function onScroll(e) {
 }
 
 // ── auto-hide bars ──
+const chromeLocked = ref(false)
+let rightClickAt = null
+function toggleChromeLock() {
+  chromeLocked.value = !chromeLocked.value
+  clearTimeout(barsTimer)
+  gridOpen.value = false; setOpen.value = false; nightOpen.value = false; chOpen.value = false; qaOpen.value = false
+  if (chromeLocked.value) store.barsHidden = true
+  else poke()
+}
+function onContextMenu(e) {
+  if (e.target?.closest?.('input, textarea, [contenteditable="true"]')) return
+  e.preventDefault()
+  const now = performance.now()
+  if (rightClickAt !== null && now - rightClickAt < 450) {
+    rightClickAt = null
+    toggleChromeLock()
+  } else rightClickAt = now
+}
+watch(open, on => { if (!on) { chromeLocked.value = false; rightClickAt = null } })
+const panelOpen = computed(() => chOpen.value || setOpen.value || nightOpen.value || qaOpen.value)
+watch(panelOpen, () => { if (open.value) poke() })
 function poke() {
+  if (chromeLocked.value) return
   store.barsHidden = false
   clearTimeout(barsTimer)
-  if (store.mode === 'paged') barsTimer = setTimeout(() => { store.barsHidden = true }, 1600)
+  if (store.mode === 'paged' && !panelOpen.value) barsTimer = setTimeout(() => { store.barsHidden = true }, 1600)
 }
 
 // Pantalla completa por el store unificado: en la shell nativa entra en fullscreen
@@ -403,7 +452,23 @@ function pickPage(i) {
 function onKey(e) {
   if (!open.value) return
   if (gridOpen.value && e.key !== 'Escape' && e.key !== 'm') return
+  if (e.target?.matches?.('input[type=range]') && e.key.startsWith('Arrow')) return
+  if (e.key === ' ' && e.target?.closest?.('button')) return
   switch (e.key) {
+    case 'h':
+      if (!e.target?.closest?.('input, textarea, [contenteditable="true"]')) { e.preventDefault(); toggleChromeLock() }
+      break
+    case 'ArrowUp':
+    case 'ArrowDown': {
+      if (store.mode !== 'paged' || store.zoom <= 1.01 || e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) break
+      if (setOpen.value || chOpen.value || nightOpen.value || endOpen.value) break
+      e.preventDefault()
+      topPending = false
+      const limit = verticalLimit()
+      const step = window.innerHeight * 0.12 * (e.key === 'ArrowUp' ? 1 : -1)
+      store.panY = Math.max(-limit, Math.min(limit, store.panY + step))
+      break
+    }
     case 'm': e.preventDefault(); gridOpen.value ? (gridOpen.value = false) : openGrid(); break
     case 'Escape': gridOpen.value ? (gridOpen.value = false) : chOpen.value ? (chOpen.value = false) : setOpen.value ? (setOpen.value = false) : nightOpen.value ? (nightOpen.value = false) : endOpen.value ? (endOpen.value = false) : store.exitReader(); break
     case 'ArrowRight': e.preventDefault(); isRTL.value ? goPrev() : tryNext(); break
@@ -428,10 +493,11 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
 <template>
   <Teleport to="body">
     <Transition name="reader">
-      <div v-if="open" class="rd" :style="{ '--rd-tint': rdTint }" @mousemove="poke">
+      <div v-if="open" class="rd" data-artwork :class="{ 'is-locked': chromeLocked }" :style="{ '--rd-tint': rdTint }" @mousemove="poke" @contextmenu="onContextMenu">
         <!-- Top bar -->
         <header class="rd__bar" :class="{ 'is-hidden': store.barsHidden }">
-          <button class="rd__btn" @click="store.exitReader()"><Icon name="chevron" :size="18" :style="{ transform: 'rotate(180deg)' }" /></button>
+          <button class="rd__btn" aria-label="Salir del lector" @click="store.exitReader()"><Icon name="chevron" :size="18" :style="{ transform: 'rotate(180deg)' }" /></button>
+          <img v-if="prisma && endCover" :key="endCover" class="rd__cover" :src="endCover" alt="" @load="tintArtwork" />
           <div class="rd__meta">
             <span class="rd__title">{{ isManga ? store.current?.name : store.reader.title }}</span>
             <!-- El número de capítulo deja de ser una etiqueta muerta y pasa a ser el selector. -->
@@ -457,14 +523,14 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
           </div>
           <div class="rd__tools">
             <!-- Marcar leído (acción frecuente → directa) -->
-            <button v-if="isManga" class="rd__btn" :class="{ 'is-on': store.isChapterRead(store.reader.chapter) }" data-tip="Marcar capítulo leído" @click="store.toggleChapterRead(store.reader.chapter)"><Icon name="check" :size="16" /></button>
+            <button v-if="isManga" class="rd__btn" :class="{ 'is-on': store.isChapterRead(store.reader.chapter) }" aria-label="Marcar capítulo leído" :aria-pressed="store.isChapterRead(store.reader.chapter)" data-tip="Marcar capítulo leído" @click="store.toggleChapterRead(store.reader.chapter)"><Icon name="check" :size="16" /></button>
             <!-- Comparar original / 4K -->
             <button v-if="store.canCompare" class="rd__btn" :class="{ 'is-on': store.compareMode }" data-tip="Comparar original / 4K (C)" @click="store.toggleCompare()"><Icon name="grid" :size="15" /></button>
             <!-- QA (solo modo testing) -->
             <button v-if="qaCanFlag" class="rd__btn rd__btn--qa" :class="{ 'is-on': qaOpen }" data-tip="Marcar página mal traducida (QA)" @click="qaOpen = !qaOpen"><span class="rd__txt">⚑</span></button>
             <!-- Ajustes de lectura: consolida ajuste/modo/dirección/doble-página/brillo/zoom con ETIQUETAS -->
             <div class="rd__setwrap">
-              <button class="rd__btn" :class="{ 'is-on': setOpen }" data-tip="Ajustes de lectura" @click.stop="setOpen = !setOpen; nightOpen = false"><Icon name="settings" :size="16" /></button>
+              <button class="rd__btn" :class="{ 'is-on': setOpen }" aria-label="Ajustes de lectura" :aria-expanded="setOpen" data-tip="Ajustes de lectura" @click.stop="setOpen = !setOpen; nightOpen = false"><Icon name="settings" :size="16" /></button>
               <div v-if="setOpen" class="rd__set" @click.stop>
                 <!-- Modo -->
                 <div class="rd__set-group">
@@ -561,7 +627,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
                 </button>
               </div>
             </div>
-            <button v-if="store.pages.length > 1" class="rd__btn" :class="{ 'is-on': gridOpen }" data-tip="Mosaico de páginas (M)"
+            <button v-if="store.pages.length > 1" class="rd__btn" :class="{ 'is-on': gridOpen }" aria-label="Mosaico de páginas" data-tip="Mosaico de páginas (M)"
                     @click="gridOpen ? (gridOpen = false) : openGrid()"><Icon name="grid" :size="16" /></button>
             <!-- Pantalla completa (acción frecuente → directa) -->
             <button class="rd__btn" :class="{ 'is-on': ui.fullscreen }" :data-tip="ui.fullscreen ? 'Salir de pantalla completa (F11)' : 'Pantalla completa (F11)'" @click="toggleFullscreen"><Icon :name="ui.fullscreen ? 'collapse' : 'expand'" :size="16" /></button>
@@ -591,7 +657,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
         <div v-else-if="!store.pages.length" class="rd__center rd__empty">Sin páginas.</div>
 
         <!-- Paged -->
-        <div v-else-if="store.mode === 'paged'" class="rd__paged"
+        <div v-else-if="store.mode === 'paged'" ref="pagedEl" class="rd__paged"
              :class="{ 'is-grab': store.zoom > 1.01, 'is-cmp': store.compareMode }"
              @mousedown="onDown" @mousemove="onMove" @mouseup="onUp" @mouseleave="endDrag"
              @dblclick.prevent="onDblClick" @wheel="onWheel">
@@ -608,9 +674,9 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
           <!-- compare overlay: both images fill the same container so they render at identical
                CSS dimensions regardless of their natural pixel counts (1440 vs 5760). -->
           <div v-if="store.compareMode" ref="wrap" class="rd__cmp" :class="`fit-${store.fit}`" :style="{ transform }">
-            <img :src="store.pageUpUrl" class="rd__cmp-img" referrerpolicy="no-referrer" alt="" />
+            <img :src="store.pageUpUrl" class="rd__cmp-img" referrerpolicy="no-referrer" alt="" @load="alignPageTop" />
             <img :src="store.pageOrigUrl" class="rd__cmp-img rd__cmp-orig" referrerpolicy="no-referrer"
-                 :style="{ clipPath: `inset(0 ${100 - store.compareX}% 0 0)` }" alt="" />
+                 :style="{ clipPath: `inset(0 ${100 - store.compareX}% 0 0)` }" alt="" @load="alignPageTop" />
             <div class="rd__divider" :style="{ left: store.compareX + '%' }" @mousedown.stop="cmpStart"><span class="rd__handle">⟷</span></div>
             <span class="rd__clabel rd__clabel--l">{{ store.compareLabels?.left || (store.scanCompareMode ? 'PRINCIPAL' : 'ORIGINAL') }}</span>
             <span class="rd__clabel rd__clabel--r">{{ store.compareLabels?.right || (store.scanCompareMode ? 'VARIANTE' : '4K') }}</span>
@@ -619,12 +685,12 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
           <div v-else-if="store.spreadActive && store.spreadPair.length === 2" :key="'sp' + store.page"
                class="rd__spread" :class="[`fit-${store.fit}`, turnClass, { 'is-rtl': isRTL }]" :style="{ transform, filter: store.pageFilter }"
                @click.stop.prevent="pageClick">
-            <img :src="pageUrl(store.pages[store.spreadPair[0]], reqWidth)" class="rd__simg" draggable="false" decoding="async" fetchpriority="high" :alt="`Página ${store.spreadPair[0] + 1}`" />
-            <img :src="pageUrl(store.pages[store.spreadPair[1]], reqWidth)" class="rd__simg" draggable="false" decoding="async" fetchpriority="high" :alt="`Página ${store.spreadPair[1] + 1}`" />
+            <img :src="pageUrl(store.pages[store.spreadPair[0]], reqWidth)" class="rd__simg" draggable="false" decoding="async" fetchpriority="high" :alt="`Página ${store.spreadPair[0] + 1}`" @load="alignPageTop" />
+            <img :src="pageUrl(store.pages[store.spreadPair[1]], reqWidth)" class="rd__simg" draggable="false" decoding="async" fetchpriority="high" :alt="`Página ${store.spreadPair[1] + 1}`" @load="alignPageTop" />
           </div>
           <!-- single page -->
           <img v-else :key="'pg' + store.page" :src="pageUrl(store.pages[store.page], reqWidth)" class="rd__img" :class="[`fit-${store.fit}`, turnClass]" :style="{ transform, filter: store.pageFilter }" draggable="false" decoding="async" fetchpriority="high" :alt="`Página ${store.page + 1}`"
-               @click.stop.prevent="pageClick" />
+               @click.stop.prevent="pageClick" @load="alignPageTop" />
 
           <!-- Contador SIEMPRE visible (antes se ocultaba con las barras y "desaparecía" a los 1.6s).
                Cuando la barra inferior (miniaturas/progreso) está visible, sube para no taparla. -->
@@ -634,7 +700,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
         <!-- Webtoon -->
         <div v-else ref="wtEl" class="rd__webtoon"
              :style="{ gap: store.webtoonGap + 'px' }" @scroll="onScroll"
-             @mousedown="wtDown" @mousemove="wtMove" @mouseup="wtUp" @mouseleave="wtUp">
+             @mousedown="wtDown" @mousemove="wtMove" @mouseup="wtUp" @mouseleave="wtUp" @wheel="onWheel">
           <!-- Las primeras imágenes NO son lazy: cargan ya para que abrir el capítulo muestre la
                página de inmediato (antes, con todas lazy y sin altura, la tarjeta de fin quedaba
                arriba y parecía "capítulo completado" al abrir). -->
@@ -704,14 +770,16 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
         <!-- Bottom bar (paged) -->
         <footer v-if="store.mode === 'paged' && store.pages.length" class="rd__bottom" :class="{ 'is-hidden': store.barsHidden }">
           <div class="rd__chnav">
-            <button class="rd__chbtn" :disabled="!isManga || !store.canPrevChapter" @click="store.goPrevChapter()">‹ Cap.</button>
-            <input class="rd__scrub" type="range" min="0" :max="store.pages.length - 1" :value="store.page"
+            <button class="rd__chbtn" aria-label="Capítulo anterior" :disabled="!isManga || !store.canPrevChapter" @click="store.goPrevChapter()">‹ Cap.</button>
+            <input class="rd__scrub" aria-label="Página" :aria-valuetext="counterLabel" type="range" min="0" :max="store.pages.length - 1" :value="store.page"
                    :style="{ direction: isRTL ? 'rtl' : 'ltr' }" @input="store.setPage(Number($event.target.value))" />
-            <button class="rd__chbtn" :disabled="!isManga || !store.canNextChapter" @click="store.goNextChapter()">Cap. ›</button>
+            <span v-if="prisma" class="rd__position">{{ counterLabel }}</span>
+            <button class="rd__chbtn" aria-label="Capítulo siguiente" :disabled="!isManga || !store.canNextChapter" @click="store.goNextChapter()">Cap. ›</button>
           </div>
           <div class="rd__thumbs" ref="thumbsEl">
             <button v-for="(p, i) in store.pages" :key="i" class="rd__thumb" :class="{ 'is-active': i === store.page }"
-                    :data-page="i" @click="store.setPage(i)">
+                    :data-page="i" :aria-label="`Ir a página ${i+1}`" :aria-current="i === store.page ? 'page' : undefined" @click="store.setPage(i)">
+              <span v-if="prisma" class="rd__folio">{{ i+1 }}</span>
               <img :src="pageUrl(p, 120)" loading="lazy" decoding="async" alt="" />
             </button>
           </div>
@@ -723,7 +791,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
             <header class="rd__grid-bar">
               <span class="rd__grid-title">{{ store.reader.chapter ? `Capítulo ${store.reader.chapter}` : 'Páginas' }}</span>
               <span class="rd__grid-count">{{ store.pages.length }} páginas</span>
-              <button class="rd__btn" data-tip="Cerrar (M)" @click="gridOpen = false"><Icon name="close" :size="16" /></button>
+              <button class="rd__btn" aria-label="Cerrar mosaico" data-tip="Cerrar (M)" @click="gridOpen = false"><Icon name="close" :size="16" /></button>
             </header>
             <div ref="gridEl" class="rd__grid-scroll">
               <button v-for="(p, i) in store.pages" :key="i" class="rd__gcell"
@@ -770,6 +838,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onKey); clearTimeout(b
 .rd__bar { position: absolute; top: 0; left: 0; right: 0; z-index: 6; display: flex; align-items: center; gap: var(--s-3); padding: var(--s-2) var(--s-4); height: 3.25rem;
   background: linear-gradient(180deg, rgba(7,10,18,.95), rgba(7,10,18,.5)); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); transition: transform var(--t-base) var(--ease-silk); }
 .rd__bar.is-hidden { transform: translateY(-100%); }
+.rd.is-locked :is(.rd__bar, .rd__bottom, .rd__counter, .rd__ghost, .rd__zones, .rd__wprog, .rd__wcount, .rd__auto, .rd__divider, .rd__clabel) { visibility: hidden; pointer-events: none; }
 .rd__btn { min-width: 2.25rem; height: 2.25rem; padding: 0 0.5rem; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--ink-soft); border: 1px solid var(--line); transition: all var(--t-fast); }
 .rd__btn:hover { color: var(--ink); border-color: var(--line-strong); background: var(--surface); }
 .rd__btn.is-on { color: var(--azure-bright); border-color: var(--azure); background: var(--azure-haze); }

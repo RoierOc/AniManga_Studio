@@ -42,6 +42,7 @@ function render() {
 describe('EpisodeRow · miniatura de episodio', () => {
   it('usa el still de TMDB si falla el fotograma local', async () => {
     const still = render()
+    expect(wrapper.find('.eprow__play').exists()).toBe(false)
     const image = wrapper.get('.eprow__img')
 
     expect(image.attributes('src')).toContain('/api/anime/thumb/18897/2')

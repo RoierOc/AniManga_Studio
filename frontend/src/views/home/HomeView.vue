@@ -1,11 +1,27 @@
 <script setup>
-/* Portada: una obra destacada y una fila «Continuar» que mezcla anime, manga,
- * cine y novelas para llevar directamente a la siguiente acción. */
+import HeroArrows from '@/components/media/HeroArrows.vue'
+import { useAmbientMotion } from '@/lib/useAmbientMotion'
+import { vHeroFrame, styleLogo } from '@/lib/heroFrame'
+import AuraTrack from '@/components/media/AuraTrack.vue'
+import { useSpotlight } from '@/lib/useSpotlight'
+import { useHeroAccent } from '@/lib/useHeroAccent'
+/* Portada — la puerta de entrada de la app.
+ *
+ * Antes se aterrizaba en `library` (una rejilla de manga) y ninguna vista cruzaba dominios.
+ * Esto es lo aprobado en la maqueta `docs/dev/mockups/b1-portada/`: UNA pieza de arte a sangre
+ * con UNA acción, y debajo una sola fila «Continuar» que mezcla anime, manga, cine y novelas.
+ *
+ * ⚠️ La vista «Hoy» de julio 2026 se rechazó por FEA, y era un panel de secciones apiladas. La
+ * diferencia deliberada: esto no resume la app, ofrece lo siguiente que ibas a hacer.
+ */
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useHomeStore, _hace } from '@/stores/home'
 import { useUiStore } from '@/stores/ui'
+import { improveHero } from '@/lib/animeHeroArt'
 import { useAnimeStore } from '@/stores/anime'
-import { imgProxy } from '@/lib/img'
+import { useMangaStore } from '@/stores/manga'
+import { useAnimeExperienceStore } from '@/stores/animeExperience'
+import { heroImage, imgProxy, resumeThumb } from '@/lib/img'
 import { pageUrl } from '@/lib/manga'
 import ContinueRail, { RAIL_W, RAIL_POSTER_W } from '@/components/media/ContinueRail.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
@@ -14,56 +30,79 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import { generos } from '@/lib/etiquetas'
+import EpisodeHoverPreview from '@/components/anime/EpisodeHoverPreview.vue'
 
 const store = useHomeStore()
 const ui = useUiStore()
+const animeStore = useAnimeStore()
+const mangaStore = useMangaStore()
 
 const KIND_LABEL = { anime: 'Anime', manga: 'Manga', cine: 'Cine', novela: 'Novela' }
 const KIND_VERB = { anime: 'Sigues viendo', manga: 'Sigues leyendo', cine: 'Sigues viendo', novela: 'Sigues leyendo' }
 
-const hero = computed(() => store.heroCurrent)
+const { prisma, selected, select, cancel, reset } = useSpotlight()
+const hero = computed(() => (selected.value && store.continuarReciente.find(it => it.key === selected.value && it.art)) || store.heroCurrent)
+function spotlight(item, immediate) {
+  if (item.raw.art) select(item.id, immediate)
+  else reset()
+}
 
 // Un logo que falla no puede arrastrarse al siguiente item del carrusel.
 const logoRoto = ref(false)
-watch(() => hero.value?.key, () => { logoRoto.value = false })
+watch([() => hero.value?.key, () => hero.value?.logo], () => { logoRoto.value = false })
 
 /* El arte del hero se pide a SANGRE, así que va por el proxy al mayor tamaño: `imgProxy(url, 0)`
    sirve el original. Pedirlo a 1280 y estirarlo a 2560 es exactamente lo que se ve blando. */
-const heroArt = computed(() => (hero.value?.art ? imgProxy(hero.value.art, 0) : ''))
+const heroArt = computed(() => (hero.value?.art ? heroImage(hero.value.art) : ''))
+const useHeroImage = document.documentElement.dataset.theme === 'prisma' || document.documentElement.hasAttribute('data-prisma-lab')
+const accent = useHeroAccent(heroArt, null, true)
+function onArtLoad(event) {
+  accent(event)
+  if (hero.value?.kind === 'anime') improveHero(animeStore.heroArtwork, hero.value.raw.anime, event.target)
+}
 
 /* Un riel = una lista de items del store en la forma que entiende `ContinueRail`. Se hace UNA
    vez aquí en vez de repetir el mapeo en cada sección: los cinco rieles comparten forma, y lo
    único que cambia entre ellos es el ancho al que se pinta la miniatura. */
-function aRiel(items, w) {
+function aRiel(items, w, releases = false) {
   return items.map(it => ({
     id: it.key,
     raw: it,
     thumb: it.poster ? imgProxy(it.poster, w) : '',
     title: it.title,
-    subtitle: it.meta ? `${it.label} · ${it.meta}` : it.label,
-    badge: KIND_LABEL[it.kind],
+    accessibleLabel: releases ? [it.title, it.label, it.meta].filter(Boolean).join(', ') : undefined,
+    subtitle: releases ? it.meta : it.meta ? `${it.label} · ${it.meta}` : it.label,
+    badge: releases ? it.label : KIND_LABEL[it.kind],
     tone: it.kind,
     progress: it.pct,
   }))
 }
 
+// La comparación en vivo conserva el carril y su posición.
+
+function continueArt(it) {
+  if (prisma.value && it.kind === 'anime') {
+    const still = resumeThumb(it.raw)
+    if (still) return still
+  }
+  if (prisma.value && it.art) return imgProxy(it.art, RAIL_W)
+  return it.poster ? imgProxy(it.poster, RAIL_POSTER_W) : ''
+}
+
 const rail = computed(() => store.continuarReciente.map(it => ({
   id: it.key,
   raw: it,
-  // 240 = el ancho máximo real de la tarjeta en modo póster (`.is-poster .cwc`, 15rem). El
-  // proxy ya duplica para pantallas HiDPI y sube al peldaño siguiente, así que pedir más sólo
-  // añadiría megas que se decodifican en el hilo principal al hacer scroll.
-  thumb: it.poster ? imgProxy(it.poster, RAIL_POSTER_W) : '',
+  thumb: continueArt(it),
   title: it.title,
-  subtitle: `${it.label}${it.ts ? ` · ${_hace(it.ts)}` : ''}`,
+  subtitle: [it.label, it.restante || (it.kind === 'manga' && it.meta) || (it.ts && _hace(it.ts))].filter(Boolean).join(' · '),
   badge: KIND_LABEL[it.kind],
   tone: it.kind,
   progress: it.pct,
 })))
 
 /* 640 = tarjeta ancha (16:9); 240 = póster. Ver el porqué del número en `rail`. */
-const railHoy = computed(() => aRiel(store.emitidoHoy, RAIL_W))
-const railNuevos = computed(() => aRiel(store.capitulosNuevos, RAIL_POSTER_W))
+const railHoy = computed(() => aRiel(store.emitidoHoy, RAIL_W, prisma.value))
+const railNuevos = computed(() => aRiel(store.capitulosNuevos, RAIL_POSTER_W, prisma.value))
 
 /* «Lo dejaste a medias» lleva DOS cosas más que el resto: el tiempo (que es lo que te hace
    reconocer la obra) y las últimas páginas leídas, que se piden al pasar el ratón. */
@@ -109,47 +148,68 @@ function abrirMenu({ ev, item }) {
     items: [
       { label: `${REANUDAR[it.kind]} · ${it.label}`, icon: 'play', action: () => store.resume(it) },
       { label: 'Ver ficha', icon: 'grid', action: () => store.openDetail(it) },
+      ...(it.kind === 'anime' ? [
+        { label: 'Quitar de Seguir viendo', icon: 'close', action: () => useAnimeExperienceStore().hide(it.raw.anime) },
+      ] : []),
     ],
   }
 }
 
 /* La rotación no debe competir con la interacción: se pausa con puntero/foco y cuando el usuario
    pide movimiento reducido, también si cambia esa preferencia con la app abierta. */
-const paused = ref(false)
+const heroEl = ref(null)
+const playing = computed(() => !!(animeStore.nativePlayer || animeStore.player))
 const pointerWithin = ref(false)
 const focusWithin = ref(false)
-const reducedMotion = ref(false)
-let motionPreference = null
+const motionAllowed = useAmbientMotion(heroEl, () => !playing.value && !mangaStore.current)
 let timer = null
-function syncPause() { paused.value = pointerWithin.value || focusWithin.value || reducedMotion.value }
+let novedadesTimer = null
+function actualizarNovedades() {
+  if (document.visibilityState === 'visible') store.cargarNovedades()
+}
+function syncPause() {
+  clearInterval(timer)
+  if (!motionAllowed.value || pointerWithin.value || focusWithin.value || store.heroItems.length < 2) return
+  timer = setInterval(() => {
+    if (document.querySelector('.pr-resume:is(:hover,:focus-within)')) return
+    reset()
+    store.nextHero(1)
+  }, 9000)
+}
+watch([motionAllowed, () => store.heroItems.length], syncPause, { flush: 'sync' })
 function setPointerWithin(on) { pointerWithin.value = on; syncPause() }
 function onHeroFocusOut(e) {
   focusWithin.value = !!e.currentTarget.contains(e.relatedTarget)
   syncPause()
 }
-function onMotionPreference(e) { reducedMotion.value = e.matches; syncPause() }
-function tick() {
-  timer = setInterval(() => { if (!paused.value) store.nextHero(1) }, 9000)
+function syncVisibility() {
+  clearInterval(novedadesTimer)
+  if (!document.hidden) novedadesTimer = setInterval(actualizarNovedades, 5 * 60 * 1000)
 }
 
 onMounted(() => {
   store.init()
-  if (window.matchMedia) {
-    motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
-    reducedMotion.value = motionPreference.matches
-    motionPreference.addEventListener?.('change', onMotionPreference)
-  }
   syncPause()
-  tick()
+  syncVisibility()
+  document.addEventListener('visibilitychange', syncVisibility)
+  window.addEventListener('focus', actualizarNovedades)
 })
 onBeforeUnmount(() => {
   clearInterval(timer)
-  motionPreference?.removeEventListener?.('change', onMotionPreference)
+  clearInterval(novedadesTimer)
+  window.removeEventListener('focus', actualizarNovedades)
+  document.removeEventListener('visibilitychange', syncVisibility)
 })
 
+function stepHero(step) {
+  const index = store.heroItems.findIndex(item => item.key === hero.value?.key)
+  reset()
+  if (index >= 0) store.heroIndex = index
+  store.nextHero(step)
+}
 function onKey(e) {
-  if (e.key === 'ArrowRight') store.nextHero(1)
-  else if (e.key === 'ArrowLeft') store.nextHero(-1)
+  if (e.key === 'ArrowRight') stepHero(1)
+  else if (e.key === 'ArrowLeft') stepHero(-1)
 }
 </script>
 
@@ -157,13 +217,15 @@ function onKey(e) {
   <div class="home" @keydown="onKey" tabindex="-1">
 
     <!-- ── Hero ────────────────────────────────────────────────────────── -->
-    <section v-if="hero" class="hero"
+    <section v-if="hero" ref="heroEl" class="hero" :class="{ 'is-paused': !motionAllowed }"
              @mouseenter="setPointerWithin(true)" @mouseleave="setPointerWithin(false)"
              @focusin="focusWithin = true; syncPause()" @focusout="onHeroFocusOut">
       <!-- `:key` fuerza el remontaje al cambiar de item: sin él la imagen se sustituía en seco,
-           sin el fundido, y el Ken Burns no volvía a empezar. -->
-      <div :key="hero.key" class="hero__art" :style="{ backgroundImage: `url(${heroArt})` }" />
-      <div class="hero__aura" />
+           sin el fundido entre obras. -->
+      <Transition v-if="useHeroImage && heroArt" name="aura" type="transition">
+        <img v-hero-frame :key="heroArt" class="hero__art" :src="heroArt" alt="" @load="onArtLoad" />
+      </Transition>
+      <div v-else :key="hero.key" class="hero__art" :style="{ backgroundImage: `url(${heroArt})` }" />
       <div class="hero__scrim" />
 
       <div class="hero__body">
@@ -178,9 +240,9 @@ function onKey(e) {
              Es también un enlace a la ficha: el título es el sitio donde uno pincha por instinto,
              y hasta ahora era lo único del hero que no llevaba a ninguna parte. -->
         <button class="hero__name" @click="store.openDetail(hero)" :data-tip="`Ver ${hero.title}`">
-          <img v-if="hero.logo && !logoRoto" class="hero__logo" :src="imgProxy(hero.logo, 0)"
+          <img v-if="hero.logo && !logoRoto" :key="hero.logo" class="hero__logo" @load="styleLogo" :src="imgProxy(hero.logo, 720)"
                :alt="hero.title" @error="logoRoto = true" />
-          <h1 v-else class="hero__title">{{ hero.title }}</h1>
+          <h1 v-else :key="hero.key + '-title'" class="hero__title">{{ hero.title }}</h1>
         </button>
 
         <div class="hero__meta">
@@ -189,13 +251,13 @@ function onKey(e) {
           <span v-if="hero.genres?.length">{{ generos(hero.genres, 3).join(' · ') }}</span>
         </div>
 
-        <p v-if="hero.synopsis" class="hero__syn">{{ hero.synopsis }}</p>
+        <p v-if="hero.synopsis && (!prisma || hero.kind !== 'anime')" class="hero__syn">{{ hero.synopsis }}</p>
 
         <div v-if="hero.pct" class="hero__resume">
           <div class="hero__bar"><i :style="{ width: hero.pct + '%' }" /></div>
           <span>
             {{ hero.label }}
-            <template v-if="hero.restante"> · te quedan {{ hero.restante }} min</template>
+            <template v-if="hero.restante"> · {{ hero.restante }}</template>
           </span>
         </div>
 
@@ -208,11 +270,13 @@ function onKey(e) {
         </div>
       </div>
 
-      <div v-if="store.heroItems.length > 1" class="hero__dots">
-        <button v-for="(it, i) in store.heroItems" :key="it.key"
-                :class="{ on: i === store.heroIndex }"
-                :data-tip="it.title" :aria-label="it.title"
-                @click="store.heroIndex = i" />
+      <HeroArrows v-if="store.heroItems.length > 1" @step="stepHero" />
+      <div v-if="store.heroItems.length > 1" class="contact-sheet" role="group" aria-label="Elegir obra destacada">
+        <button v-for="(it,i) in store.heroItems" :key="it.key" :aria-pressed="it.key === hero.key"
+                :aria-label="it.title + ' · ' + it.label" :data-tip="it.title" @click="reset(); store.heroIndex = i">
+          <img v-if="!prisma && it.poster" :src="imgProxy(it.poster, 96)" alt="" />
+          <span v-if="!prisma">{{ it.label }}</span>
+        </button>
       </div>
     </section>
 
@@ -223,24 +287,28 @@ function onKey(e) {
     <div class="home__rail">
       <!-- Las tarjetas también abren la ficha, no el lector/reproductor: mismo criterio que el
            hero. Nada arranca solo desde la Portada. -->
-      <ContinueRail v-if="rail.length" title="Continuar" :items="rail" poster
+      <ContinueRail v-if="rail.length" class="pr-resume" @enter="spotlight($event, false)" @focus="spotlight($event, true)" @leave="cancel" title="Continuar" :items="rail" :current-id="prisma ? hero?.key : null" :poster="!prisma"
+                    :more="animeStore.continueWatching.length ? { label: 'Ver todos', hint: `${animeStore.continueWatching.length} animes iniciados`, fn: () => animeStore.openStarted() } : null"
                     :hint="rail.length > 1 ? `${rail.length} sin terminar` : ''"
                     @play="({ raw }) => store.openDetail(raw)"
-                    @menu="abrirMenu" />
+                    @menu="abrirMenu">
+        <template v-if="prisma" #track><AuraTrack :items="rail" :active="hero?.key" /></template>
+        <template #preview="{ item }"><EpisodeHoverPreview v-if="item.raw.kind === 'anime'" :anime="item.raw.raw.anime" :ep="item.raw.raw.ep" :enabled="!playing" /></template>
+      </ContinueRail>
 
       <!-- ── Rieles ──────────────────────────────────────────────────────────────────────
            Ninguno se pinta vacío: `ContinueRail` ya se oculta solo cuando no hay items, así
            que la Portada de alguien que sólo lee manga sigue siendo hero + una fila.
            Todos abren la FICHA al pulsar, como «Continuar»: en la Portada no arranca nada solo. -->
 
-      <ContinueRail :items="railHoy" title="Emitido hoy"
+      <ContinueRail class="home-releases" :items="railHoy" title="Emitido hoy"
                     :hint="railHoy.length === 1 ? '1 episodio' : `${railHoy.length} episodios`"
                     :action="{ label: 'Ver calendario', fn: () => irAAnime('schedule') }"
                     @play="({ raw }) => store.openDetail(raw)"
                     @menu="abrirMenu" />
 
-      <ContinueRail :items="railNuevos" title="Capítulos nuevos" poster
-                    hint="en obras que ya sigues"
+      <ContinueRail class="home-releases" :items="railNuevos" title="Capítulos nuevos" poster
+                    :hint="prisma ? (railNuevos.length === 1 ? '1 manga' : railNuevos.length + ' mangas') : 'sin leer en mangas que llevas avanzados o al día'"
                     @play="({ raw }) => store.openDetail(raw)"
                     @menu="abrirMenu" />
 
@@ -250,6 +318,7 @@ function onKey(e) {
                   title="No se pudieron consultar los capítulos nuevos"
                   :detail="store.novedadesError"
                   @retry="store.cargarNovedades()" />
+      <p v-if="store.novedadesError && railNuevos.length" class="home__err" role="status">{{ store.novedadesError }}</p>
 
       <ContinueRail :items="railMedias" title="Lo dejaste a medias" poster dim
                     hint="sin tocar desde hace más de tres semanas"
@@ -297,19 +366,16 @@ function onKey(e) {
    la página entera cogía scroll horizontal. El hero ya ocupa todo el ancho disponible por sí solo;
    quien pone el aire lateral es la fila, no él. */
 .hero {
-  position: relative; height: calc(100vh - var(--titlebar-h) - var(--topbar-h) - 7rem);
+  position: relative; height: clamp(30rem, 68vh, 49rem);
   min-height: 31rem; overflow: hidden;
 }
 .hero--sk { border-radius: 0; }
+img.hero__art { width: 100%; height: 100%; object-fit: cover; object-position: 65% 32%; }
 .hero__art {
-  position: absolute; inset: 0; background-size: cover; background-position: center 30%;
-  animation: hero-in var(--t-cine) var(--ease-silk) both, kenburns 26s var(--ease-drift) infinite alternate;
+  position: absolute; inset: 0; background-size: cover; background-position: 65% 32%;
+  animation: hero-in var(--t-cine) var(--ease-silk) both;
 }
 @keyframes hero-in { from { opacity: 0 } to { opacity: 1 } }
-@keyframes kenburns {
-  from { transform: scale(1.04) translate3d(0,0,0) }
-  to   { transform: scale(1.13) translate3d(-1.5%,-1.5%,0) }
-}
 /* Dos velos: el vertical asienta el texto abajo, el horizontal deja respirar el arte a la
    derecha. El de abajo funde con la fila para que no haya un filo duro entre las dos zonas. */
 .hero__scrim {
@@ -318,15 +384,9 @@ function onKey(e) {
     linear-gradient(to top, var(--void) 2%, rgba(7,10,18,.86) 22%, rgba(7,10,18,.20) 58%, rgba(7,10,18,.42) 100%),
     linear-gradient(to right, rgba(7,10,18,.92) 0%, rgba(7,10,18,.55) 38%, transparent 72%);
 }
-/* Aura decorativa. NUNCA cae bajo el texto: el color de portada tiñendo la UI ya se rechazó. */
-.hero__aura {
-  position: absolute; right: -8%; top: -18%; width: 58%; height: 90%;
-  background: radial-gradient(circle at 50% 50%, var(--azure-haze), transparent 66%);
-  filter: blur(60px); pointer-events: none;
-}
 .hero__body {
   position: relative; height: 100%; display: flex; flex-direction: column; justify-content: flex-end;
-  padding: 0 clamp(var(--s-6), 4vw, var(--s-9)) var(--s-7); max-width: 44rem;
+  padding: 0 clamp(var(--s-6), 4vw, var(--s-9)) var(--s-7); max-width: min(57%, 44rem);
 }
 .hero__over {
   display: inline-flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-3);
@@ -386,13 +446,6 @@ function onKey(e) {
   backdrop-filter: blur(10px); }
 .btn--ghost:hover { background: rgba(255,255,255,.14); border-color: var(--line-strong); }
 
-.hero__dots { position: absolute; right: clamp(var(--s-6), 4vw, var(--s-9)); bottom: var(--s-7);
-  display: flex; gap: var(--s-2); }
-.hero__dots button { width: 1.5rem; height: 2px; border-radius: 2px; background: rgba(255,255,255,.22);
-  transition: all var(--t-base) var(--ease-silk); }
-.hero__dots button:hover { background: rgba(255,255,255,.5); }
-.hero__dots button.on { background: var(--ink); width: 2.5rem; }
-
 /* La fila asoma bajo el hero e invita a bajar sin que haya que descubrirlo. El aire lateral lo
    pone ella (el hero va a sangre), con el mismo `clamp` que usa el cuerpo del hero para que
    título y tarjetas queden alineados en la misma vertical. */
@@ -404,4 +457,14 @@ function onKey(e) {
 @media (prefers-reduced-motion: reduce) {
   .hero__art, .hero__logo { animation: none; }
 }
+.contact-sheet { position:absolute; right:clamp(var(--s-6),4vw,var(--s-9)); bottom:var(--s-7); display:flex; gap:var(--s-2); }
+.contact-sheet button { position:relative; width:clamp(3.4rem,5vw,5.25rem); aspect-ratio:3/4; overflow:hidden;
+  padding:0; border:1px solid var(--line-strong); border-radius:var(--s-2); background:var(--void); color:white;
+  transition:transform var(--t-base),border-color var(--t-base); }
+.contact-sheet img { width:100%;height:100%;object-fit:cover; }
+.contact-sheet span { position:absolute; inset:auto 0 0; background:linear-gradient(transparent,#080d19); padding:.9rem 0 .35rem; font-size:var(--fs-2xs); }
+.contact-sheet button[aria-pressed=true] { transform:translateY(-.45rem);border-color:var(--azure-bright);box-shadow:0 .2rem 0 var(--azure); }
+.contact-sheet button:focus-visible {outline:.15rem solid white;outline-offset:.15rem}
+@media(max-width:64rem) { .contact-sheet { position:relative;right:auto;bottom:auto;padding:0 var(--s-6) var(--s-5); } .hero {height:auto}.hero__body {min-height:24rem;max-width:100%;padding-bottom:var(--s-5)} }
+@media(prefers-reduced-motion:reduce){.contact-sheet button,.hero__art{animation:none;transition:none}}
 </style>

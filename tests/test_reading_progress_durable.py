@@ -84,6 +84,17 @@ def test_sin_fichero_es_vacio_no_error(client):
     assert r.status_code == 200 and r.get_json() == {}
 
 
+def test_progress_notifica_solo_cambios_sin_exponer_titulos(client, monkeypatch):
+    from api import runtime
+    eventos = []
+    monkeypatch.setattr(runtime, 'push_sse_event', lambda *a, **kw: eventos.append((a, kw)))
+    payload = {'Obra': {'read': {}, 'lastChapter': '3', 'lastPage': 12, 'ts': 200}}
+    client.post('/api/reader/progress', json=payload)
+    assert eventos == [(('manga_progress_changed',), {})]
+    client.post('/api/reader/progress', json=payload)
+    assert len(eventos) == 1
+
+
 def test_un_cuerpo_que_no_es_un_objeto_se_rechaza(client):
     assert client.post("/api/reader/progress", json=["no", "soy", "un", "objeto"]).status_code == 400
 

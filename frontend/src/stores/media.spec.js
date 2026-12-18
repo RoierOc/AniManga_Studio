@@ -4,13 +4,31 @@
  *
  * Es invisible al escribirlo y solo revienta en tiempo de ejecución, así que se fija aquí.
  */
-import { describe, it, expect, beforeEach } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useMediaStore } from './media'
 import { useTagsStore } from './tags'
 
 describe('store de media', () => {
-  beforeEach(() => setActivePinia(createPinia()))
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() })
+    setActivePinia(createPinia())
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('distingue película y serie con el mismo id y conserva el orden de continuación', () => {
+    const s = useMediaStore()
+    s.movies = [{ id: 1, kind: 'movie', banner: 'film.jpg' }]
+    s.series = [{ id: 1, kind: 'series', banner: 'tv.jpg' }]
+    s.continueItems = [
+      { kind: 'movie', movie_id: 1, pos: 30, duration: 100 },
+      { kind: 'series', series_id: 1, season: 2, num: 4, pos: 60, duration: 100 },
+    ]
+    const [film, show] = s.heroItems
+    expect([film.id, film.progress, film.meta]).toEqual(['movie:1', 30, ['Película']])
+    expect([show.id, show.progress]).toEqual(['series:1', 60])
+    expect(show.meta).toContain('T2 · Episodio 4')
+  })
 
   it('ningún nombre de acción pisa un campo de estado', () => {
     const s = useMediaStore()
@@ -43,6 +61,37 @@ describe('store de media', () => {
     s.search = ''
     s.filter = 'missing'
     expect(s.items.map(x => x.title)).toEqual(['Breaking Bad'])
+  })
+
+  it('combina tipo, género y estado sin confundir visionado con disponibilidad', () => {
+    const s = useMediaStore()
+    s.series = [
+      { id: 1, kind: 'series', genres: ['Drama'], title: 'A', have: 10, total: 10, watched_count: 1 },
+      { id: 2, kind: 'series', genres: ['Drama'], title: 'B', have: 5, total: 10, watched_count: 4 },
+      { id: 3, kind: 'series', genres: ['Comedy'], title: 'C', have: 10, total: 10, watched_count: 2 },
+    ]
+    s.movies = [{ id: 4, kind: 'movie', genres: ['Drama'], title: 'D', have: 1, total: 1, watched_count: 1 }]
+    s.libraryKind = 'series'; s.libraryGenre = 'Drama'; s.filter = 'watching'; s.sort = 'progress'
+    expect(s.items.map(x => x.id)).toEqual([2, 1])
+    s.sort = 'available'
+    expect(s.items.map(x => x.id)).toEqual([1, 2])
+    expect(s.watchState['series:1']).toBe('watching')
+    expect(s.watchState['movie:4']).toBe('seen')
+  })
+
+  it('actualiza el resumen en vivo sin contar dos veces el final de un episodio', () => {
+    const s = useMediaStore()
+    s.series = [{ id: 2, kind: 'series', total: 10, watched_count: 3 }]
+    s.progressByKey['series:2:77'] = { pos: 10, watched: false }
+    s.notePlayback({ key: 'series:2:77', pos: 1400, duration: 1400, ended: true })
+    s.notePlayback({ key: 'series:2:77', pos: 1400, duration: 1400, ended: true })
+    expect(s.series[0].watched_count).toBe(4)
+  })
+
+  it('marcar todo como no visto no convierte la serie en iniciada solo por la fecha', () => {
+    const s = useMediaStore()
+    s.series = [{ id: 2, kind: 'series', total: 10, watched_count: 0, last_watched_at: 400, in_progress: false }]
+    expect(s.watchState['series:2']).toBeUndefined()
   })
 
   /* El estado de visionado no lo marca el usuario: se DERIVA de dos listas que pueden decir cosas

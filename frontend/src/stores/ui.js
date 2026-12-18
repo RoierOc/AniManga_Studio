@@ -1,4 +1,8 @@
+import { watch } from 'vue'
+import { invalidateDiscoveryNavigation } from './animeDiscovery'
+import { scrollContainerSelector, restoreContainerScroll } from '@/lib/navigationScroll'
 import { defineStore } from 'pinia'
+import { animeNavigationSnapshot, restoreAnimeNavigation } from '@/lib/animeNavigation'
 import { api } from '@/lib/api'
 import { isNative, send as nativeSend } from '@/lib/nativeBridge'
 import { vtGo, marcarTarjeta } from '@/lib/vt'
@@ -11,6 +15,7 @@ import { viewMemoryKey, viewPositions } from '@/lib/viewMemory'
 const SESSION_KEY = 'animanga:session:v2'
 let _navInit = false
 let _applying = false   // true while applying a popstate, so we don't push new history
+const pendingScroll = new Map()
 let _scrollTimer = 0    // debounce del sellado de la posición de scroll en el historial
 let _restoreSeq = 0
 /* Ventanas en las que el scroll de la página NO representa dónde estaba el usuario, así que
@@ -97,6 +102,7 @@ export const VIEWS = [
       // por sección mostraba trozos de la misma lista. Vive en General por eso.
       { id: 'anime', sub: 'downloads', label: 'Descargas', icon: 'download' },
       { id: 'activity', label: 'Actividad', icon: 'refresh' },
+      { id: 'historyCalendar', label: 'Historial', icon: 'clock' },
     ],
   },
 ]
@@ -170,6 +176,8 @@ export const useUiStore = defineStore('ui', {
          no ocupa sitio en el sidebar ni entra en el historial de navegación — se abre, se mira
          y se cierra. */
       showRetro: false,
+      activityTask: null,
+      taskTarget: null,
       activityOpen: false,         // Activity drawer (slide-over) open
       activityTab: 'active',       // 'active' | 'history' — tab of the full Activity view
       // Biblioteca oculta: reflejo (solo en memoria) del modo del backend. NUNCA se
@@ -193,10 +201,12 @@ export const useUiStore = defineStore('ui', {
     // Serializable snapshot of where the user is — drives both browser history
     // (back/forward) and the F5 session restore.
     snapshot() {
+      let animeNavigation = null
       let sub = '', animeDetail = null, preview = null, manga = null, reader = null, mediaDetail = null
       try {
         const a = useAnimeStore()
         sub = a.sub
+        animeNavigation = animeNavigationSnapshot(a)
         animeDetail = a.detailId || null
         // Una ficha de anime que NO está en tu biblioteca (recomendación, temporada) se abre en
         // `previewAnime`, no en `detailId`. Empujaba entrada de historial pero no viajaba en el
@@ -204,7 +214,7 @@ export const useUiStore = defineStore('ui', {
         // nada y el segundo "atrás" te sacaba dos vistas de golpe.
         if (a.previewAnime) {
           const p = a.previewAnime
-          preview = { al_id: p.al_id, id: p.id, title: p.title, cover: p.cover, format: p.format }
+          preview = { al_id: p.al_id, mal_id: p.mal_id, id: p.id, title: p.title, cover: p.cover, format: p.format, synopsis: p.synopsis, total_episodes: p.total_episodes, year: p.year, score: p.score }
         }
       } catch {}
       try {
@@ -227,7 +237,7 @@ export const useUiStore = defineStore('ui', {
         if (n.detail) novel = { ...n.detail }
         if (n.reader) novelReader = { ...n.reader, path: n.novel?.path || n.detail?.path || '' }
       } catch {}
-      return { view: this.currentView, sub, animeDetail, preview, manga, reader, mediaDetail, novel, novelReader,
+      return { view: this.currentView, animeNavigation, sub, animeDetail, preview, manga, reader, mediaDetail, novel, novelReader,
                tabs: this.tabs, mode: this.mode, modeHome: this.modeHome, sidebarCollapsed: this.sidebarCollapsed }
     },
 
@@ -259,15 +269,42 @@ export const useUiStore = defineStore('ui', {
       // ANTES de que la vista restaurada haya pedido sus datos, así que siempre erraba.
       try { history.scrollRestoration = 'manual' } catch {}
       this._histState('replaceState')
-      window.addEventListener('popstate', (e) => this._apply(e.state || {}))
+      window.addEventListener('popstate', (e) => {
+        const st = e.state || {}
+        const from = this.snapshot()
+        let key
+        if (from.view === st.view && !st.animeDetail && !st.preview && !st.manga && !st.mediaDetail) {
+          if (st.view === 'anime' && st.sub === 'library') key = from.animeDetail
+          if (st.view === 'library' && !from.reader) key = from.manga?.id
+          if (st.view === 'media' && from.mediaDetail) key = from.mediaDetail.kind + from.mediaDetail.id
+        }
+        if (key != null) vtGo(() => this._apply(st), key, st.scroll || 0)
+        else this._apply(st)
+      })
+      watch(() => animeNavigationSnapshot(useAnimeStore()), () => {
+        if (_applying || viewMemoryKey(history.state || {}) !== viewMemoryKey(this.snapshot())) return
+        this._histState('replaceState')
+      }, { flush: 'post', deep: true })
       // Sella la posición MIENTRAS scrolleas, no solo al navegar. Sin esto, "adelante" siempre
       // aterrizaba arriba: la entrada que dejas atrás al retroceder nunca llegaba a guardar
       // dónde estabas, porque sólo se sellaba en el push (o sea, sólo hacia delante).
-      window.addEventListener('scroll', () => {
-        if (_applying) return
+      window.addEventListener('scroll', (event) => {
+        if (_applying || _stampFrozen) return
+        const el = event.target
+        if (el instanceof Element) {
+          let pos = pendingScroll.get(el)
+          if (!pos) {
+            const selector = scrollContainerSelector(el)
+            if (!selector) return
+            pos = { selector }
+            pendingScroll.set(el, pos)
+          }
+          pos.top = el.scrollTop
+          pos.left = el.scrollLeft
+        }
         clearTimeout(_scrollTimer)
         _scrollTimer = setTimeout(() => this._stampScroll(), 150)
-      }, { passive: true })
+      }, { passive: true, capture: true })
     },
 
     // Guarda la posición actual EN la entrada de historial actual (sin crear una nueva).
@@ -277,13 +314,19 @@ export const useUiStore = defineStore('ui', {
       const key = viewMemoryKey(st)
       const card = document.activeElement?.closest?.('[data-grid-key]')?.dataset.gridKey
       viewPositions.set(key, { scroll: window.scrollY, card: card || viewPositions.get(key)?.card })
-      try { history.replaceState({ ...(history.state || {}), scroll: window.scrollY }, '') } catch {}
+      const next = { ...st, scroll: window.scrollY }
+      if (pendingScroll.size) {
+        next.containers = { ...st.containers }
+        for (const { selector, top, left } of pendingScroll.values()) next.containers[selector] = { top, left }
+        pendingScroll.clear()
+      }
+      try { history.replaceState(next, '') } catch (error) { console.warn('[nav] scroll', error) }
     },
 
     /* Devuelve la página a `y` tras un atrás/adelante. El contenido de la vista llega por fetch,
      * así que en el primer frame la página aún no tiene altura y un scrollTo() se queda corto:
      * reintenta hasta llegar (o rendirse).
-     * 90 frames (~1,5 s) cubren las cargas normales; si una vista tarda más, aterrizas
+     * ponytail: 90 frames (~1,5 s) cubre las cargas normales; si una vista tarda más, aterrizas
      * arriba — observar el resize del documento no compensa la complejidad. */
     _restoreScroll(y) {
       const seq = ++_restoreSeq
@@ -299,7 +342,8 @@ export const useUiStore = defineStore('ui', {
         // un salto raro) y, si alguien vuelve a poner scroll suave más arriba, una animación
         // pelearía con este bucle — que relanzaría el scrollTo a media animación sin llegar nunca.
         window.scrollTo({ top: y, behavior: 'instant' })
-        if (--tries > 0 && Math.abs(window.scrollY - y) > 2) { requestAnimationFrame(tick); return }
+        const pendingContainers = restoreContainerScroll(history.state?.containers)
+        if (--tries > 0 && (Math.abs(window.scrollY - y) > 2 || pendingContainers)) { requestAnimationFrame(tick); return }
         const card = viewPositions.get(key)?.card
         if (card && document.activeElement === document.body) {
           const target = [...document.querySelectorAll('[data-grid-key]')].find(el => el.dataset.gridKey === card)
@@ -316,6 +360,8 @@ export const useUiStore = defineStore('ui', {
     // the anime detail and manga modal to match — so back/forward returns you exactly
     // where you were. Never pushes new history (guarded by _applying).
     _apply(st) {
+      clearTimeout(_scrollTimer)
+      pendingScroll.clear()
       _applying = true
       this._navSeq++
       try {
@@ -329,10 +375,24 @@ export const useUiStore = defineStore('ui', {
           const a = useAnimeStore()
           if (st.sub) a.sub = st.sub
           a.detailId = st.animeDetail || null
-          if (a.torrentAnime) a.torrentAnime = null   // transient search view — close on any nav
+          invalidateDiscoveryNavigation(a)
+          a.closeTorrents() // invalidate pending content inspection before restoring a previous panel
+          a.torrentsLoading = false
           if (a.detailId) { const d = a.detail; if (d?.al_id) { a.loadTags(d); a.loadRecs(d) } }
           if (st.preview) { if (a.previewAnime?.al_id !== st.preview.al_id) a._openPreview(st.preview) }
           else if (a.previewAnime) a.previewAnime = null
+          if (st.animeNavigation) {
+            restoreAnimeNavigation(a, st.animeNavigation)
+            if (a.sub === 'explore' && st.animeNavigation.exploreLoading) void a.loadExplore(false)
+            if (a.sub === 'seasonal' && st.animeNavigation.seasonalLoading) void a.loadSeasonal()
+            if (a.sub === 'search' && !a.torrentAnime && st.animeNavigation.searchLoading) void a.searchAnime()
+            if (a.torrentAnime && !a.torrents.length) {
+              if (!a.torrentVariants.length) a.torrentVariants = [a.torrentQuery].filter(Boolean)
+              void a.searchTorrents()
+            }
+            if (a.stackBrowse && a.stackBrowseState === 'loading') void a.browseStack(a.stackBrowse)
+            if (a.tagBrowse && a.tagBrowseState === 'loading') void a.browseByTag(a.tagBrowse, a.tagBrowseSource, a.tagBrowseRank)
+          }
         } catch {}
         try {
           const md = useMediaStore()
@@ -373,7 +433,7 @@ export const useUiStore = defineStore('ui', {
        repo: "falló" y "no había" no pueden ser lo mismo). */
     _histState(method) {
       try {
-        history[method](plainState(this.snapshot()), '')
+        history[method](plainState({ ...(method === 'replaceState' ? history.state : {}), ...this.snapshot() }), '')
       } catch (e) {
         console.warn(`[nav] history.${method} falló — atrás/adelante no funcionará`, e)
       }
@@ -440,7 +500,7 @@ export const useUiStore = defineStore('ui', {
        navega y acto seguido abre algo que ya empuja su propia entrada (Inicio → ficha de anime o
        de serie): con las dos, UN clic dejaba DOS entradas y el primer «atrás» aterrizaba en una
        sección intermedia por la que el usuario no había pasado. */
-    goto(view, { push = true } = {}) {
+    goto(view, { push = true, matchMode = false } = {}) {
       const v = LEGACY_VIEWS[view] || view
       /* Sella AQUÍ la posición de la vista que se abandona, antes de tocar nada. Un instante
          después la vista saliente se desmonta, la página encoge y el scroll cae solo a 0: el
@@ -452,12 +512,17 @@ export const useUiStore = defineStore('ui', {
       _freezeStamp()
       // Envolver el cambio de sección en una View Transition (crossfade + morph de
       // elementos compartidos). vtGo cae a mutación directa si no hay soporte.
-      vtGo(() => {
+      return vtGo(() => {
         if (VALID.has(v)) this.currentView = v
+        if (matchMode && _modeOf(v)) {
+          this.mode = _modeOf(v)
+          this._applyModeTheme()
+        }
+        this.taskTarget = null
         this.sidebarMobileOpen = false
         this.activityOpen = false   // navigating away closes the activity drawer
         // switching to a top-level view closes any open detail/modal
-        try { const a = useAnimeStore(); a.detailId = null; a.torrentAnime = null } catch {}
+        try { const a = useAnimeStore(); a.detailId = null; a.closeTorrents() } catch {}
         try { const m = useMangaStore(); m.current = null } catch {}
         if (push) this.pushNav()
       })
@@ -470,7 +535,7 @@ export const useUiStore = defineStore('ui', {
 
     // Persist the real current location (survives F5, like a normal web app).
     persist() {
-      try { localStorage.setItem(SESSION_KEY, JSON.stringify(this.snapshot())) } catch {}
+      try { const { animeNavigation, ...session } = this.snapshot(); localStorage.setItem(SESSION_KEY, JSON.stringify(session)) } catch {}
     },
 
     // ── Biblioteca oculta ─────────────────────────────────────────────────────
@@ -527,9 +592,17 @@ export const useUiStore = defineStore('ui', {
     // action (optional): { label, fn } → renders a button (e.g. "Deshacer").
     toast(message, type = 'info', ms = 3600, action = null) {
       const id = ++this._toastSeq
-      this.toasts.push({ id, message, type, action })
-      if (ms) setTimeout(() => this.dismissToast(id), ms)
+      const toast = { id, message, type, action, ms, timer: null }
+      if (ms) toast.timer = setTimeout(() => this.dismissToast(id), ms)
+      this.toasts.push(toast)
       return id
+    },
+    holdToast(id, reason, held) {
+      const toast = this.toasts.find(t => t.id === id)
+      if (!toast?.ms) return
+      toast[reason] = held
+      clearTimeout(toast.timer)
+      if (!toast.hover && !toast.focus) toast.timer = setTimeout(() => this.dismissToast(id), toast.ms)
     },
     runToastAction(id) {
       const t = this.toasts.find(x => x.id === id)
@@ -537,6 +610,7 @@ export const useUiStore = defineStore('ui', {
       if (t?.action?.fn) t.action.fn()
     },
     dismissToast(id) {
+      clearTimeout(this.toasts.find(t => t.id === id)?.timer)
       this.toasts = this.toasts.filter(t => t.id !== id)
     },
   },

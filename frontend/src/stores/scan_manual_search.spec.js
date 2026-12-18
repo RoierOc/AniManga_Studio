@@ -27,6 +27,7 @@ vi.hoisted(() => {
 })
 
 import { useAnimeStore } from './anime'
+import { useAnimeImportReviewStore } from './animeImportReview'
 
 describe('búsqueda manual de serie para una carpeta local', () => {
   beforeEach(() => { setActivePinia(createPinia()); vi.clearAllMocks() })
@@ -37,9 +38,14 @@ describe('búsqueda manual de serie para una carpeta local', () => {
     const anime = { id: '110277', al_id: 110277, title: 'Attack on Titan Final Season', cover: 'cover.jpg' }
 
     await expect(store.attachLocalFolder(anime, '/mnt/d/Attack on Titan')).resolves.toBe(true)
+    expect(api.post).toHaveBeenCalledWith('/api/anime/scan/review', { folder: '/mnt/d/Attack on Titan', anilist_id: 110277 })
+    expect(api.post).not.toHaveBeenCalledWith('/api/anime/scan/match', expect.anything())
+    const review = { fingerprint: 'fixture', selected_file_ids: ['1.mkv'], matches: {} }
+    await useAnimeImportReviewStore().save(review)
     expect(api.post).toHaveBeenCalledWith('/api/anime/scan/match', {
       folder: '/mnt/d/Attack on Titan', anilist_id: 110277,
       title: 'Attack on Titan Final Season', cover: 'cover.jpg',
+      review,
     })
     expect(api.get).toHaveBeenCalledWith('/api/anime/library')
   })
@@ -55,6 +61,7 @@ describe('búsqueda manual de serie para una carpeta local', () => {
                                     format: 'TV', season: 'Winter 2016', episodes: 10 })
 
     await store.matchFolder(f, f._results[0])
+    await useAnimeImportReviewStore().save({ fingerprint: 'fixture', selected_file_ids: ['1.mkv'], matches: {} })
     expect(api.post).toHaveBeenCalledWith('/api/anime/scan/match',
       expect.objectContaining({ folder: '/mnt/d/konejeje', anilist_id: 21202 }))
   })
@@ -79,7 +86,7 @@ describe('búsqueda manual de serie para una carpeta local', () => {
     api.post.mockReturnValue(new Promise(r => { resolver = r }))
     const f = { folder: '/mnt/e/Dororo', name: 'Dororo', _results: [], _q: 'dororo' }
 
-    const p = store.matchFolder(f, { id: 20705, title: 'Dororo', cover: 'd.jpg' })
+    const p = store.matchFolder(f, { id: 20705, title: 'Dororo', cover: 'd.jpg' }, { fingerprint: 'fixture', selected_file_ids: ['1.mkv'], matches: {} })
     expect(f.mapped_id).toBe('20705')          // ya, con la petición AÚN en vuelo
     expect(f.matched_title).toBe('Dororo')
     expect(f._results).toEqual([])
@@ -90,7 +97,7 @@ describe('búsqueda manual de serie para una carpeta local', () => {
     const store = useAnimeStore()
     api.post.mockRejectedValue(new Error('no existe esa carpeta'))
     const f = { folder: '/mnt/e/Dororo', name: 'Dororo', mapped_id: null, matched_title: '', _results: [] }
-    await store.matchFolder(f, { id: 20705, title: 'Dororo', cover: 'd.jpg' })
+    await store.matchFolder(f, { id: 20705, title: 'Dororo', cover: 'd.jpg' }, { fingerprint: 'fixture', selected_file_ids: ['1.mkv'], matches: {} })
     expect(f.mapped_id).toBe(null)
     expect(f.matched_title).toBe('')
   })

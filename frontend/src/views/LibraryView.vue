@@ -1,5 +1,8 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onActivated, onDeactivated, onMounted, onUnmounted, watch } from 'vue'
+import { useSpotlight } from '@/lib/useSpotlight'
+import { useReadingHero } from '@/lib/useReadingHero'
+import ReadingHero from '@/components/manga/ReadingHero.vue'
 import { api } from '@/lib/api'
 import { useUiStore } from '@/stores/ui'
 import { useMangaStore } from '@/stores/manga'
@@ -37,10 +40,13 @@ function openMenu(e, m) {
   cm.value = {
     open: true, x: e.clientX, y: e.clientY,
     items: [
+      { section: 'Lectura' },
       { label: 'Abrir', icon: 'library', action: () => manga.open(m) },
       { label: 'Continuar leyendo', icon: 'play', action: () => manga.resumeManga(m) },
+      { section: 'Organización' },
       { label: 'Etiquetas…', icon: 'spark', action: () => tags.openPicker('manga', m.id, m.name) },
       { sep: true },
+      { section: 'Biblioteca' },
       { label: 'Quitar de biblioteca', icon: 'trash', danger: true, action: async () => { await manga.open(m); manga.deleteManga() } },
     ],
   }
@@ -54,7 +60,8 @@ function openTools(e) {
   cm.value = {
     open: true, x: r.left, y: r.bottom + 6,
     items: [
-      { label: 'Historial de lectura', icon: 'clock', action: () => { showHistory.value = true } },
+      { label: 'Historial de lectura', icon: 'clock', action: () => ui.goto('historyCalendar') },
+      { label: 'Historial de lectura · Lista', icon: 'menu', action: () => { showHistory.value = true } },
       { label: 'Revisar duplicados', icon: 'alert', action: () => { duplicatesOpen.value = true } },
       { label: 'Explorar novelas (SkyNovels)', icon: 'book', action: () => novels.openBrowse() },
       { sep: true },
@@ -78,9 +85,11 @@ const statusFilter = rememberedRef('library:status', 'all')
 // solo aparecen en su propia pestaña de estado, no ensucian la lista principal.
 const INACTIVE = ['completed', 'dropped']
 const showHistory = ref(false)
-const sort = rememberedRef('library:sort', localStorage.getItem('lib-sort') || 'title')
+const sort = rememberedRef('library:sort', localStorage.getItem('lib-sort') || 'added')
 const SORTS = [
-  { id: 'title', label: 'Título' },
+  { id: 'added', label: 'Añadidos recientemente' },
+  { id: 'title', label: 'A–Z' },
+  { id: 'progress', label: 'Progreso' },
   { id: 'recent', label: 'Leído reciente' },
   { id: 'pending', label: 'Sin leer' },
   { id: 'chapters', label: 'Capítulos' },
@@ -160,18 +169,24 @@ const continueItems = computed(() => {
 const continueRail = computed(() => continueItems.value.map(m => ({
   id: m.id,
   raw: m,
-  thumb: m.cover ? imgProxy(m.cover, 160) : '',
+  current: prisma.value && featured.value?.id === m.id,
+  thumb: m.cover ? imgProxy(m.cover, prisma.value ? 320 : 160) : '',
   title: m.name,
-  subtitle: `Cap. ${m._resume.lastChapter}${m._resume.pct ? ` · ${m._resume.pct}%` : ''}`,
+  subtitle: prisma.value && m._resume.total
+    ? `Pág. ${m._resume.lastPage + 1} de ${m._resume.total}`
+    : `Cap. ${m._resume.lastChapter}${m._resume.pct ? ` · ${m._resume.pct}%` : ''}`,
   badge: `CAP ${m._resume.lastChapter}`,
   progress: m._resume.pct || 0,
 })))
 
-/* Aquí vivía un `MediaHero` con el arte de tu propia colección. Retirado por decisión del
-   usuario: el 33 % de la biblioteca no tiene `bannerImage` en AniList, así que caía a la PORTADA
-   difuminada — y una portada tope 1000 px estirada a un marco de 1341 px de ancho se ve mal por
-   definición, no por un bug que se pueda arreglar. El endpoint `/api/anilist/manga/banners` que
-   lo alimentaba se ha borrado con él. */
+const { prisma, selected, select, cancel } = useSpotlight()
+// LibraryHub conserva esta vista al abrir Locales. Liberar la paleta al salir.
+const visible = ref(true)
+onDeactivated(() => { visible.value = false })
+onActivated(() => { visible.value = true })
+const { featured, rejectCover } = useReadingHero(items, continueItems, manga, selected)
+
+const searchable = text => (text || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 
 const filtered = computed(() => {
   let list = items.value
@@ -190,11 +205,15 @@ const filtered = computed(() => {
   }
   else if (statusFilter.value !== 'all') list = list.filter(m => m.status === statusFilter.value)
   else list = list.filter(m => !INACTIVE.includes(m.status))
-  const q = search.value.trim().toLowerCase()
-  if (q) list = list.filter(m => (m.name || '').toLowerCase().includes(q))
+  const q = searchable(search.value.trim())
+  if (q) list = list.filter(m => [m.name, m.tracked_title, m.source_meta?.title].some(title => searchable(title).includes(q)))
 
   const upd = (m) => manga.updatesByTitle[m.name]?.new_count || 0
+  const progress = m => m.chapter_count ? Math.min(1, manga.readCountOf(m.id) / m.chapter_count) : 0
   const cmp = {
+    added: (a, b) => (b.added_at || '').localeCompare(a.added_at || '') ||
+      (b.added_order || 0) - (a.added_order || 0) || a.name.localeCompare(b.name),
+    progress: (a, b) => progress(b) - progress(a),
     title: (a, b) => (a.name || '').localeCompare(b.name || ''),
     chapters: (a, b) => (b.chapter_count || 0) - (a.chapter_count || 0),
     // Lo que te falta por leer — el orden que la tarjeta ahora hace visible.
@@ -209,9 +228,9 @@ const filtered = computed(() => {
 const { selected: gridSelected, count: gridSelectionCount, clear: clearGridSelection, onKey: onGridKey, onSelect: onGridSelect } =
   useGridKeyboard(() => filtered.value.map(m => m.id), { memoryKey: 'library:downloaded', ready: () => !loading.value })
 const selectedMangas = computed(() => filtered.value.filter(m =>
-  gridSelected.has(String(m.id)) && m.kind !== 'novel'))
+  gridSelected.value.has(String(m.id)) && m.kind !== 'novel'))
 const selectedNovels = computed(() => filtered.value.filter(m =>
-  gridSelected.has(String(m.id)) && m.kind === 'novel'))
+  gridSelected.value.has(String(m.id)) && m.kind === 'novel'))
 
 const totals = computed(() => ({
   series: items.value.length,
@@ -255,7 +274,7 @@ async function load() {
   try {
     // El cruce disco+seguimiento vive en el backend (`library_overview.py`), junto al resto
     // de la lógica de identidad: aquí sólo se pinta lo que llega.
-    items.value = (await api.get('/api/library/overview')) || []
+    items.value = await manga.loadRecommendationLibrary()
     loadGenres()          // en segundo plano: la rejilla no espera a AniList para pintarse
   } catch (e) {
     // El mensaje real viaja hasta la vista: `ErrorState` lo pinta en pequeño y convierte
@@ -329,22 +348,16 @@ watch(() => manga.libraryDirty, () => load())
 
 <template>
   <div class="view">
-    <!-- Sin titular: la barra superior ya dice «Biblioteca» justo encima, y las pestañas
-         Descargados/Locales están entre medias — la palabra salía dos veces en 150 px. Mi Anime,
-         la vista de referencia, tampoco tiene <h1>: el contenido empieza arriba del todo, y aquí
-         eso significa que «Continuar leyendo» es lo primero que ves. Las cifras de la colección
-         siguen al pie, en `.ltotals`. -->
-    <!-- Continuar leyendo — el MISMO riel que anime y series, en modo póster.
-         Va ANTES de los filtros, como en la biblioteca de anime: al abrir la sección lo que quieres
-         casi siempre es seguir donde lo dejaste; la barra de filtros sólo la usas cuando buscas algo
-         concreto. Estaba en cuarta posición, detrás de una barra que no ibas a tocar. -->
-    <ContinueRail v-if="!loading" :items="continueRail" poster title="Continuar leyendo"
+    <ReadingHero v-if="prisma && visible && !error && featured" :item="featured" @cover-error="rejectCover"
+                 @open="openItem(featured)" @resume="manga.resumeManga(featured)" />
+    <ContinueRail v-if="!loading" class="reading-shelf" :items="continueRail" poster title="Continuar leyendo"
+                  @enter="select($event.id)" @focus="select($event.id, true)" @leave="cancel"
                   @play="({ raw }) => manga.resumeManga(raw)" />
 
     <!-- Controls -->
     <ContentToolbar :filters="libFilters" :filter="statusFilter" @update:filter="statusFilter = $event"
                     :genres="generos" :search="search" @update:search="search = $event"
-                    search-placeholder="Filtrar series…">
+                    search-placeholder="Buscar en mi manga…">
       <template #extra>
         <DensityToggle />
         <!-- Sin etiquetas puestas no aparece: quien no las usa no ve un control de más. -->
@@ -402,12 +415,12 @@ watch(() => manga.libraryDirty, () => load())
     <TransitionGroup v-if="!loading && !error && filtered.length" name="grid" tag="div" class="grid" role="grid"
                      aria-label="Biblioteca de manga" aria-multiselectable="true"
                      @keydown="onGridKey">
-      <MangaCard v-for="m in filtered" :key="m.id" :manga="m" :updates="manga.updatesByTitle[m.name]?.new_count || 0"
+      <MangaCard v-for="(m, index) in filtered" :defer-poster="index >= 12" :key="m.id" :manga="m" :updates="manga.updatesByTitle[m.name]?.new_count || 0"
                  selectable
                  data-grid-item :data-grid-key="m.id" role="gridcell"
                  :aria-selected="gridSelected.has(String(m.id))"
                  :class="{ 'is-key-selected': gridSelected.has(String(m.id)) }"
-                 @open="openItem(m)" @play="m.kind === 'novel' ? openItem(m) : manga.resumeManga(m)"
+                 @open="openItem(m)"
                  @select="onGridSelect(m.id, $event)"
                  @contextmenu.prevent="openMenu($event, m)" />
     </TransitionGroup>
@@ -425,8 +438,8 @@ watch(() => manga.libraryDirty, () => load())
     </p>
 
     <!-- Para ti: recomendaciones basadas en tu biblioteca (AniList) — al final del todo -->
-    <MangaRecRail v-if="!loading && (manga.forYouLoading || manga.forYou.length)"
-                  :items="manga.forYou" :loading="manga.forYouLoading"
+    <MangaRecRail v-if="!loading && (manga.forYouLoading || manga.visibleForYou.length)"
+                  :items="manga.visibleForYou" :loading="manga.forYouLoading"
                   title="Para ti" subtitle="Descubre mangas afines a tu biblioteca"
                   @select="manga.discoverRec" />
 

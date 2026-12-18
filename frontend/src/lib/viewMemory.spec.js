@@ -60,3 +60,20 @@ it('restaura el foco de la tarjeta sin mover el scroll y cancela destinos abando
   frame.mockRestore()
   scroll.mockRestore()
 })
+
+it('recuerda la pestaña por ficha y las expansiones sin compartirlas entre series', async () => {
+  const { contextualRef } = await import('./viewMemory')
+  const { ref, effectScope } = await import('vue')
+  const id = ref('first')
+  const scope = effectScope()
+  scope.run(() => {
+    const tab = contextualRef(() => id.value, 'test-tab', 'eps')
+    tab.value = 'rel'
+    id.value = 'second'
+    expect(tab.value).toBe('eps')
+    tab.value = 'details'
+    id.value = 'first'
+    expect(tab.value).toBe('rel')
+  })
+  scope.stop()
+})

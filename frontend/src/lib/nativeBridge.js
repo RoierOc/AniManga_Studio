@@ -16,6 +16,9 @@
 //     cmd: 'shaders'   { tier:string } → tier Anime4K en vivo (incluye variantes de laboratorio)
 //     cmd: 'track'     { aid?, sid? }  → pista audio/subs (id numérico | 'no' | 'auto')
 //     cmd: 'subadd'    { path }        → añade un sidecar (.srt/.ass) como pista mpv
+//     cmd: 'study' {action,session,...} → start/configure/add_track/play_phrase/cancel_phrase/stop
+//     events: study_ready {tracks,capabilities}, study_position {pos,paused},
+//             study_phrase_end, study_error/study_track_error {error}; todos llevan session.
 //     cmd: 'volume'    { value:0..100 }→ volumen
 //     cmd: 'window'    { action }      → controles de la barra de título propia:
 //        'minimize' | 'toggleMaximize' | 'close' | 'drag' (inicia el arrastre)

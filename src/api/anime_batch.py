@@ -9,6 +9,8 @@ from __future__ import annotations
 import posixpath
 import re
 import time
+import threading
+from functools import wraps
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request
@@ -19,45 +21,56 @@ anime_batch_bp = Blueprint('anime_batch', __name__)
 
 _HASH_RE = re.compile(r'^[0-9a-f]{40}$', re.I)
 _VIDEO_EXTS = {'.mkv', '.mp4', '.avi', '.mov', '.wmv', '.m4v', '.webm', '.flv', '.ts', '.m2ts'}
-_METADATA_PROBES: set[str] = set()
-_METADATA_PROBE_LOCK = __import__('threading').Lock()
+_batch_lock = threading.RLock()
+_cancelled_preparations = {}
+_PREPARATION_RE = re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 
 
-def _probe_metadata(info_hash: str, info: dict) -> None:
-    """Briefly start a stopped magnet so qBittorrent can fetch metadata.
-
-    The batch invariant remains paused-before-selection: once `/torrents/files`
-    exposes the file list, `_stop_metadata_probe` stops the torrent before the
-    response is returned. The in-memory set prevents repeated starts per hash.
-    """
-    state = str(info.get('state') or '')
-    if state not in {'stoppedDL', 'metaDL', 'pausedDL'}:
-        return
-    with _METADATA_PROBE_LOCK:
-        if info_hash in _METADATA_PROBES:
-            return
-        _METADATA_PROBES.add(info_hash)
-    response = anime._q('post', '/torrents/start', data={'hashes': info_hash})
-    if response.status_code not in (200, 204):
-        with _METADATA_PROBE_LOCK:
-            _METADATA_PROBES.discard(info_hash)
-        raise RuntimeError(f'qBittorrent metadata probe failed ({response.status_code})')
+def _serialized_batch(fn):
+    @wraps(fn)
+    def run(*args, **kwargs):
+        with _batch_lock:
+            return fn(*args, **kwargs)
+    return run
 
 
-def _stop_metadata_probe(info_hash: str) -> None:
-    with _METADATA_PROBE_LOCK:
-        probed = info_hash in _METADATA_PROBES
-    if not probed:
-        return
+def _preparation(data):
+    if not isinstance(data, dict):
+        raise ValueError('Se esperaba una preparación JSON')
+    value = data.get('preparation_id', '')
+    if not isinstance(value, str) or (value and not _PREPARATION_RE.fullmatch(value)):
+        raise ValueError('preparation_id no válido')
+    return value
+
+
+def _preparation_tag(preparation_id):
+    return 'animanga-batch-' + preparation_id
+
+
+def _tags(info):
+    return {value.strip() for value in str(info.get('tags') or '').split(',') if value.strip()}
+
+
+def _foreign_preparation(info, preparation_id):
+    return any(tag.startswith('animanga-batch-') and tag != _preparation_tag(preparation_id)
+               for tag in _tags(info))
+
+
+@anime_batch_bp.route('/capabilities')
+def batch_capabilities():
+    return jsonify(selector_version=1)
+
+
+def _stop(info_hash: str) -> None:
     response = anime._q('post', '/torrents/stop', data={'hashes': info_hash})
     if response.status_code in (400, 404):
-        anime._q('post', '/torrents/pause', data={'hashes': info_hash})
-    with _METADATA_PROBE_LOCK:
-        _METADATA_PROBES.discard(info_hash)
+        response = anime._q('post', '/torrents/pause', data={'hashes': info_hash})
+    if response.status_code not in (200, 204):
+        raise RuntimeError('No se pudo detener el torrent; no se cambiará la selección')
 
 
 def _hash(value: str) -> str:
-    value = (value or '').strip().lower()
+    value = value.strip().lower() if isinstance(value, str) else ''
     return value if _HASH_RE.fullmatch(value) else ''
 
 
@@ -74,13 +87,20 @@ def _safe_relative(name: str) -> str:
 
 def _season_episode(name: str) -> tuple[int | None, int | None, str]:
     stem = Path(name).stem
-    match = re.search(r'(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?!\d)', stem, re.I)
+    extra_context = f'{Path(name).parent.name}/{stem}'
+    special = bool(re.search(r'(?i)(?:^|[\W_])(?:ova|oad|specials?|sp|ncop|nced|opening|ending|nc|op|ed)(?:[\W_]|\d|$)', extra_context))
+    fractional = re.search(r'(?:[-–]\s*|\bS\d{1,2}E|^)\d{1,4}[._]\d+(?=\s|\[|\(|$)', stem, re.I)
+    kind = 'special' if special or fractional else 'episode'
+    match = re.search(r'(?<![A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:\.\d+)?(?!\d)', stem, re.I)
     if match:
-        return int(match.group(1)), int(match.group(2)), 'episode'
-    season_match = re.search(r'\b(?:season|temporada)[ _.-]*(\d{1,2})\b', name, re.I)
-    season = int(season_match.group(1)) if season_match else None
-    episode = anime._parse_episode(stem)
-    return season, episode if episode > 0 else None, 'episode'
+        return int(match.group(1)), None if fractional else int(match.group(2)), kind
+    season_context = re.sub(r'\bS\d+\s*(?:\+\s*S\d+)+\b', '', name, flags=re.I)
+    season_matches = re.findall(r'\b(?:season|temporada|S)[ _.-]*(\d{1,2})\b', season_context, re.I)
+    season = int(season_matches[-1]) if season_matches else None
+    # Remove season labels before range detection: Season 02 - 01 is episode 1, not 02–01.
+    episode_name = re.sub(r'\b(?:season|temporada|S)[ _.-]*\d{1,2}\b', '', stem, flags=re.I)
+    episode = anime._parse_episode(episode_name) if not fractional else -1
+    return season, episode if episode > 0 else None, kind
 
 
 def _content_file(info: dict, relative_path: str) -> Path | None:
@@ -153,9 +173,19 @@ def _normalize_files(info_hash: str, info: dict, raw_files: list) -> list[dict]:
             'is_video': is_video,
             'season': season,
             'episode': episode,
+            'source_season': season,
+            'source_episode': episode,
+            'source_ep_type': ep_type,
             'ep_type': ep_type,
             'group': f'Season {season:02d}' if season is not None else 'Other files',
         })
+    # Extras have internal slots per season, independent of which files are selected.
+    extras = {}
+    for file in sorted(result, key=lambda f: f['id']):
+        if file['ep_type'] == 'special':
+            season = file['season']
+            extras[season] = extras.get(season, 0) + 1
+            file['episode'] = file['source_episode'] = extras[season]
     return result
 
 
@@ -178,13 +208,28 @@ def _files_payload(info_hash: str, info: dict, raw_files: list) -> dict:
     }
 
 
+def _match_single_work(files: list[dict], entry: dict) -> None:
+    videos = [file for file in files if file['is_video']]
+    single = entry.get('format') == 'MOVIE' or entry.get('total_episodes') == 1
+    if single and len(videos) == 1 and (videos[0]['episode'] is None or videos[0]['ep_type'] == 'special'):
+        videos[0].update(episode=1, source_episode=1, ep_type='episode', source_ep_type='episode')
+
+
 @anime_batch_bp.route('/add', methods=['POST'])
+@_serialized_batch
 def batch_add():
     data = request.get_json(silent=True) or {}
-    link = (data.get('magnet') or data.get('torrent_url') or '').strip()
+    try:
+        preparation_id = _preparation(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    # A .torrent exposes metadata while stopped; starting a magnet can download the whole batch.
+    link = (data.get('torrent_url') or '').strip()
     anime_id = str(data.get('anime_id') or '').strip()
     if not link:
-        return jsonify({'error': 'no link'}), 400
+        return jsonify({'error': 'Este batch necesita el enlace .torrent para seleccionar archivos sin descargar'}), 400
+    if not re.fullmatch(r'https://(?:nyaa\.si|nyaa\.land)/download/\d+\.torrent', link):
+        return jsonify({'error': 'Enlace .torrent de Nyaa no válido'}), 400
     if not _hash(data.get('info_hash', '')):
         return jsonify({'error': 'info_hash required for batch selection'}), 400
     if not anime_id:
@@ -195,12 +240,20 @@ def batch_add():
     info_hash = _hash(data.get('info_hash', ''))
     try:
         existing = _torrent_info(info_hash) if info_hash else None
+        if existing and _foreign_preparation(existing, preparation_id):
+            return jsonify(error='Este lote tiene otra preparación abierta; ciérrala antes de continuar'), 409
+        owned = existing is None or (bool(preparation_id) and _preparation_tag(preparation_id) in _tags(existing))
+        if preparation_id and existing and not owned and str(existing.get('state', '')).lower() not in (
+                'stoppeddl', 'stoppedup', 'pauseddl', 'pausedup'):
+            return jsonify(error='Este torrent ya está activo; administra su selección desde el PC'), 409
         if existing is None:
             title = anime._lib_read()[anime_id].get('title') or ''
             save_dir = anime._anime_save_dir(title)
             # `stopped` is the current WebAPI spelling; keep `paused` as the
             # compatibility alias used by older qBittorrent releases.
             form = {'urls': link, 'stopped': 'true', 'paused': 'true'}
+            if preparation_id:
+                form['tags'] = _preparation_tag(preparation_id)
             if save_dir:
                 form['savepath'] = save_dir
             response = anime._q('post', '/torrents/add', data=form)
@@ -209,7 +262,7 @@ def batch_add():
             if not accepted and response.status_code == 200:
                 try:
                     payload = response.json()
-                    accepted = payload.get('success_count', 0) > 0 and payload.get('failure_count', 0) == 0
+                    accepted = (payload.get('success_count', 0) > 0 or payload.get('pending_count', 0) > 0) and payload.get('failure_count', 0) == 0
                 except Exception:
                     accepted = False
             if not accepted:
@@ -217,12 +270,9 @@ def batch_add():
         else:
             # Reusing a torrent must still honor the selector's invariant:
             # no file may continue downloading before confirmation.
-            stopped = anime._q('post', '/torrents/stop', data={'hashes': info_hash})
-            if stopped.status_code in (400, 404):
-                anime._q('post', '/torrents/pause', data={'hashes': info_hash})
+            _stop(info_hash)
 
-        # Nyaa gives us the hash, but a magnet may still need a short moment before
-        # qBittorrent exposes its torrent record. The UI will poll /files afterwards.
+        # URL metadata may take a moment; the UI polls without starting the torrent.
         if info_hash:
             try:
                 info = _torrent_info(info_hash)
@@ -233,6 +283,7 @@ def batch_add():
         return jsonify({
             'ok': True,
             'hash': info_hash,
+            **({'preparation_id': preparation_id, 'owned': owned} if preparation_id else {}),
             'metadata_pending': info is None,
             'state': (info or {}).get('state', 'metadata_pending'),
         }), 202 if info is None else 200
@@ -254,12 +305,24 @@ def batch_files():
             return jsonify({'hash': info_hash, 'metadata_pending': True,
                             'files': [], 'groups': []}), 202
         if not raw_files:
-            _probe_metadata(info_hash, info)
             payload = _files_payload(info_hash, info, raw_files)
             payload['metadata_pending'] = True
             return jsonify(payload), 202
-        _stop_metadata_probe(info_hash)
         payload = _files_payload(info_hash, info, raw_files)
+        library = anime._lib_read()
+        entry = library.get(request.args.get('anime_id', ''), {}) if request.args.get('anime_id') else {}
+        _match_single_work(payload['files'], entry)
+        saved = entry.get('batch_files', {}).get(info_hash, {}).get('files', {})
+        for file in payload['files']:
+            match = saved.get(str(file['id']), {})
+            file['assigned'] = bool(match)
+            for field in ('episode', 'season', 'ep_type'):
+                if field in match:
+                    file[field] = match[field]
+            owners = [other.get('title') or key for key, other in library.items()
+                      if key != request.args.get('anime_id')
+                      and str(file['id']) in other.get('batch_files', {}).get(info_hash, {}).get('files', {})]
+            file['other_series'] = ', '.join(owners)
         if not payload['files']:
             payload['metadata_pending'] = True
             return jsonify(payload), 202
@@ -282,11 +345,8 @@ def _priority(info_hash: str, ids: list[int], value: int):
 
 
 def _episode_slot(file: dict) -> str | None:
-    episode = file.get('episode')
-    if not isinstance(episode, int) or episode <= 0:
-        return None
-    season = file.get('season')
-    return f's{int(season):02d}e{episode:03d}' if season is not None else str(episode)
+    from api.anime_import_review import episode_slot
+    return episode_slot(file)
 
 
 def _persist_selection(anime_id: str, info_hash: str, info: dict, files: list[dict], selected: set[int]):
@@ -300,6 +360,18 @@ def _persist_selection(anime_id: str, info_hash: str, info: dict, files: list[di
     })
     batch['torrent_title'] = info.get('name', '') or batch.get('torrent_title', '')
     episodes = entry.setdefault('episodes', {})
+    targets = {int(file['id']): _episode_slot(file) for file in files if int(file['id']) in selected and file['is_video']}
+    moves = {slot: targets[int(record['file_index'])] for slot, record in episodes.items()
+             if record.get('info_hash') == info_hash and record.get('file_index') is not None
+             and int(record['file_index']) in targets and targets[int(record['file_index'])] != slot}
+    for field in ('watched', 'positions', 'durations'):
+        values = entry.get(field, {})
+        transferred = {new: values[old] for old, new in moves.items() if old in values}
+        for old in moves:
+            values.pop(old, None)
+        values.update(transferred)
+    for old in moves:
+        episodes.pop(old, None)
     # Reconfiguring a partial batch must not leave stale download references for
     # files the user explicitly omitted. Completed/local files remain visible.
     by_id = {int(file['id']): file for file in files}
@@ -331,6 +403,7 @@ def _persist_selection(anime_id: str, info_hash: str, info: dict, files: list[di
             'relative_path': file['relative_path'],
             'added_on': now,
             'from_batch_selection': True,
+            'ep_type': file.get('ep_type', 'episode'),
         }
         if file.get('season') is not None:
             record['season'] = int(file['season'])
@@ -346,11 +419,18 @@ def _persist_selection(anime_id: str, info_hash: str, info: dict, files: list[di
         'from_batch_selection': True,
     }
     anime._lib_write(lib)
+    for slot in set(moves) | set(moves.values()):
+        anime._borrar_thumbs(anime_id, slot)
 
 
 @anime_batch_bp.route('/apply', methods=['POST'])
+@_serialized_batch
 def batch_apply():
     data = request.get_json(silent=True) or {}
+    try:
+        preparation_id = _preparation(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     info_hash = _hash(data.get('hash', ''))
     anime_id = str(data.get('anime_id') or '').strip()
     selected_raw = data.get('selected_file_ids')
@@ -364,12 +444,34 @@ def batch_apply():
         info, raw_files = _raw_files(info_hash)
         if info is None:
             return jsonify({'error': 'torrent not found'}), 404
+        if _foreign_preparation(info, preparation_id):
+            return jsonify(error='Este lote tiene otra preparación abierta; ciérrala antes de continuar'), 409
         files = _normalize_files(info_hash, info, raw_files)
         valid_ids = {int(file['id']) for file in files}
         if not selected <= valid_ids:
             return jsonify({'error': 'selected file id does not belong to this torrent'}), 409
         if not selected:
             return jsonify({'error': 'select at least one file'}), 400
+        seasons = {file['season'] for file in files if file['id'] in selected and file['is_video']}
+        if len(seasons) > 1:
+            return jsonify({'error': 'Selecciona una sola temporada para esta ficha'}), 400
+        from api.anime_import_review import validate_matches
+        try:
+            library = anime._lib_read()
+            entry = library.get(anime_id)
+            if entry is None:
+                return jsonify({'error': 'anime not found'}), 404
+            _match_single_work(files, entry)
+            files = validate_matches(files, selected, data.get('matches', {}))
+            for file in files:
+                if file['id'] not in selected or not file['is_video']:
+                    continue
+                slot = _episode_slot(file)
+                old = entry.get('episodes', {}).get(slot, {})
+                if old and (old.get('info_hash') != info_hash or old.get('file_index') not in selected):
+                    raise ValueError('Ese episodio ya está asociado a otro archivo en la biblioteca')
+        except ValueError as error:
+            return jsonify({'error': str(error)}), 400
         selected_ids = sorted(selected)
         # Complete/local files are preserved for seeding even when the user
         # leaves them unchecked. Priority 0 is only for files that still need
@@ -378,14 +480,36 @@ def batch_apply():
             int(file['id']) for file in files
             if file.get('already_local') or file.get('progress', 0) >= 100
         }
+        other_ids = {int(file_id) for key, other in library.items() if key != anime_id
+                     for file_id in other.get('batch_files', {}).get(info_hash, {}).get('files', {})}
+        protected_ids.update(other_ids)
+        if selected & other_ids:
+            return jsonify({'error': 'Esos archivos ya están asociados a otra ficha'}), 409
         omitted_ids = sorted(valid_ids - selected - protected_ids)
+        _stop(info_hash)
+        stopped_info = _torrent_info(info_hash)
+        if not stopped_info or str(stopped_info.get('state', '')).lower() not in ('stoppeddl', 'stoppedup', 'pauseddl', 'pausedup'):
+            raise RuntimeError('qBittorrent todavía está deteniendo el torrent; vuelve a confirmar')
         _priority(info_hash, selected_ids, 1)
         _priority(info_hash, omitted_ids, 0)
+        _, verified = _raw_files(info_hash)
+        priorities = {int(row['index']): int(row.get('priority', 0)) for row in verified}
+        if (any(priorities.get(index, 0) == 0 for index in selected_ids)
+                or any(priorities.get(index) != 0 for index in omitted_ids)):
+            raise RuntimeError('qBittorrent no confirmó los archivos seleccionados; el torrent sigue detenido')
+        _persist_selection(anime_id, info_hash, info, files, selected)
+        if preparation_id and _preparation_tag(preparation_id) in _tags(info):
+            response = anime._q('post', '/torrents/removeTags', data={
+                'hashes': info_hash, 'tags': _preparation_tag(preparation_id),
+            })
+            if response.status_code not in (200, 204):
+                raise RuntimeError('La selección está guardada, pero no se pudo cerrar su preparación')
         if data.get('resume', True):
             response = anime._q('post', '/torrents/start', data={'hashes': info_hash})
-            if response.status_code == 404:
-                anime._q('post', '/torrents/resume', data={'hashes': info_hash})
-        _persist_selection(anime_id, info_hash, info, files, selected)
+            if response.status_code in (400, 404):
+                response = anime._q('post', '/torrents/resume', data={'hashes': info_hash})
+            if response.status_code not in (200, 204):
+                raise RuntimeError('La selección está guardada, pero no se pudo iniciar el torrent')
         return jsonify({'ok': True, 'hash': info_hash, 'selected_file_ids': selected_ids,
                         'omitted_file_ids': omitted_ids})
     except LookupError as exc:
@@ -393,3 +517,49 @@ def batch_apply():
     except Exception as exc:
         anime.record_error('anime', exc, op='batch_apply', hash=info_hash)
         return jsonify({'error': str(exc) or 'no se pudieron aplicar las prioridades'}), 502
+
+
+@anime_batch_bp.route('/cancel', methods=['POST'])
+@_serialized_batch
+def batch_cancel():
+    data = request.get_json(silent=True) or {}
+    try:
+        preparation_id = _preparation(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    info_hash = _hash(data.get('hash', ''))
+    if not info_hash or not preparation_id:
+        return jsonify(error='hash y preparation_id requeridos'), 400
+    key = (info_hash, preparation_id)
+    result = {'ok': True, 'hash': info_hash, 'preparation_id': preparation_id, 'cleanup_pending': False}
+    try:
+        # A short tombstone makes retries idempotent without retaining every cancelled batch.
+        now = time.monotonic()
+        for old, at in list(_cancelled_preparations.items()):
+            if now - at > 600:
+                _cancelled_preparations.pop(old, None)
+        if key in _cancelled_preparations:
+            return jsonify(result)
+        info = _torrent_info(info_hash)
+        if info is None:
+            return jsonify({**result, 'cleanup_pending': True}), 202
+        # A hash alone is never proof of ownership, including after a late add response.
+        if _preparation_tag(preparation_id) not in _tags(info):
+            return jsonify(result)
+        library = anime._lib_read()
+        if any(any(str(record.get('info_hash') or '').lower() == info_hash for record in entry.get('episodes', {}).values())
+               or any(str(key).lower() == info_hash for key in entry.get('batch_files', {})) for entry in library.values()):
+            return jsonify(error='El lote ya está asociado a la biblioteca; revísalo en PC'), 409
+        _stop(info_hash)
+        response = anime._q('get', '/torrents/files', params={'hash': info_hash})
+        if response.status_code != 200:
+            raise RuntimeError('No se pudieron desmarcar los archivos del lote')
+        _priority(info_hash, sorted(int(row['index']) for row in response.json() or []), 0)
+        response = anime._q('post', '/torrents/delete', data={'hashes': info_hash, 'deleteFiles': 'false'})
+        if response.status_code not in (200, 204):
+            raise RuntimeError('No se pudo retirar el lote detenido de esta preparación')
+        _cancelled_preparations[key] = now
+        return jsonify(result)
+    except Exception as exc:
+        anime.record_error('anime', exc, op='batch_cancel', hash=info_hash)
+        return jsonify(error=str(exc) or 'No se pudo limpiar la preparación detenida'), 502

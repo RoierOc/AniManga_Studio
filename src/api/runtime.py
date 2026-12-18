@@ -33,6 +33,8 @@ def push_sse_event(event_type: str, **payload) -> None:
 
 def get_sse_events_since(seq: int) -> list:
     with _sse_lock:
+        if seq >= _sse_seq:
+            return []
         return [e for e in _sse_deque if e["seq"] > seq]
 
 
@@ -211,7 +213,7 @@ import time as _time
 
 
 def write_json_atomic(path, obj, *, ensure_ascii=False, indent=None,
-                      durable=True, keep_backup=False) -> None:
+                      durable=True, keep_backup=False, sync_dir=False) -> None:
     """Escribe un JSON de forma que nunca quede a medias.
 
     durable=False evita el fsync (~9 ms sobre ext4) para ficheros PRESCINDIBLES —
@@ -233,11 +235,22 @@ def write_json_atomic(path, obj, *, ensure_ascii=False, indent=None,
                 f.flush()
                 os.fsync(f.fileno())      # sin esto, `replace` puede publicar un fichero vacío
         if keep_backup and p.exists():
+            backup_tmp = tmp.with_name(tmp.name + '.bak')
             try:
-                os.replace(p, p.with_name(p.name + ".bak"))
+                import shutil
+                shutil.copyfile(p, backup_tmp)
+                os.replace(backup_tmp, p.with_name(p.name + ".bak"))
             except OSError:
                 pass                       # el respaldo es un extra, nunca bloquea la escritura
+            finally:
+                backup_tmp.unlink(missing_ok=True)
         os.replace(tmp, p)
+        if sync_dir:
+            directory = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         try:
             os.unlink(tmp)                 # no dejar basura si falla a medio camino

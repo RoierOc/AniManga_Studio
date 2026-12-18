@@ -6,18 +6,18 @@
  * app no divergen. Aquí solo queda lo que es específicamente de anime: emisión (NUEVO / cuenta
  * atrás), episodios descargados y géneros.
  *
- * La API pública NO cambia: mismas props (`anime`) y mismos eventos (`open`, `play`).
+ * El hover informa; abrir la ficha y seleccionar siguen siendo acciones de la tarjeta.
  */
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
-import { ANIME_STATUS, animeFormatLabel, fmtCountdown, animeWatchProgress } from '@/lib/anime'
+import { ANIME_STATUS, animeFormatLabel, fmtCountdown, animeWatchProgress, nextUnwatchedEp } from '@/lib/anime'
 import MediaCard from '@/components/media/MediaCard.vue'
 
 const props = defineProps({
   anime: { type: Object, required: true },
   selectable: { type: Boolean, default: false },
 })
-const emit = defineEmits(['open', 'play', 'select'])
+const emit = defineEmits(['open', 'select'])
 
 const store = useAnimeStore()
 
@@ -25,7 +25,11 @@ const total = computed(() => props.anime.total_episodes || 0)
 const done = computed(() => props.anime.downloaded_count || 0)
 const watchProgress = computed(() => animeWatchProgress(props.anime))
 const status = computed(() => ANIME_STATUS[props.anime.status] || null)
-const genres = computed(() => (props.anime.genres || []).slice(0, 3))
+const tags = computed(() => {
+  const next = done.value ? nextUnwatchedEp(props.anime) : null
+  const genres = props.anime.genres || []
+  return next ? [`Siguiente · Ep. ${next.num}`, ...genres.slice(0, 2)] : genres.slice(0, 3)
+})
 
 // Airing awareness — usa el mismo snapshot que el hero (store.airing keyed por al_id).
 const airInfo = computed(() => store.airing[props.anime.al_id] || null)
@@ -75,6 +79,7 @@ const dots = computed(() =>
 
 <template>
   <MediaCard
+    :hover-actions="false"
     :cover="anime.cover"
     :title="anime.title"
     :kind-label="animeFormatLabel(anime.format)"
@@ -83,10 +88,9 @@ const dots = computed(() =>
     :count="{ done, total }"
     :watch-progress="watchProgress"
     :dots="dots"
-    :tags="genres"
+    :tags="tags"
     :selectable="selectable"
     @open="emit('open', anime)"
-    @play="emit('play', anime)"
     @select="emit('select', $event)"
   />
 </template>

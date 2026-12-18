@@ -29,13 +29,15 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
-from api.runtime import (MANGA_DIR, UPSCALED_DIR, manga_dir, upscaled_dir, normalize_chapter,
+from api.runtime import (MANGA_DIR, normalize_chapter,
                          write_json_atomic)
-from api.roots import series_dir, series_up_dir  # resuelve el DISCO de la obra
+from api.roots import series_dir as series_dir, series_up_dir  # resuelve el DISCO de la obra
 from api.cbz import _list_entries, _extract, _ARCHIVE_EXTS, _MIME
-from api.library_events import mark_changed
+from api.library_events import mark_changed as mark_changed
 
 import_bp = Blueprint('import_cbz', __name__)
+from api.import_impact import impact_route
+import_bp.add_url_rule('/impact', view_func=impact_route, methods=['POST'])
 
 _STAGING = Path(MANGA_DIR).parent / '.import_staging'
 _STAGING_TTL = 3600   # s: limpia archivos en staging más viejos que esto
@@ -330,8 +332,6 @@ def anchor():
         return jsonify({'error': 'title y startChapter requeridos'}), 400
 
     try:
-        import cv2
-        import numpy as np
         from concurrent.futures import ThreadPoolExecutor
         from api import transplant as T
         from api.anilist import title_variants
@@ -418,70 +418,15 @@ def commit():
     """Escribe el split CONFIRMADO a MANGA_DIR/<title>/ch####_###.ext. Body:
     {token, title, cover:idx|null, chapters:[{chapter,start,count}]}."""
     body = request.get_json(silent=True) or {}
-    arc = _staged_arc(body.get('token', ''))
-    if arc is None:
-        return jsonify({'error': 'staging expirado; vuelve a subir el archivo'}), 404
-    title = (body.get('title') or '').strip()
-    if not title or '..' in title or '/' in title or '\\' in title:
-        return jsonify({'error': 'título inválido'}), 400
-    chapters = body.get('chapters') or []
-    if not chapters:
-        return jsonify({'error': 'no hay capítulos que escribir'}), 400
-
-    entries = _list_entries(arc)
-    n = len(entries)
-    folder = series_dir(title)
-    folder.mkdir(parents=True, exist_ok=True)
-
-    cover_idx = body.get('cover')
-    if isinstance(cover_idx, int) and 0 <= cover_idx < n:
-        if not any((folder / f'cover{e}').exists() for e in ('.jpg', '.png', '.webp')):
-            try:
-                ce = entries[cover_idx]
-                (folder / f'cover{Path(ce).suffix.lower() or ".jpg"}').write_bytes(_extract(arc, ce))
-            except Exception:
-                pass
-
-    written = []
-    for seg in chapters:
-        try:
-            start = int(seg['start']); count = int(seg['count'])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if count <= 0 or start < 0 or start >= n:
-            continue
-        ch_norm = normalize_chapter(str(seg.get('chapter', '')))
-        prefix = _chapter_file_prefix(ch_norm)
-        page = 0
-        for idx in range(start, min(start + count, n)):
-            try:
-                ce = entries[idx]
-                data = _extract(arc, ce)
-            except Exception:
-                continue
-            page += 1
-            (folder / f'{prefix}_{page:03d}{Path(ce).suffix.lower() or ".jpg"}').write_bytes(data)
-        if page:
-            written.append(ch_norm)
-
-    if not written:
-        return jsonify({'error': 'no se escribió ninguna página'}), 400
-
-    meta = _read_meta(folder)
-    meta['imported'] = True
-    meta['title'] = title
-    _write_meta(folder, meta)
-    mark_changed()
-
-    # limpiar staging
+    from api.import_write import commit_files
+    import sys
     try:
-        for f in arc.parent.iterdir():
-            f.unlink(missing_ok=True)
-        arc.parent.rmdir()
-    except Exception:
-        pass
-
-    return jsonify({'status': 'ok', 'title': title, 'chapters': written, 'chapter_count': len(written)})
+        result, code = commit_files(body.get('files', [body]), sys.modules[__name__])
+        return jsonify(result), code
+    except Exception as error:
+        from api.observability import record_error
+        record_error('import', error, op='commit')
+        return jsonify(error='No se pudo completar la importación; los archivos preparados siguen disponibles para reintentar'), 503
 
 
 @import_bp.route('/list')

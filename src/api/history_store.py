@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import time
+from threading import RLock
 from pathlib import Path
 
 from api.observability import record_error, swallow
@@ -40,9 +41,11 @@ LIVE_KEEP = 800
 KINDS = {
     'watch': ('watch_history.json', 'watched_at'),
     'reading': ('reading_history.json', 'read_at'),
+    'novel': ('novel_history.json', 'read_at'),
 }
 
 _MONTH_RE = re.compile(r'^\d{4}-\d{2}\.json$')
+_write_lock = RLock()
 
 
 def _paths(kind: str) -> tuple[Path, Path, str]:
@@ -94,8 +97,13 @@ def _roll(kind: str, history: list) -> list:
     return history[:LIVE_KEEP]
 
 
-def append(kind: str, entry: dict, *, dedup_keys: tuple = (),
-           dedup_window: int = 6 * 3600, dedup_scan: int = 20) -> None:
+def append(kind: str, entry: dict, **kwargs) -> None:
+    with _write_lock:
+        _append(kind, entry, **kwargs)
+
+
+def _append(kind: str, entry: dict, *, dedup_keys: tuple = (),
+           dedup_window: int = 6 * 3600, dedup_scan: int = 20, strict: bool = False) -> None:
     """Inserta arriba, colapsando un re-registro de lo mismo.
 
     `dedup_keys` son los campos que identifican «lo mismo» (p. ej. anime_id + episode).
@@ -112,7 +120,7 @@ def append(kind: str, entry: dict, *, dedup_keys: tuple = (),
       cada capítulo», así que un capítulo no puede salir dos veces por muy lejos que quede.
     """
     live, _, ts_field = _paths(kind)
-    history = read_live(kind)
+    history = _read_history(live) if strict else read_live(kind)
     now = int(time.time())
     entry = {**entry, ts_field: entry.get(ts_field) or now}
 
@@ -133,20 +141,33 @@ def append(kind: str, entry: dict, *, dedup_keys: tuple = (),
 
     history.insert(0, entry)
     history = _roll(kind, history)
-    with swallow('history', 'write', path=str(live)):
+    if strict:
         write_json_atomic(live, history, indent=2, keep_backup=True)
+    else:
+        with swallow('history', 'write', path=str(live)):
+            write_json_atomic(live, history, indent=2, keep_backup=True)
 
 
-def read_all(kind: str, *, since: int = 0) -> list:
+def _read_history(path: Path) -> list:
+    if not path.exists():
+        return []
+    entries = read_json_safe(path, default=None, component='history')
+    if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+        raise ValueError('No se pudo leer el historial')
+    return entries
+
+
+def read_all(kind: str, *, since: int = 0, until: int = 0, strict: bool = False) -> list:
     """Historial COMPLETO (vivo + archivo), de más reciente a más antiguo.
 
     `since` (epoch) permite no abrir los meses que quedan fuera del periodo pedido, que es lo
     que hace barata la retrospectiva: para «este mes» se lee un fichero, no doce.
     """
-    _, arch_dir, ts_field = _paths(kind)
-    out = list(read_live(kind))
+    live, arch_dir, ts_field = _paths(kind)
+    out = _read_history(live) if strict else list(read_live(kind))
     if arch_dir.is_dir():
         cutoff_month = time.strftime('%Y-%m', time.localtime(since)) if since else ''
+        last_month = time.strftime('%Y-%m', time.localtime(until - 1)) if until else ''
         for f in sorted(arch_dir.iterdir(), reverse=True):
             if not _MONTH_RE.match(f.name):
                 continue
@@ -154,14 +175,43 @@ def read_all(kind: str, *, since: int = 0) -> list:
             month = f.stem
             if cutoff_month and month != '0000-00' and month < cutoff_month:
                 continue
-            out.extend(read_json_safe(f, default=[], component='history') or [])
+            if last_month and month > last_month:
+                continue
+            out.extend(_read_history(f) if strict else (read_json_safe(f, default=[], component='history') or []))
     if since:
         out = [e for e in out if int(e.get(ts_field) or 0) >= since]
+    if until:
+        out = [e for e in out if int(e.get(ts_field) or 0) < until]
     out.sort(key=lambda e: int(e.get(ts_field) or 0), reverse=True)
     return out
 
 
+def remove_watch_entry(anime_id: str, episode, watched_at: int) -> None:
+    """Elimina sólo ese registro, también si ya rotó al archivo mensual."""
+    with _write_lock:
+        live, archive, _ = _paths('watch')
+        month = time.strftime('%Y-%m', time.localtime(watched_at))
+        for path in (live, archive / f'{month}.json'):
+            if not path.exists():
+                continue
+            entries = read_json_safe(path, default=None, component='history')
+            if not isinstance(entries, list):
+                raise ValueError('No se pudo leer el historial')
+            kept = [h for h in entries if not (
+                str(h.get('anime_id')) == anime_id
+                and str(h.get('episode')) == str(episode)
+                and h.get('watched_at') == watched_at
+            )]
+            if len(kept) != len(entries):
+                write_json_atomic(path, kept, indent=2, keep_backup=True)
+
+
 def clear(kind: str) -> None:
+    with _write_lock:
+        _clear(kind)
+
+
+def _clear(kind: str) -> None:
     """Vacía el vivo y el archivo entero. Sólo lo llama el botón explícito de la UI."""
     live, arch_dir, _ = _paths(kind)
     write_json_atomic(live, [], indent=2)

@@ -135,3 +135,14 @@ describe('clear / all', () => {
     expect([...s.selected.value]).toEqual(['4'])
   })
 })
+
+it('activa con teclado sin dejar el pincel activo ni alternar dos veces con ratón', () => {
+  const s = build()
+  s.activate('2', { detail: 0 })
+  s.over('3')
+  expect([...s.selected.value]).toEqual(['2'])
+  s.down('2', {})
+  s.endPaint()
+  s.activate('2', { detail: 1 })
+  expect(s.count.value).toBe(0)
+})

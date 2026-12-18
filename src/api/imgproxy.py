@@ -6,6 +6,7 @@ slow on cold loads and a steady RAM cost. This re-serves them from a local
 file under ~/.cache/manga-upscaler/imgproxy/ after the first fetch, with a
 long max-age so the browser's *disk* cache (not RAM) takes over after that.
 """
+from concurrent.futures import Future
 import hashlib
 import mimetypes
 import os
@@ -101,6 +102,7 @@ def _ext_for(content_type, url):
 # fallo vuelve a mirar el disco, así que un fichero que aparece después (lo escribe `warm()` desde
 # otro hilo) se ve enseguida.
 _EXTS = ('.jpg', '.png', '.webp', '.jpeg', '.gif', '.avif')
+_INFLIGHT = {}
 _INDEX = {}
 _INDEX_LOCK = threading.Lock()
 
@@ -146,6 +148,27 @@ def _fetch_and_cache(url):
     if hit is not None:
         return hit
 
+    with _INDEX_LOCK:
+        future = _INFLIGHT.get(key)
+        owner = future is None
+        if owner:
+            future = _INFLIGHT[key] = Future()
+    if not owner:
+        return future.result()
+    try:
+        # Otro escritor pudo publicar entre el primer lookup y tomar el turno.
+        result = _lookup(key) or _download_original(url, key)
+        future.set_result(result)
+        return result
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _INDEX_LOCK:
+            del _INFLIGHT[key]
+
+
+def _download_original(url, key):
     try:
         r = requests.get(url, timeout=_TIMEOUT, stream=True)
         # Subir la ruta de AniList a `/cover/large/` supone que ese tamaño EXISTE, y en las fichas
@@ -161,8 +184,7 @@ def _fetch_and_cache(url):
         return None
 
     dest = _CACHE_DIR / f'{key}{_ext_for(r.headers.get("Content-Type"), url)}'
-    # Unique tmp per writer: the blur-up thumb and the full cover are requested
-    # in parallel for the same uncached URL, and both land here concurrently.
+    # Distintos procesos pueden compartir la misma caché en disco.
     tmp = dest.with_suffix(dest.suffix + f'.{os.getpid()}-{threading.get_ident()}.part')
     with open(tmp, 'wb') as f:
         for chunk in r.iter_content(65536):
@@ -318,3 +340,18 @@ def proxy():
         # original indescifrable, o ya más pequeño que lo pedido → se sirve tal cual
 
     return send_file(str(dest), max_age=_MAX_AGE, conditional=True)
+
+
+@imgproxy_bp.get('/focus')
+def cached_focus():
+    from hero_quality import focus
+    url = request.args.get('u', '')
+    if urlparse(url).netloc.lower() not in _ALLOWED_HOSTS:
+        return '', 404
+    path = _lookup(hashlib.sha256(url.encode()).hexdigest())
+    if not path:
+        return '', 404
+    try:
+        return focus(path, path.stat().st_mtime_ns)
+    except (OSError, ValueError):
+        return '', 422

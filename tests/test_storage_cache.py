@@ -1,4 +1,13 @@
+import pytest
 from api import storage_cache as cache
+
+
+@pytest.fixture(autouse=True)
+def isolated_export_state(monkeypatch):
+    from api import export
+    monkeypatch.setattr(export, '_export_tasks', {})
+    monkeypatch.setattr(export, '_sync_export_active', 0)
+
 
 
 def test_summary_separa_temporales_protegidos_de_huerfanos(monkeypatch, tmp_path):
@@ -26,7 +35,7 @@ def test_purge_export_no_toca_un_temporal_de_una_tarea(monkeypatch, tmp_path):
     keep.write_bytes(b"keep")
     orphan.write_bytes(b"drop")
     monkeypatch.setattr(cache, "_category_roots", lambda: {"image_cache": tmp_path / "images", "export_temp": root})
-    monkeypatch.setattr(cache, "_protected_export_paths", lambda _: {keep.resolve()})
+    monkeypatch.setattr(cache, "_protected_export_paths", lambda _, *args: {keep.resolve()})
 
     result = cache.purge("export_temp")
 
@@ -43,3 +52,36 @@ def test_purge_rechaza_categorias_de_contenido(monkeypatch, tmp_path):
         assert str(exc) == "target inválido"
     else:
         raise AssertionError("la limpieza de originales no debe estar disponible")
+
+
+def test_partial_failure_reports_only_verified_deletion(monkeypatch,tmp_path):
+    root=tmp_path/'images';root.mkdir();(root/'ok').write_bytes(b'ok');blocked=root/'blocked';blocked.write_bytes(b'keep')
+    monkeypatch.setattr(cache,'_category_roots',lambda:{'image_cache':root})
+    unlink=type(blocked).unlink
+    def fail(path,*args,**kwargs):
+        if path.name=='blocked':raise PermissionError('in use')
+        return unlink(path,*args,**kwargs)
+    monkeypatch.setattr(type(blocked),'unlink',fail)
+    result=cache.purge('image_cache')
+    assert result['ok'] is False and result['freed']==2 and result['errors']==['blocked']
+    assert blocked.read_bytes()==b'keep'
+
+
+def test_nested_export_in_a_protected_folder_survives_cleanup(monkeypatch,tmp_path):
+    root=tmp_path/'exports';root.mkdir();nested=root/'job';nested.mkdir();archive=nested/'ready.cbz';archive.write_bytes(b'keep')
+    (root/'orphan.cbz').write_bytes(b'drop')
+    monkeypatch.setattr(cache,'_category_roots',lambda:{'export_temp':root})
+    monkeypatch.setattr(cache,'_protected_export_paths',lambda _, *args: {archive.resolve()})
+    assert cache.purge('export_temp')['freed']==4
+    assert archive.read_bytes()==b'keep'
+
+
+def test_cleanup_does_not_remove_an_archive_before_its_path_is_registered(monkeypatch,tmp_path):
+    from api import export
+    root=tmp_path/'exports';root.mkdir();archive=root/'building.cbz';archive.write_bytes(b'keep')
+    monkeypatch.setattr(cache,'_category_roots',lambda:{'export_temp':root})
+    monkeypatch.setattr(export,'_export_tasks',{'job':{'status':'running','tmp_path':None}})
+    assert cache.purge('export_temp')['freed']==0 and archive.exists()
+    monkeypatch.setattr(export,'_export_tasks',{})
+    monkeypatch.setattr(export,'_sync_export_active',1)
+    assert cache.purge('export_temp')['freed']==0 and archive.exists()

@@ -55,3 +55,25 @@ def test_el_modo_comparar_sigue_dando_el_original(biblioteca):
     p = _find_page('Obra/ch0032_002.webp', prefer_upscaled=False)
 
     assert p.read_bytes() == b'original'
+
+
+def test_busqueda_agotada_visita_cada_candidato_una_vez(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from api import runtime
+
+    disks = [{'manga': tmp_path / disk / 'orig', 'upscaled': tmp_path / disk / 'up'}
+             for disk in ('D', 'E')]
+    roots = Mock(return_value=disks)
+    resolve = Mock(wraps=runtime.safe_child)
+    monkeypatch.setattr(R, 'roots', roots)
+    monkeypatch.setattr(runtime, 'safe_child', resolve)
+    assert _find_page('Obra/001.jpg', prefer_upscaled=True) is None
+    assert roots.call_count == 1
+    candidates = [call.args for call in resolve.call_args_list]
+    assert len(candidates) == len(set(candidates)) == 16
+
+    # La página recién escalada en otro disco debe ganar en la siguiente petición.
+    page = disks[1]['upscaled'] / 'Obra/001.jpg'
+    page.parent.mkdir(parents=True)
+    page.touch()
+    assert _find_page('Obra/001.webp', prefer_upscaled=True) == page

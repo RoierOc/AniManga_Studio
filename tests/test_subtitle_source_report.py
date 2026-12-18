@@ -155,3 +155,14 @@ def test_un_episodio_bien_traducido_NO_dispara_el_aviso():
     orig = ['Hmm.'] * 100 + [f'This is dialogue line number {i} of the episode.' for i in range(100)]
     trad = ['Hmm.'] * 100 + [f'Esta es la línea de diálogo número {i} del episodio.' for i in range(100)]
     assert S.untranslated_dialogue(orig, trad) == 0
+
+
+def test_untranslated_counter_measures_visible_words_not_ass_or_html_markup():
+    sources = [
+        r'{\pos(200, 300)\c&HFFFFFF&\t(0, 500, \alpha&HFF&)}Akari Tanaka',
+        '<font face="Noto Sans" size="24">Akari Tanaka</font>',
+        'Hello.{This invisible editorial comment contains many English words}',
+    ]
+    assert S.untranslated_dialogue(sources, sources) == 0
+    dialogue = [r'{\pos(200, 300)}This sentence was not translated.', r'These\Nare\Nfour\Nwords']
+    assert S.untranslated_dialogue(dialogue, dialogue) == 2

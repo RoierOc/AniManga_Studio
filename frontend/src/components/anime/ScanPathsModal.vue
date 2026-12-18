@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
+import { useAnimeImportReviewStore } from '@/stores/animeImportReview'
 import Icon from '@/components/ui/Icon.vue'
+import ErrorState from '@/components/ui/ErrorState.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import { useModal } from '@/lib/useModal'
 // Las portadas de AniList van por el proxy como en el RESTO de la app: pedidas en crudo, unas
@@ -25,16 +27,17 @@ const vVisible = {
 }
 
 // Escape cierra, el foco no se escapa por detrás y el fondo no scrollea.
+function closeScan() { store.closeBrowser(); store.scan.show = false }
 const modalEl = ref(null)
-useModal(() => store.scan.show, () => store.scan.show = false, modalEl)
+useModal(() => store.scan.show && !useAnimeImportReviewStore().current, closeScan, modalEl)
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="modal">
-      <div v-if="store.scan.show" class="ov" @click.self="store.scan.show = false">
+      <div v-if="store.scan.show" class="ov" @click.self="closeScan()">
         <div class="modal" ref="modalEl">
-          <button class="modal__x" @click="store.scan.show = false"><Icon name="close" :size="18" /></button>
+          <button class="modal__x" @click="closeScan()"><Icon name="close" :size="18" /></button>
           <header class="modal__head"><h2>Carpetas de anime local</h2><p>Escanea carpetas y enlázalas con AniList para añadirlas a tu biblioteca.</p></header>
 
           <div class="modal__body">
@@ -59,8 +62,8 @@ useModal(() => store.scan.show, () => store.scan.show = false, modalEl)
               <div class="browser__bar">
                 <button v-if="store.scan.browseParent" class="btn-sm" @click="store.browse(store.scan.browseParent)">↑ Subir</button>
                 <span class="browser__path">{{ store.scan.browseWin || store.scan.browsePath || '/' }}</span>
-                <button class="btn-sm btn-sm--accent" v-if="store.scan.browsePath" @click="store.addScanPath(store.scan.browsePath)">Usar esta</button>
-                <button class="btn-sm" @click="store.scan.browseOpen = false">Cerrar</button>
+                <button class="btn-sm btn-sm--accent" v-if="store.scan.browsePath" :disabled="store.scan.adding" @click="store.addScanPath(store.scan.browsePath)">Usar esta</button>
+                <button class="btn-sm" @click="store.closeBrowser()">Cerrar</button>
               </div>
               <div class="browser__list">
                 <button v-for="it in store.scan.browseItems" :key="it.path" class="browser__item" @click="store.browse(it.path)">
@@ -71,6 +74,7 @@ useModal(() => store.scan.show, () => store.scan.show = false, modalEl)
 
             <!-- detected folders -->
             <div v-if="store.scan.loading" class="center"><Spinner /></div>
+            <ErrorState v-else-if="store.scan.error" title="No se pudieron consultar las carpetas" :detail="store.scan.error" @retry="store.loadScanFolders()" />
             <template v-else>
             <div v-if="store.scan.folders.length" class="tally">
               <span><b>{{ store.scan.folders.length }}</b> carpetas · <b>{{ enlazadas }}</b> enlazadas</span>

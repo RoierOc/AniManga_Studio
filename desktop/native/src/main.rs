@@ -13,7 +13,6 @@ use std::io::{Read, Write};
 use std::mem::size_of;
 use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
-use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -84,11 +83,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-mod player;
 mod paths;
+mod player;
+mod rtx;
+mod study;
+mod study_state;
 use player::{Player, TIMER_RENDER};
 
 const BASE_HOST: &str = "127.0.0.1:5101";
+const TIMER_PREWARM: usize = 87;
 const APP_URL: &str = "http://127.0.0.1:5101/";
 const WM_TASK_NOTIFICATION: u32 = 0x8000 + 17;
 const TASK_NOTIFICATION_ICON_ID: u32 = 0xA11;
@@ -114,7 +117,6 @@ thread_local! {
        se registra una vez y se sigue sin ella; nunca es un error que deba parar nada. */
     static TASKBAR: RefCell<Option<ITaskbarList3>> = const { RefCell::new(None) };
     static TASK_NOTIFICATION_ICON: Cell<bool> = const { Cell::new(false) };
-    static OWNED: RefCell<bool> = const { RefCell::new(false) };
     // Contador de frames para throttlear el reporte de tiempo a JS.
     static FRAME: RefCell<u32> = const { RefCell::new(0) };
     // Estado guardado al entrar en fullscreen borderless (estilo + placement).
@@ -236,7 +238,6 @@ fn ensure_backend() -> bool {
     if backend_alive() {
         return true; // ya corría (dev): NO lo apagaremos al salir
     }
-    OWNED.with(|o| *o.borrow_mut() = true);
 
     let (distro, linux_path) = read_config();
     // FG (foreground) es CLAVE: sin MANGA_SERVER_FG, start_server.sh se auto-detacha
@@ -435,7 +436,7 @@ fn shutdown_everything() -> ! {
     }
     // 2) Backend WSL (no bloquea): POST /shutdown + `stop.sh` desacoplado que rompe con el Job y
     //    sobrevive a nuestra muerte. Solo si esta shell levantó el backend.
-    if OWNED.with(|o| *o.borrow()) {
+    if BACKEND_WSL_PID.load(Ordering::SeqCst) != 0 {
         backend_shutdown();
     }
     dbg_log("[shutdown] backend signaled");
@@ -531,14 +532,8 @@ fn main() -> windows::core::Result<()> {
         setup_kill_on_close_job();
     }
 
-    // 1) Backend arriba antes de cargar la UI.
-    if !ensure_backend() {
-        message_box(
-            w!("El backend no respondió en 150 s.\nRevisa el log en \\\\wsl.localhost\\archlinux\\tmp\\manga_server.log"),
-            w!("AniManga Studio"),
-        );
-        return Ok(());
-    }
+    let started = Instant::now();
+    let mut backend = Some(std::thread::spawn(ensure_backend));
 
     unsafe {
         // Per-Monitor DPI Aware V2: sin esto, en un monitor con escalado (p.ej. el
@@ -555,6 +550,7 @@ fn main() -> windows::core::Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: app_icon(),
             lpszClassName: class,
             ..Default::default()
         };
@@ -653,9 +649,12 @@ fn main() -> windows::core::Result<()> {
             let _ = settings.SetIsWebMessageEnabled(true);
         }
         register_ipc(&webview)?;
-        let mut url = APP_URL.encode_utf16().collect::<Vec<u16>>();
-        url.push(0);
-        webview.Navigate(PCWSTR(url.as_ptr()))?;
+        dbg_log(&format!("[startup] WebView2 {}ms", started.elapsed().as_millis()));
+        if !backend.as_ref().unwrap().is_finished() {
+            let splash = include_str!("startup.html").replace("<!--ao-->", include_str!("ao.svg"));
+            let html: Vec<_> = splash.encode_utf16().chain([0]).collect();
+            webview.NavigateToString(PCWSTR(html.as_ptr()))?;
+        }
         dcomp.Commit()?;
 
         APP.with(|a| {
@@ -675,15 +674,25 @@ fn main() -> windows::core::Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, 1, 250, None); // recomponer por si el 1er paint llega tarde
 
-        // Pre-calentar el motor de vídeo (mpv+GL+interop ~0.5 s) para que el primer
-        // play sea instantáneo. En reposo no renderiza (Player::active=false).
-        with_player(|_| {});
-
         // Los tirones NO están en el render (medido: draw=42ms, present=0ms incluso durante
         // el tirón), así que el hilo se va en OTRO mensaje. Delatamos al culpable: cuánto se
         // tarda en sacar cada mensaje de la cola (espera) y en despacharlo (trabajo).
         let mut msg = MSG::default();
         loop {
+            // El temporizador de composición también despierta la cola durante el arranque.
+            if backend.as_ref().is_some_and(|task| task.is_finished()) {
+                if !backend.take().unwrap().join().unwrap_or(false) {
+                    message_box(
+                        w!("El backend no respondió en 150 s.\nRevisa el log en \\\\wsl.localhost\\archlinux\\tmp\\manga_server.log"),
+                        w!("AniManga Studio"),
+                    );
+                    break;
+                }
+                let url: Vec<_> = APP_URL.encode_utf16().chain([0]).collect();
+                webview.Navigate(PCWSTR(url.as_ptr()))?;
+                SetTimer(hwnd, TIMER_PREWARM, 1200, None);
+                dbg_log(&format!("[startup] navegación {}ms", started.elapsed().as_millis()));
+            }
             let t0 = Instant::now();
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 break;
@@ -713,6 +722,7 @@ fn create_environment() -> windows::core::Result<ICoreWebView2Environment> {
     let sink = out.clone();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
+            use std::os::windows::ffi::OsStrExt;
             let userdata: Vec<u16> = paths::webview_data_dir()
                 .as_os_str().encode_wide().chain(Some(0)).collect();
             webview2_com::Microsoft::Web::WebView2::Win32::CreateCoreWebView2EnvironmentWithOptions(
@@ -927,6 +937,13 @@ fn copy_wide<const N: usize>(target: &mut [u16; N], value: &str) {
     }
 }
 
+unsafe fn app_icon() -> HICON {
+    // winresource::set_icon registra el grupo de iconos con ID 1.
+    GetModuleHandleW(None).and_then(|module| {
+        LoadIconW(HINSTANCE(module.0), PCWSTR(1usize as *const u16))
+    }).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default()
+}
+
 fn show_task_notification(hwnd: HWND, status: &str, kind: &str) {
     if status != "done" && status != "error" {
         return;
@@ -944,7 +961,7 @@ fn show_task_notification(hwnd: HWND, status: &str, kind: &str) {
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = TASK_NOTIFICATION_ICON_ID;
-        data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        data.hIcon = app_icon();
 
         if !TASK_NOTIFICATION_ICON.with(Cell::get) {
             data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -983,6 +1000,65 @@ fn handle_ipc(webview: &ICoreWebView2, msg: &str) {
     match cmd.as_str() {
         // Diagnóstico: comprueba el canal de ida y vuelta desde devtools.
         "ping" => post_to_js(webview, r#"{"event":"pong"}"#),
+        "study" => {
+            let Some(session) = json_str(msg, "session") else { return };
+            let action = json_str(msg, "action").unwrap_or_default();
+            match action.as_str() {
+                "start" => {
+                    let mut started = false;
+                    with_existing_player(|p| started = p.start_study(session.clone()));
+                    if !started {
+                        post_to_js(webview, &format!("{{\"event\":\"study_error\",\"session\":{},\"error\":\"No se pudo iniciar el modo estudio\"}}", study_state::json_string(&session)));
+                    }
+                }
+                "stop" => with_existing_player(|p| p.stop_study_session(&session)),
+                "cancel_phrase" => with_existing_player(|p| p.study_command(&session, study::Command::Cancel)),
+                "add_track" => {
+                    if let Some(path) = json_str(msg, "path").filter(|p| !p.is_empty() && p.len() <= 32768 && !p.contains('\0')) {
+                        with_existing_player(|p| p.study_command(&session, study::Command::AddTrack(path)));
+                    }
+                }
+                "play_phrase" => {
+                    let start = json_num(msg, "start").unwrap_or(f64::NAN);
+                    let end = json_num(msg, "end").unwrap_or(f64::NAN);
+                    let pause_at_end = json_bool(msg, "pause_at_end").unwrap_or(true);
+                    with_existing_player(|p| p.study_command(&session, study::Command::Play { start, end, pause_at_end }));
+                }
+                "configure" => {
+                    let mut props = Vec::new();
+                    let mut invalid = false;
+                    for (field, property, low, high) in [
+                        ("primary_sid", "sid", 0.0, 65535.0),
+                        ("secondary_sid", "secondary-sid", 0.0, 65535.0),
+                        ("primary_delay", "sub-delay", -300.0, 300.0),
+                        ("secondary_delay", "secondary-sub-delay", -300.0, 300.0),
+                        ("primary_scale", "sub-scale", 0.1, 5.0),
+                        ("secondary_scale", "secondary-sub-scale", 0.1, 5.0),
+                        ("primary_pos", "sub-pos", 0.0, 150.0),
+                        ("secondary_pos", "secondary-sub-pos", 0.0, 150.0),
+                    ] {
+                        if let Some(value) = json_num(msg, field) {
+                            if !value.is_finite() || value < low || value > high || (field.ends_with("_sid") && value.fract() != 0.0) {
+                                invalid = true; break;
+                            }
+                            props.push((property, if field.ends_with("_sid") && value == 0.0 { "no".into() } else { value.to_string() }));
+                        }
+                    }
+                    if let Some(visible) = json_bool(msg, "support_visible") {
+                        props.push(("secondary-sub-visibility", if visible { "yes".into() } else { "no".into() }));
+                    }
+                    if let Some(visible) = json_bool(msg, "primary_visible") {
+                        props.push(("sub-visibility", if visible { "yes".into() } else { "no".into() }));
+                    }
+                    if invalid {
+                        post_to_js(webview, &format!("{{\"event\":\"study_error\",\"session\":{},\"error\":\"Configuración de estudio inválida\"}}", study_state::json_string(&session)));
+                    } else {
+                        with_existing_player(|p| p.study_command(&session, study::Command::Configure(props)));
+                    }
+                }
+                _ => {}
+            }
+        }
         "fullscreen" => {
             let on = json_bool(msg, "on").unwrap_or(true);
             // Extraer el hwnd y SOLTAR el borrow ANTES de set_fullscreen: SetWindowPos
@@ -1021,6 +1097,31 @@ fn handle_ipc(webview: &ICoreWebView2, msg: &str) {
             }
         }
         "stop" => with_existing_player(|p| p.stop()),
+        "confirm_idle" => {
+            if let Some(token) = json_str(msg, "token") {
+                // Opaque backend token only; never interpolate arbitrary input into JSON.
+                if token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    let mut idle = true; // no player exists: no file can be held by it
+                    with_existing_player(|p| idle = p.is_idle());
+                    if idle {
+                        post_to_js(webview, &format!(r#"{{"event":"file_idle","token":"{token}"}}"#));
+                    }
+                }
+            }
+        }
+        "subreplace" => {
+            if let (Some(path), Some(video), Some(request)) = (json_str(msg, "path"), json_str(msg, "video"), json_str(msg, "request")) {
+                let path = path.replace("\\\\", "\\");
+                let video = video.replace("\\\\", "\\");
+                with_existing_player(|p| {
+                    let result = match p.replace_subtitle(&video, &path) {
+                        Ok(data) => format!(r#""data":{data}"#),
+                        Err(error) => format!(r#""error":{}"#, study_state::json_string(&error)),
+                    };
+                    post_to_js(webview, &format!(r#"{{"event":"subtitle_replaced","request":{}, {result}}}"#, study_state::json_string(&request)));
+                });
+            }
+        }
         "subadd" => {
             if let Some(path) = json_str(msg, "path") {
                 let path = path.replace("\\\\", "\\");
@@ -1043,7 +1144,14 @@ fn handle_ipc(webview: &ICoreWebView2, msg: &str) {
         }
         "shaders" => {
             let tier = json_str(msg, "tier").unwrap_or_default();
-            with_existing_player(move |p| p.set_shaders(&tier));
+            let request = json_str(msg, "request").unwrap_or_default();
+            with_existing_player(move |p| {
+                if tier == "live_rtx" { p.request_rtx(request); }
+                else {
+                    let result = p.set_shaders(&tier);
+                    if !request.is_empty() || result.is_err() { p.confirm_profile(&request, result.as_ref().err().map(String::as_str)); }
+                }
+            });
         }
         "setprop" => {
             if let (Some(name), Some(val)) = (json_str(msg, "name"), json_str(msg, "value")) {
@@ -1411,13 +1519,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_RENDER {
+                if wparam.0 == TIMER_PREWARM {
+                    let _ = KillTimer(hwnd, TIMER_PREWARM);
+                    with_player(|_| {});
+                } else if wparam.0 == TIMER_RENDER {
                     // Un frame del motor de vídeo (Present(1) marca el ritmo a vblank).
                     APP.with(|a| {
                         let app_ref = a.borrow();
                         let Some(app) = app_ref.as_ref() else { return };
                         let Some(p) = app.player.as_ref() else { return };
                         p.render();
+                        for event in p.profile_events() { post_to_js(&app.webview, &event); }
                         // Reportar tiempo a JS ~2×/s: con Present(1) a vblank el bucle va a
                         // ~60 fps (no 120), así que 120 frames eran ~2 s y el tiempo saltaba
                         // de 2 en 2 s. 30 frames ≈ 0.5 s → el contador avanza segundo a segundo.
@@ -1450,6 +1562,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 }
                             }
                         });
+                    });
+                } else if wparam.0 == study::TIMER_STUDY {
+                    // Solo vaciar IPC ya producido; cero consultas mpv en este timer.
+                    APP.with(|a| {
+                        if let Some(app) = a.borrow().as_ref() {
+                            if let Some(p) = app.player.as_ref() {
+                                for event in p.study_events() { post_to_js(&app.webview, &event); }
+                            }
+                        }
                     });
                 } else {
                     // Recomponer por si el 1er paint del WebView llegó tarde.

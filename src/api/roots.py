@@ -152,7 +152,7 @@ def titulo_en_disco(title: str) -> str:
     barras en ningún sistema: para un título legítimo esto no cambia nada, y para uno con truco
     lo deja dentro de la biblioteca, que es la propiedad que importa.
     """
-    limpio = (title or '').replace('\\', '/').split('/')[-1].strip().strip('.')
+    limpio = (title or '').replace('\\', '/').split('/')[-1].strip().lstrip('.')
     if not limpio:
         raise ValueError(f'título no válido como carpeta: {title!r}')
     return limpio
@@ -221,6 +221,9 @@ def up_dir_for(page_path) -> Path:
 
 # ── Vista unificada: la obra es UNA aunque esté repartida ────────────────────
 
+INTERNAL_MANGA_DIRS = frozenset({'_anime_moves'})
+
+
 def series_titles() -> dict[str, list[Path]]:
     """{nombre de obra: [carpetas de originales]} — unión de todas las raíces.
 
@@ -233,16 +236,17 @@ def series_titles() -> dict[str, list[Path]]:
         except OSError:
             continue          # raíz en un disco desenchufado: se ignora, no se rompe
         for e in entries:
-            if e.is_dir() and not e.name.startswith('.'):
+            if e.is_dir() and not e.name.startswith('.') and e.name not in INTERNAL_MANGA_DIRS:
                 out.setdefault(e.name, []).append(Path(e.path))
     return out
 
 
-def series_pages(title: str, upscaled: bool = False, prefix: str = '') -> dict[str, Path]:
+def series_pages(title: str, upscaled: bool = False, prefix: str | tuple[str, ...] = '') -> dict[str, Path]:
     """{nombre de fichero: ruta} de las páginas de una obra, FUNDIDAS entre discos.
 
     Ésta es la pieza que hace que «caps 1-10 en C: y 11-20 en D:» sea una sola obra: quien
     lista páginas (lector, exportador, escalado, contadores) ve un único conjunto.
+    `prefix` admite un prefijo o una tupla para reunir varios capítulos en una pasada.
     Si el mismo nombre aparece en dos raíces gana la primera — un duplicado real es un
     accidente, y elegir siempre la misma evita que la página baile entre recargas.
     """
@@ -254,11 +258,11 @@ def series_pages(title: str, upscaled: bool = False, prefix: str = '') -> dict[s
         except OSError:
             continue
         for e in entries:
-            if not e.is_file() or e.name in out:
+            if e.name in out or (prefix and not e.name.startswith(prefix)):
                 continue
-            if prefix and not e.name.startswith(prefix):
+            if e.name.rsplit('.', 1)[-1].lower() not in _IMAGE_EXTS:
                 continue
-            if e.name.rsplit('.', 1)[-1].lower() in _IMAGE_EXTS:
+            if e.is_file():
                 out[e.name] = Path(e.path)
     return out
 

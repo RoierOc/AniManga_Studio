@@ -1,11 +1,4 @@
 <script setup>
-/* Tarjeta de manga = `MediaCard` (todo lo visual) + la traducción de dominio, igual que hizo
- * `AnimeCard.vue`. Antes duplicaba póster/glow/shine a mano y NO tenía acciones al hover ni el
- * despliegue de info: el dominio fundacional era el peor presentado. Con la primitiva compartida
- * hereda gratis todo lo que se pula ahí.
- *
- * API: props (`manga`, `updates`) + eventos `open`/`play` (Continuar). El click de tarjeta emite
- * `open` (antes era @click nativo → las vistas se actualizaron). */
 import { computed } from 'vue'
 import { MANGA_STATUS } from '@/lib/manga'
 import { genero } from '@/lib/etiquetas'
@@ -17,7 +10,7 @@ const props = defineProps({
   updates: { type: Number, default: 0 },
   selectable: { type: Boolean, default: false },
 })
-const emit = defineEmits(['open', 'play', 'select'])
+const emit = defineEmits(['open', 'select'])
 
 const store = useMangaStore()
 
@@ -47,16 +40,15 @@ const tags = computed(() => [
   <MediaCard
     :cover="manga.cover"
     :title="manga.name"
+    :style="total ? { '--read-fraction': Math.min(1, read / total) } : null"
     :kind-label="kind"
     :status="status"
     :flag="flag"
     :count="total ? { done: read, total } : null"
     :tags="tags"
     :selectable="selectable"
-    play-label="Continuar"
-    alt-label=""
+    :hover-actions="false"
     @open="emit('open')"
-    @play="emit('play')"
     @select="emit('select', $event)"
   />
 </template>

@@ -241,6 +241,7 @@ export const useMangadexStore = defineStore('mangadex', {
           }
         })
         if (!this.localIds.includes(m.id)) this.localIds.push(m.id)
+        useMangaStore().libraryDirty++
         ui.toast('Añadido a tu biblioteca', 'ok')
       } catch (_) { ui.toast('No se pudo añadir', 'error') }
     },

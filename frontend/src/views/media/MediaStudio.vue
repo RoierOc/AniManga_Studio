@@ -1,7 +1,7 @@
 <script setup>
 /* Shell de Series y Películas — espejo de `views/anime/AnimeStudio.vue`: pestañas + swap de vista
    con View Transitions. El detalle sustituye a la vista activa, como en anime. */
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, onBeforeUnmount } from 'vue'
 import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
 import { vtGo } from '@/lib/vt'
@@ -16,8 +16,11 @@ import Icon from '@/components/ui/Icon.vue'
 // El modal de subtítulos es el MISMO de anime (vive en el store de anime y se teletransporta al
 // body): montarlo aquí basta para que Series/Películas tengan búsqueda e inyección de subs.
 import SubTrackModal from '@/components/anime/SubTrackModal.vue'
+import BatchFileSelector from '@/components/anime/BatchFileSelector.vue'
+import { useMediaBatchStore } from '@/stores/mediaBatch'
 
 const store = useMediaStore()
+const batches = useMediaBatchStore()
 
 /* Mismo orden y mismos nombres que Mi Anime: primero lo tuyo, luego lo que puedes traer, luego lo
    que pasa. Que las dos secciones se recorran igual es la mitad de la sensación de «es la misma app».
@@ -39,6 +42,7 @@ const VIEW_MAP = { library: MediaHome, search: MediaSearch, discover: MediaDisco
 const active = computed(() => VIEW_MAP[store.sub] || MediaHome)
 
 onMounted(() => store.init())
+onBeforeUnmount(() => { if (batches.batchSelector?.status !== 'applying') batches.closeBatchSelector() })
 
 function selectTab(id) {
   vtGo(() => {
@@ -57,13 +61,14 @@ function selectTab(id) {
       </button>
     </nav>
 
-    <MediaDetail v-if="store.detail" :item="store.detail" @back="store.exitDetail()" />
+    <MediaDetail v-if="store.detail" :key="`${store.detail.kind}:${store.detail.id}`" :item="store.detail" @back="store.exitDetail()" />
     <component v-else :is="active" />
 
     <!-- Vive en el shell, no en una vista: así se abre desde la tarjeta de cualquier pestaña. -->
     <ReleasePicker v-if="store.picker" v-bind="store.picker"
                    @close="store.closePicker()" />
     <SubTrackModal />
+    <BatchFileSelector :controller="batches" />
   </div>
 </template>
 

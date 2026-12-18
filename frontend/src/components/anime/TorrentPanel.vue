@@ -1,4 +1,5 @@
 <script setup>
+import { contextualRef } from '@/lib/viewMemory'
 import { ref, computed, watch } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import { useUiStore } from '@/stores/ui'
@@ -7,11 +8,23 @@ import { imgProxy } from '@/lib/img'
 import Icon from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import Select from '@/components/ui/Select.vue'
+import TorrentResultRow from './TorrentResultRow.vue'
 import BatchFileSelector from '@/components/anime/BatchFileSelector.vue'
 
 const store = useAnimeStore()
 const a = computed(() => store.torrentAnime)
 const inLibrary = computed(() => store.isInLibrary(a.value))
+const hasPreferences = computed(() => store.flt.lang !== 'all' || !!store.flt.quality || !!store.flt.group)
+function filterOptions(values, selected, label) {
+  const options = [{ value: '', label }, ...values.map(value => ({ value, label: value }))]
+  if (selected && !values.includes(selected)) options.push({ value: selected, label: selected, hint: 'No aparece en los resultados' })
+  return options
+}
+const qualityOptions = computed(() => filterOptions(store.torrentQualities, store.flt.quality, 'Calidad'))
+const groupOptions = computed(() => filterOptions(store.torrentGroups, store.flt.group, 'Grupo'))
+const contentProgress = computed(() => store.torrentContentProgress)
+const contentFraction = computed(() => contentProgress.value?.total
+  ? Math.min(1, contentProgress.value.done / contentProgress.value.total) : 0)
 
 // Stepper +/−: navigating to an episode deep-fetches its torrents (debounced so rapid clicks
 // only fire once). Nyaa's RSS window starves early episodes, so each episode needs its own
@@ -24,7 +37,7 @@ function stepEp(delta) {
   clearTimeout(_stepTimer)
   _stepTimer = setTimeout(() => store.fetchEpisodeTorrents(next), 350)
 }
-const expanded = ref(new Set())
+const expanded = contextualRef(() => `torrents:${a.value?.al_id || a.value?.id || a.value?.title}:${store.targetEp}`, 'expanded', () => new Set())
 
 // openTorrents() always pushes one history entry, so back consumes it and runs
 // the guarded restore (closes the panel + restores the previous sub-tab).
@@ -51,14 +64,7 @@ const epLoading = (ep) => store.epFetch[ep] === 'loading'
 // aquí `expanded`: hacerlo cerraba el episodio justo al terminar la búsqueda y obligaba a
 // pulsarlo una segunda vez para ver los torrents. Sólo se reinicia al cambiar de contexto;
 // durante una actualización se conservan las expansiones que aún existen.
-watch(() => [store.torrentAnime?.id, store.targetEp], () => {
-  expanded.value = new Set()
-}, { immediate: true })
-watch(() => store.groupedEpisodes.map(g => g.episode), (episodes) => {
-  const available = new Set(episodes)
-  expanded.value = new Set([...expanded.value].filter(ep => available.has(ep)))
-})
-const epLabel = (n) => n === 0 ? 'Batch / Completo' : n === -1 ? 'Sin clasificar' : `Episodio ${n}`
+const epLabel = (n) => n === 0 ? 'Batch / Paquetes' : n === -1 ? 'Sin clasificar' : `Episodio ${n}`
 const keyOf = (t) => t.info_hash || t.torrent_url
 </script>
 
@@ -109,14 +115,14 @@ const keyOf = (t) => t.info_hash || t.torrent_url
     <!-- Filters -->
     <div class="tp__filters">
       <div class="seg">
-        <button v-for="l in LANGS" :key="l.id" :class="{ 'is-active': store.flt.lang === l.id }" @click="store.flt.lang = l.id">
+        <button v-for="l in LANGS" :key="l.id" :class="{ 'is-active': store.flt.lang === l.id }" @click="store.setTorrentPreference('lang', l.id)">
           {{ l.label }} <span class="seg__n">{{ l.n }}</span>
         </button>
       </div>
-      <Select v-if="store.torrentQualities.length" v-model="store.flt.quality" aria-label="Calidad"
-              :options="[{ value: '', label: 'Calidad' }, ...store.torrentQualities.map(q => ({ value: q, label: q }))]" />
-      <Select v-if="store.torrentGroups.length" v-model="store.flt.group" aria-label="Grupo"
-              :options="[{ value: '', label: 'Grupo' }, ...store.torrentGroups.map(g => ({ value: g, label: g }))]" />
+      <Select v-if="store.torrentQualities.length || store.flt.quality" :model-value="store.flt.quality" aria-label="Calidad"
+              :options="qualityOptions" @update:model-value="store.setTorrentPreference('quality', $event)" />
+      <Select v-if="store.torrentGroups.length || store.flt.group" :model-value="store.flt.group" aria-label="Grupo"
+              :options="groupOptions" @update:model-value="store.setTorrentPreference('group', $event)" />
       <div class="seg">
         <button :class="{ 'is-active': store.flt.ep === 'all' }" @click="store.flt.ep = 'all'">Todo</button>
         <button :class="{ 'is-active': store.flt.ep === 'batch' }" @click="store.flt.ep = 'batch'">Batch</button>
@@ -126,8 +132,25 @@ const keyOf = (t) => t.info_hash || t.torrent_url
         { value: 'relevance', label: 'Recomendado' }, { value: 'seeders', label: 'Más seeds' },
         { value: 'size_desc', label: 'Mayor peso' }, { value: 'size_asc', label: 'Menor peso' }]" />
       <label class="chk"><input type="checkbox" v-model="store.flt.hideDead" /> Con seeds</label>
+      <span class="tp__remember">Idioma, calidad y grupo se recuerdan para esta serie.</span>
+      <button v-if="hasPreferences" class="tp__reset" @click="store.resetTorrentPreferences()">Restablecer</button>
     </div>
 
+    <div v-if="contentProgress?.total" class="tp__check" :aria-busy="store.torrentContentLoading">
+      <div class="tp__check-line">
+        <span class="tp__check-label" role="status">
+          <Spinner v-if="store.torrentContentLoading" :size="12" />
+          <Icon v-else :name="contentProgress.failed ? 'alert' : 'check'" :size="14" />
+          {{ store.torrentContentLoading ? 'Comprobando paquetes' : 'Comprobación terminada' }}
+        </span>
+        <span class="tp__check-count">{{ contentProgress.done }} / {{ contentProgress.total }}<template v-if="contentProgress.failed"> · {{ contentProgress.failed }} sin comprobar</template></span>
+      </div>
+      <div class="tp__check-track" role="progressbar" aria-label="Comprobación de paquetes"
+           :aria-valuenow="contentProgress.done" :aria-valuemax="contentProgress.total" aria-valuemin="0"
+           :aria-valuetext="`${contentProgress.done} de ${contentProgress.total}; ${contentProgress.failed} sin comprobar`">
+        <span class="tp__check-fill" :style="{ transform: `scaleX(${contentFraction})` }" />
+      </div>
+    </div>
     <div v-if="store.torrentsLoading" class="tp__groups">
       <div v-for="n in 6" :key="n" class="tp__skel" />
     </div>
@@ -146,31 +169,8 @@ const keyOf = (t) => t.info_hash || t.torrent_url
             <template v-if="epLoading(g.episode)"><Spinner :size="14" /> Buscando torrents…</template>
             <template v-else>Sin torrents para este episodio.</template>
           </div>
-          <div v-for="t in g.torrents" :key="keyOf(t)" class="tr">
-            <div class="tr__info">
-              <div class="tr__name">
-                <span v-if="t.isSpanish" class="lang lang--es">ES</span>
-                <span v-else-if="t.isEnglish" class="lang lang--en">EN</span>
-                {{ t.title }}
-              </div>
-              <div class="tr__stats">
-                <span v-if="t.quality" class="tg">{{ t.quality }}</span>
-                <span v-if="t.group" class="tg tg--group">{{ t.group }}</span>
-                <span v-if="t.size" class="tg tg--size">{{ t.size }}</span>
-                <span class="tr__seed">▲ {{ t.seeders }}</span>
-                <span class="muted">▼ {{ t.leechers }}</span>
-              </div>
-            </div>
-            <a v-if="t.view_url" :href="t.view_url" target="_blank" rel="noopener" class="tr__nyaa" data-tip="Ver en Nyaa" @click.stop>
-              <Icon name="external" :size="14" /> Nyaa
-            </a>
-            <button class="tr__add" :class="{ 'is-added': store.isAdded(keyOf(t)) }"
-                    :disabled="store.isAdding(keyOf(t)) || store.isAdded(keyOf(t))" @click="store.addToQbt(t)">
-              <Spinner v-if="store.isAdding(keyOf(t))" :size="13" />
-              <Icon v-else :name="store.isAdded(keyOf(t)) ? 'check' : 'download'" :size="14" />
-              {{ t.episode === 0 ? 'Elegir archivos' : (store.isAdded(keyOf(t)) ? 'Añadido' : 'Descargar') }}
-            </button>
-          </div>
+          <TorrentResultRow v-for="t in g.torrents" :key="keyOf(t)" :torrent="t"
+            :added="store.isAdded(keyOf(t))" :adding="store.isAdding(keyOf(t))" @add="store.addToQbt($event)" />
         </div>
       </div>
     </div>
@@ -203,6 +203,17 @@ const keyOf = (t) => t.info_hash || t.torrent_url
 .tp__chip.is-on { background: var(--azure-haze); border-color: var(--azure); color: var(--azure-bright); font-weight: 600; }
 
 .tp__filters { display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap; margin-bottom: var(--s-5); padding-bottom: var(--s-4); border-bottom: 1px solid var(--line); }
+.tp__remember { font-size: var(--fs-xs); color: var(--ink-soft); }
+.tp__reset { padding: var(--s-1) var(--s-2); font-size: var(--fs-xs); color: var(--ink-soft); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.tp__reset:hover { color: var(--azure-bright); border-color: var(--azure); }
+.tp__check { margin-bottom: var(--s-5); }
+.tp__check-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2); margin-bottom: var(--s-2); color: var(--ink-soft); font-size: var(--fs-xs); }
+.tp__check-label { display: inline-flex; align-items: center; gap: var(--s-2); }
+.tp__check-label :deep(svg) { color: var(--azure-bright); }
+.tp__check-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.tp__check-track { height: var(--s-1); border-radius: var(--r-pill); overflow: hidden; background: var(--line-2); }
+.tp__check-fill { display: block; width: 100%; height: 100%; background: var(--azure); transform-origin: left; transition: transform var(--t-fast) ease-out; }
+@media (prefers-reduced-motion: reduce) { .tp__check-fill { transition: none; } }
 .seg { display: flex; gap: 2px; padding: 3px; border-radius: var(--r-md); background: var(--surface); border: 1px solid var(--line); }
 .seg button { display: inline-flex; align-items: center; gap: 0.3125rem; padding: 0.375rem 0.75rem; border-radius: var(--r-sm); font-size: var(--fs-xs); font-weight: 500; color: var(--ink-faint); transition: all var(--t-fast); }
 .seg button:hover { color: var(--ink); }
@@ -233,25 +244,6 @@ const keyOf = (t) => t.info_hash || t.torrent_url
 .egrp__count { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); padding: 2px 0.5rem; border-radius: var(--r-pill); background: var(--surface-3); }
 .egrp__list { border-top: 1px solid var(--line); }
 .egrp__empty { display: flex; align-items: center; justify-content: center; gap: var(--s-2); padding: var(--s-4); font-size: var(--fs-xs); color: var(--ink-faint); }
-
-.tr { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3) var(--s-4); border-bottom: 1px solid var(--line); }
-.tr:last-child { border-bottom: none; }
-.tr__info { flex: 1; min-width: 0; }
-.tr__name { font-size: var(--fs-sm); display: flex; align-items: center; gap: var(--s-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lang { font-family: var(--font-mono); font-size: 0.5625rem; font-weight: 700; padding: 1px 0.3125rem; border-radius: var(--r-xs); flex-shrink: 0; }
-.lang--es { background: color-mix(in srgb, var(--jade) 20%, transparent); color: var(--jade); }
-.lang--en { background: var(--azure-haze); color: var(--azure-bright); }
-.tr__stats { display: flex; align-items: center; gap: var(--s-3); margin-top: 4px; font-size: var(--fs-xs); color: var(--ink-soft); font-family: var(--font-mono); }
-.tr__stats .muted { color: var(--ink-faint); }
-.tg { padding: 1px 0.375rem; border-radius: var(--r-xs); background: var(--surface-3); color: var(--ink-soft); }
-.tg--group { color: var(--ice); }
-.tg--size { color: var(--ink); font-weight: 600; }
-.tr__seed { color: var(--jade); }
-.tr__add { display: inline-flex; align-items: center; gap: 0.375rem; flex-shrink: 0; padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); background: var(--azure); color: #fff; font-size: var(--fs-xs); font-weight: 600; transition: background var(--t-fast); }
-.tr__add:hover { background: var(--azure-bright); }
-.tr__add.is-added { background: transparent; color: var(--jade); border: 1px solid color-mix(in srgb, var(--jade) 35%, transparent); }
-.tr__nyaa { display: inline-flex; align-items: center; gap: 0.3125rem; flex-shrink: 0; padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); font-size: var(--fs-xs); font-weight: 600; color: var(--ink-soft); border: 1px solid var(--line-2); transition: all var(--t-fast); }
-.tr__nyaa:hover { color: var(--azure-bright); border-color: var(--azure); }
 
 @media (max-width: 640px) { .tp { padding: 0 var(--s-4) var(--s-8); } .tp__head { flex-direction: column; } }
 </style>

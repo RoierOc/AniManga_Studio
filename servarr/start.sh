@@ -18,6 +18,7 @@ up() { # ¿hay algo escuchando ya en ese puerto?
   timeout 2 bash -c "(exec 3<>/dev/tcp/127.0.0.1/$1)" 2>/dev/null
 }
 
+started=()
 for svc in $SERVICES; do
   name="${svc%%:*}"; port="${svc##*:}"
   if up "$port"; then echo "[servarr] $name ya está en marcha (:$port)"; continue; fi
@@ -26,11 +27,12 @@ for svc in $SERVICES; do
   # setsid: se desliga de esta terminal, así no muere cuando se cierra la sesión.
   setsid "$DIR/$name/$name" -nobrowser -data="$DIR/config/$name" \
     >"$DIR/logs/$name.log" 2>&1 &
+  started+=("$svc")
   echo "[servarr] $name arrancando… http://localhost:$port"
 done
 
 # Espera a que respondan: arrancar el .NET + crear la BD tarda unos segundos la primera vez.
-for svc in $SERVICES; do
+for svc in "${started[@]}"; do
   name="${svc%%:*}"; port="${svc##*:}"
   for _ in $(seq 1 60); do up "$port" && break; sleep 1; done
   if up "$port"; then echo "[servarr] ✓ $name  → http://localhost:$port"

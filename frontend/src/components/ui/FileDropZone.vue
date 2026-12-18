@@ -1,5 +1,5 @@
 <script setup>
-/* Soltar un CBZ/CBR en CUALQUIER parte de la ventana lo lleva al Taller y lo analiza.
+/* Soltar archivos abre la importación de la ficha actual, o el Taller si no hay una.
  *
  * Además tapa un agujero que ya existía: sin un manejador a nivel de ventana, soltar un archivo
  * fuera del dropzone del Taller hace que el navegador NAVEGUE hasta ese archivo — en la shell
@@ -8,7 +8,8 @@
  *
  * Va montado una sola vez en App.vue.
  */
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { useMangaStore } from '@/stores/manga'
 import { useUiStore } from '@/stores/ui'
 import { useWorkshopStore } from '@/stores/workshop'
 import Icon from '@/components/ui/Icon.vue'
@@ -18,6 +19,7 @@ const ARCHIVE_RE = /\.(cbz|cbr|zip|rar)$/i
 
 const ui = useUiStore()
 const workshop = useWorkshopStore()
+const manga = useMangaStore()
 const active = ref(false)
 
 /* `dragenter`/`dragleave` se disparan también al cruzar CADA elemento hijo, así que un booleano
@@ -28,7 +30,7 @@ let depth = 0
 const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files')
 // En el Taller no pintamos overlay: esa vista ya tiene su propio dropzone con su indicación,
 // y dos avisos superpuestos para el mismo gesto se ven como un error.
-const onWorkshop = () => ui.currentView === 'workshop'
+const onWorkshop = () => ui.currentView === 'workshop' || !!manga.current
 
 function onEnter(e) {
   if (!hasFiles(e) || onWorkshop()) return   // arrastrar texto o un elemento de la UI no cuenta
@@ -45,27 +47,36 @@ function onLeave(e) {
   if (--depth <= 0) { depth = 0; active.value = false }
 }
 
-function onDrop(e) {
+async function onDrop(e) {
   if (!hasFiles(e)) return
   e.preventDefault()                // impide la navegación SIEMPRE, sea importable o no
   depth = 0
   active.value = false
+  if (e.target?.closest?.('[data-manga-import]')) return
   /* Escuchamos en CAPTURA, así que esto corre ANTES que el dropzone del Taller. Cortamos la
      propagación para que el archivo no se analice dos veces: lo que hacemos aquí es lo mismo
      que hace él. (Comprobar `e.defaultPrevented` no serviría: acabamos de ponerlo a true.) */
   e.stopPropagation()
 
   const files = Array.from(e.dataTransfer?.files || [])
-  const f = files.find(x => ARCHIVE_RE.test(x.name))
-  if (!f) {
+  const archives = files.filter(x => ARCHIVE_RE.test(x.name))
+  if (!archives.length) {
     ui.toast(files.length
       ? 'Solo se pueden importar archivos .cbz, .cbr, .zip o .rar'
       : 'No se recibió ningún archivo', 'warn')
     return
   }
-  if (files.length > 1) ui.toast(`Se importa «${f.name}»; el Taller procesa uno cada vez`, 'info')
+  if (workshop.analyzing || workshop.committing || workshop.staged) {
+    ui.toast('Termina o cancela la importación actual antes de añadir más archivos', 'info')
+    return
+  }
+  if (manga.current) {
+    window.dispatchEvent(new CustomEvent('manga-import-files', { detail: archives }))
+    return
+  }
   if (!onWorkshop()) ui.goto('workshop')   // si ya estás allí, no metas una entrada de historial
-  workshop.analyze(f)
+  await nextTick()
+  workshop.analyzeFiles(archives)
 }
 
 /* En `window` y en fase de captura: así llega aunque una vista intermedia se coma el evento, y

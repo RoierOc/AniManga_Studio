@@ -173,9 +173,26 @@ _ANIME_SEASONS = {'WINTER', 'SPRING', 'SUMMER', 'FALL'}
 @anilist_bp.route('/anime_top')
 def top_anime():
     """Browse anime by AniList filters (mirror of /top for ANIME).
-    Params: genre, tag, year(=seasonYear), season, format, status, sort, page."""
-    genre  = request.args.get('genre', '').strip()
-    tag    = request.args.get('tag', '').strip()
+    Params: genre/tag/exclude_tag (repeatable), tag_rank, numeric filters, sort, page."""
+    genres = sorted(set(g.strip() for g in request.args.getlist('genre') if g.strip()))
+    tags = sorted(set(t.strip() for t in request.args.getlist('tag') if t.strip()))
+    excluded_tags = sorted(set(t.strip() for t in request.args.getlist('exclude_tag') if t.strip()))
+    excluded_genres = sorted(set(g.strip() for g in request.args.getlist('exclude_genre') if g.strip()))
+    try:
+        exclude_id = int(request.args.get('exclude_id', 0))
+        episodes_max = int(request.args['episodes_max']) if 'episodes_max' in request.args else 0
+    except ValueError:
+        return jsonify(error='Referencia o cantidad de episodios inválida.'), 400
+    if exclude_id < 0 or ('episodes_max' in request.args and not 1 <= episodes_max <= 100000):
+        return jsonify(error='Referencia o cantidad de episodios inválida.'), 400
+    if len(excluded_genres) > 20 or any(len(g) > 100 for g in excluded_genres) or set(genres) & set(excluded_genres):
+        return jsonify(error='No puedes incluir y excluir el mismo género.'), 400
+    if len(excluded_tags) > 50 or any(len(t) > 100 for t in excluded_tags):
+        return jsonify(error='Las exclusiones admiten hasta 50 temáticas de 100 caracteres.'), 400
+    if len(genres) > 20 or len(tags) > 50 or any(len(t) > 100 for t in genres + tags):
+        return jsonify(error='Demasiadas categorías o nombres inválidos.'), 400
+    if set(tags) & set(excluded_tags):
+        return jsonify(error='No puedes incluir y excluir la misma temática.'), 400
     season = request.args.get('season', '').strip().upper()
     fmt    = request.args.get('format', '').strip().upper()
     status = request.args.get('status', '').strip().upper()
@@ -186,6 +203,21 @@ def top_anime():
     except ValueError:
         year = 0
 
+    try:
+        min_score = int(request.args.get('min_score', '0'))
+        tag_rank = int(request.args.get('tag_rank', '60'))
+        year_from = int(request.args['year_from']) if 'year_from' in request.args else 0
+        year_to = int(request.args['year_to']) if 'year_to' in request.args else 0
+    except ValueError:
+        return jsonify(error='La nota y los años deben ser números enteros.'), 400
+    episode_limit = request.args.get('episode_limit', '')
+    if not 0 <= min_score <= 100 or not 0 <= tag_rank <= 100 or episode_limit not in {'', '13', '26', 'long'}:
+        return jsonify(error='Nota o límite de episodios inválido.'), 400
+    if any(key in request.args and not 1900 <= value <= 2100 for key, value in [('year_from', year_from), ('year_to', year_to)]):
+        return jsonify(error='Los años deben estar entre 1900 y 2100.'), 400
+    if year_from and year_to and year_from > year_to:
+        return jsonify(error='El rango de años debe ir del menor al mayor.'), 400
+
     if sort not in _ANIME_SORTS:
         sort = 'SCORE_DESC'
     if season not in _ANIME_SEASONS:
@@ -195,35 +227,54 @@ def top_anime():
     if status not in _ANIME_STATUS:
         status = ''
 
-    cache_key = f'A|g:{genre}|t:{tag}|y:{year}|s:{season}|f:{fmt}|st:{status}|{sort}|{page}'
+    cache_key = f'A4|ref:{exclude_id}|max:{episodes_max}|without:{excluded_genres!r}|g:{genres!r}|t:{tags!r}|rank:{tag_rank}|excluded:{excluded_tags!r}|y:{year}|range:{year_from}:{year_to}|min:{min_score}|eps:{episode_limit}|s:{season}|f:{fmt}|st:{status}|{sort}|{page}'
     if cache_key in _top_cache:
         res, ts = _top_cache[cache_key]
         if time.time() - ts < _TOP_TTL:
             return jsonify(res)
 
     q = '''
-    query ($genre: String, $tag: String, $year: Int, $season: MediaSeason,
-           $format: MediaFormat, $status: MediaStatus, $sort: [MediaSort], $page: Int) {
+    query ($genres: [String], $tags: [String], $minimumTagRank: Int, $excludedTags: [String], $year: Int, $season: MediaSeason,
+           $format: MediaFormat, $status: MediaStatus, $sort: [MediaSort], $page: Int,
+           $minScore: Int, $episodesMin: Int, $episodesMax: Int, $dateFrom: FuzzyDateInt, $dateTo: FuzzyDateInt,
+           $excludeId: Int, $excludedGenres: [String], $withTags: Boolean = false) {
       Page(page: $page, perPage: 30) {
         pageInfo { hasNextPage }
-        media(type: ANIME, sort: $sort, genre: $genre, tag: $tag, seasonYear: $year,
-              season: $season, format: $format, status: $status, isAdult: false) {
+        media(type: ANIME, id_not: $excludeId, genre_not_in: $excludedGenres, sort: $sort, genre_in: $genres, tag_in: $tags, minimumTagRank: $minimumTagRank, tag_not_in: $excludedTags, seasonYear: $year,
+              season: $season, format: $format, status: $status, isAdult: false,
+              averageScore_greater: $minScore, episodes_greater: $episodesMin, episodes_lesser: $episodesMax,
+              startDate_greater: $dateFrom, startDate_lesser: $dateTo) {
           id idMal
           title { romaji english native }
-          meanScore popularity genres episodes format status seasonYear season
+          averageScore popularity genres episodes format status seasonYear season
           coverImage { extraLarge large medium }
           bannerImage
+          tags @include(if: $withTags) { name rank isAdult }
         }
       }
     }
     '''
     variables: dict = {'sort': [sort], 'page': page}
-    if genre:  variables['genre'] = genre
-    if tag:    variables['tag'] = tag
+    if exclude_id: variables.update(excludeId=exclude_id, withTags=True)
+    if excluded_genres: variables['excludedGenres'] = excluded_genres
+    if genres: variables['genres'] = genres
+    if tags: variables['tags'] = tags
+    if tags or excluded_tags: variables['minimumTagRank'] = tag_rank
+    if excluded_tags: variables['excludedTags'] = excluded_tags
     if year:   variables['year'] = year
     if season: variables['season'] = season
     if fmt:    variables['format'] = fmt
     if status: variables['status'] = status
+    if min_score: variables['minScore'] = min_score - 1
+    if episode_limit:
+        variables['episodesMin'] = 26 if episode_limit == 'long' else 0
+        if episode_limit != 'long': variables['episodesMax'] = int(episode_limit) + 1
+    if episodes_max:
+        variables['episodesMin'] = max(0, variables.get('episodesMin', 0))
+        variables['episodesMax'] = min(episodes_max + 1, variables.get('episodesMax', episodes_max + 1))
+    # AniList usa comparadores estrictos; YYYY0000 también incluye fechas con mes/día desconocidos.
+    if year_from: variables['dateFrom'] = year_from * 10000 - 1
+    if year_to: variables['dateTo'] = (year_to + 1) * 10000
 
     d = _ql(q, variables)
     if '_error' in d:
@@ -238,9 +289,9 @@ def top_anime():
             'mal_id':       item.get('idMal'),
             'title':        t.get('english') or t.get('romaji') or t.get('native') or '',
             'title_romaji': t.get('romaji') or '',
-            'score':        item.get('meanScore'),
+            'score':        item.get('averageScore'),
             'popularity':   item.get('popularity'),
-            'genres':       (item.get('genres') or [])[:4],
+            'genres':       (item.get('genres') or []),
             'cover':        _cover(item),
             'banner':       item.get('bannerImage'),
             'status':       item.get('status'),
@@ -249,6 +300,9 @@ def top_anime():
             'seasonYear':   item.get('seasonYear'),
             'season':       item.get('season'),
         })
+        if exclude_id:
+            results[-1]['tags'] = [{'name': tag['name'], 'rank': tag.get('rank') or 0}
+                                   for tag in item.get('tags') or [] if not tag.get('isAdult')]
 
     res = {'results': results, 'hasNextPage': (page_data.get('pageInfo') or {}).get('hasNextPage', False)}
     _top_cache[cache_key] = (res, time.time())
@@ -339,9 +393,7 @@ def search_manga():
 # manga), (2) "Para ti" agregando las recomendaciones de una muestra de tu biblioteca,
 # ponderadas por frecuencia×rating y excluyendo lo que ya tienes. AniList limita ~90/min
 # → todo se cachea en disco 24h (cache_get/set) y el agregado muestrea pocos títulos.
-import threading as _threading
-from api.runtime import cache_get as _cache_get, cache_set as _cache_set, manga_dir as _manga_dir
-from pathlib import Path as _Path
+from api.runtime import cache_get as _cache_get, cache_set as _cache_set
 
 _REC_TTL = 24 * 3600
 

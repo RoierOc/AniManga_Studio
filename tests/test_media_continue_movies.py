@@ -94,3 +94,10 @@ def test_radarr_caido_no_tumba_las_series(client, monkeypatch):
 
     items = client.get('/api/media/continue').get_json()['items']
     assert [i['title'] for i in items] == ['Breaking Bad']
+
+
+def test_library_reports_only_known_movie_quality(client):
+    from api.media import _norm_movie
+    assert _norm_movie(_PELI)['quality'] == ''
+    movie = dict(_PELI, movieFile={'quality': {'quality': {'name': 'Bluray-1080p'}}})
+    assert _norm_movie(movie)['quality'] == 'Bluray-1080p'

@@ -54,4 +54,22 @@ describe('borrado de selección en la biblioteca de manga', () => {
       vi.useRealTimers()
     }
   })
+
+  it('conserva el progreso y explica el fallo real si el servidor rechaza el borrado', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useMangaStore()
+      const ui = useUiStore()
+      vi.spyOn(ui, 'replaceNav').mockImplementation(() => {})
+      const toast = vi.spyOn(ui, 'toast')
+      store.current = { id: 'A', name: 'Obra A', trackedId: 'md-a' }
+      store.progress.A = { lastChapter: '1', lastPage: 11 }
+      api.del.mockRejectedValue(new Error('Disco no permite borrar'))
+      store.deleteManga()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(store.progress.A.lastPage).toBe(11)
+      expect(api.del).toHaveBeenCalledTimes(1)
+      expect(toast).toHaveBeenLastCalledWith('No se pudo eliminar: Disco no permite borrar', 'error')
+    } finally { vi.useRealTimers() }
+  })
 })

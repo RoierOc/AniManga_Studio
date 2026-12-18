@@ -2,7 +2,7 @@
 // compartida (WGL_NV_DX_interop2) → swapchain de composición que DirectComposition
 // muestra en `visual_video`, POR DEBAJO del WebView2 transparente (la UI Vue).
 //
-// Integrado con la shell nativa:
+// Portado de desktop/poc-win-mpv-compose (Diseño A ya validado en la 5070), pero:
 //   · se crea ON-DEMAND al abrir un episodio (no al arrancar la app);
 //   · reutiliza el ID3D11Device de la shell (el mismo con el que se creó DComp);
 //   · el bucle de render del PoC se sustituye por render dirigido por WM_TIMER
@@ -59,6 +59,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const TIMER_RENDER: usize = 2;
 
 const SHADER_DIR: &str = r"C:/Program Files (x86)/mpv/mpv/shaders";
+
+#[cfg(test)]
+#[path = "rtx_probe.rs"]
+mod rtx_probe;
 
 // "high" = Anime4K Modo A (HQ), preset ESTÁNDAR — EXACTO al mpv.conf del usuario, que en
 // mpv.exe se ve limpio. UN SOLO pase de Restore (VL). Antes encadenábamos DOS restore
@@ -256,6 +260,7 @@ const SHADERS_MAX_H_TRIPLE_UL: &[&str] = &[
 const SHADERS_LIVE: &[&str] = &["FSRCNNX_x2_8-0-4-1.glsl", "SSimSuperRes.glsl"];
 // Barato: sólo la corrección de escalado. Para cuando FSRCNNX no dé los fotogramas.
 const SHADERS_LIVE_LITE: &[&str] = &["SSimSuperRes.glsl"];
+const SHADERS_LIVE_RAVU: &[&str] = &["ravu-lite-ar-r3.hook"];
 
 fn tier_shaders(tier: &str) -> &'static [&'static str] {
     match tier {
@@ -277,6 +282,7 @@ fn tier_shaders(tier: &str) -> &'static [&'static str] {
         "max_h_triple_ul" => SHADERS_MAX_H_TRIPLE_UL,
         "live" => SHADERS_LIVE,
         "live_lite" => SHADERS_LIVE_LITE,
+        "live_ravu" => SHADERS_LIVE_RAVU,
         _ => &[], // off / none / desconocido
     }
 }
@@ -285,6 +291,14 @@ fn tier_shaders(tier: &str) -> &'static [&'static str] {
 /// opciones de tipo path-list es `;`, así que el `C:` de cada ruta no se interpreta como
 /// una operación del comando porque viaja en un único argumento de `mpv_command`.
 fn shader_paths(tier: &str) -> String {
+    if tier == "live_ravu" {
+        // El shader nuevo viaja con la app, no con la instalación externa de mpv.
+        return std::env::current_exe()
+            .expect("no se pudo localizar el ejecutable nativo")
+            .with_file_name("shaders")
+            .join(SHADERS_LIVE_RAVU[0])
+            .to_string_lossy().replace('\\', "/");
+    }
     tier_shaders(tier)
         .iter()
         .map(|shader| format!("{SHADER_DIR}/{shader}"))
@@ -295,6 +309,26 @@ fn shader_paths(tier: &str) -> String {
 #[cfg(test)]
 mod anime4k_tier_tests {
     use super::{shader_paths, tier_shaders};
+
+    #[test]
+    fn cine_ravu_carga_el_shader_empaquetado() {
+        assert_eq!(tier_shaders("live_ravu"), ["ravu-lite-ar-r3.hook"]);
+        let paths = shader_paths("live_ravu");
+        assert!(paths.replace('\\', "/").ends_with("/shaders/ravu-lite-ar-r3.hook"));
+        assert_eq!(std::path::Path::new(&paths).parent().unwrap().parent(),
+                   std::env::current_exe().unwrap().parent());
+        let shader = std::fs::read_to_string(paths).expect("falta el shader distribuido");
+        assert!(shader.contains("//!TEXTURE ravu_lite_lut3"));
+        assert!(shader.contains("//!SIZE 13 288"));
+        assert!(shader.len() > 100_000, "la tabla LUT no debe quedar truncada");
+    }
+
+    #[test]
+    fn cine_conserva_las_cadenas_anteriores() {
+        assert_eq!(tier_shaders("live"), ["FSRCNNX_x2_8-0-4-1.glsl", "SSimSuperRes.glsl"]);
+        assert_eq!(tier_shaders("live_lite"), ["SSimSuperRes.glsl"]);
+        assert!(tier_shaders("off").is_empty());
+    }
 
     #[test]
     fn ultra_es_una_doble_pasada_soft_en_hq() {
@@ -489,11 +523,27 @@ fn gl_addr(_ctx: &(), name: &str) -> *mut c_void {
     std::ptr::null_mut()
 }
 
-fn mpv_command_args(mpv: &Mpv, args: &[&str]) -> i32 {
+pub(crate) fn mpv_command_args(mpv: &Mpv, args: &[&str]) -> i32 {
     let cstrs: Vec<CString> = args.iter().map(|s| CString::new(*s).unwrap()).collect();
     let mut argv: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
     argv.push(std::ptr::null());
     unsafe { libmpv2_sys::mpv_command(mpv.ctx.as_ptr(), argv.as_mut_ptr()) }
+}
+
+fn same_subtitle_base(left: &str, right: &str) -> bool {
+    let normalize = |value: &str| value.replace('/', "\\").to_lowercase();
+    std::path::Path::new(&normalize(left)).with_extension("") == std::path::Path::new(&normalize(right)).with_extension("")
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    #[test]
+    fn replacement_only_matches_the_same_sidecar_base() {
+        assert!(super::same_subtitle_base("E:/Anime/Film.spa.srt", "e:\\anime\\film.spa.ass"));
+        assert!(!super::same_subtitle_base("E:/Anime/Other.spa.srt", "E:/Anime/Film.spa.ass"));
+        assert!(!super::same_subtitle_base("E:/Anime/Film.eng.srt", "E:/Anime/Film.spa.ass"));
+        assert!(!super::same_subtitle_base("D:/Anime/Film.spa.srt", "E:/Anime/Film.spa.ass"));
+    }
 }
 
 extern "system" fn gl_host_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -679,7 +729,21 @@ unsafe fn set_srgb_colorspace(swapchain: &IDXGISwapChain1) {
     }
 }
 
+enum Engine<'a> { Gl(&'a Mpv), Rtx(std::cell::Ref<'a, Mpv>) }
+impl std::ops::Deref for Engine<'_> {
+    type Target = Mpv;
+    fn deref(&self) -> &Mpv { match self { Self::Gl(mpv) => mpv, Self::Rtx(mpv) => mpv } }
+}
+
 pub struct Player {
+    rtx: RefCell<Option<crate::rtx::Renderer>>,
+    rtx_request: RefCell<Option<(String, Instant)>>,
+    rtx_previous: RefCell<String>,
+    profile_events: RefCell<Vec<String>>,
+    visual_video: IDCompositionVisual,
+    dcomp: IDCompositionDevice,
+    // El worker debe terminar y restaurar propiedades antes de soltar Mpv.
+    study: RefCell<Option<crate::study::StudyWorker>>,
     // OJO al orden: los campos se destruyen en orden de declaración, y
     // RenderContext (mpv_render_context_free) debe liberarse ANTES que Mpv.
     render_ctx: RenderContext,
@@ -739,6 +803,103 @@ pub struct Player {
 }
 
 impl Player {
+    fn engine(&self) -> Engine<'_> {
+        match std::cell::Ref::filter_map(self.rtx.borrow(), |rtx| rtx.as_ref().map(|r| r.mpv())) {
+            Ok(mpv) => Engine::Rtx(mpv),
+            Err(_) => Engine::Gl(&self.mpv),
+        }
+    }
+
+    fn profile_event(&self, request: &str, error: Option<&str>) {
+        let q = crate::study_state::json_string;
+        self.profile_events.borrow_mut().push(format!(
+            r#"{{"event":"video_profile","request":{},"tier":{},"error":{}}}"#,
+            q(request), q(&self.tier.borrow()), error.map(q).unwrap_or("null".into())));
+    }
+
+    pub fn profile_events(&self) -> Vec<String> { self.profile_events.borrow_mut().drain(..).collect() }
+    pub fn confirm_profile(&self, request: &str, error: Option<&str>) { self.profile_event(request, error); }
+
+    pub fn request_rtx(&self, request: String) {
+        if let Some(renderer) = self.rtx.borrow().as_ref() {
+            if renderer.ready { self.profile_event(&request, None); }
+            else { *self.rtx_request.borrow_mut() = Some((request, Instant::now())); }
+            return;
+        }
+        let previous = self.tier.borrow().clone();
+        *self.rtx_previous.borrow_mut() = if previous.is_empty() { "off".into() } else { previous };
+        *self.rtx_request.borrow_mut() = Some((request, Instant::now()));
+    }
+
+    fn leave_rtx(&self, restore: bool) -> Result<(), String> {
+        self.rtx_request.borrow_mut().take();
+        let current = self.rtx.borrow_mut().take();
+        if let Some(rtx) = current {
+            let restored = if restore {
+                if rtx.ready {
+                    crate::rtx::Snapshot::capture(rtx.mpv()).and_then(|snapshot| snapshot.restore(&self.mpv, true))
+                } else { rtx.snapshot.restore(&self.mpv, true) }
+            } else { Ok(()) };
+            drop(rtx);
+            unsafe {
+                let _ = self.visual_video.SetContent(&self.swapchain);
+                let _ = self.dcomp.Commit();
+            }
+            self.needs_render.set(true);
+            return restored;
+        }
+        Ok(())
+    }
+
+    fn fail_rtx(&self, error: &str) {
+        let request = self.rtx_request.borrow().as_ref().map(|(r,_)| r.clone()).unwrap_or_default();
+        if let Err(restore) = self.leave_rtx(true) { log_line(&format!("[rtx] restauración: {restore}")); }
+        let previous = self.rtx_previous.borrow().clone();
+        let _ = self.set_shaders(&previous);
+        log_line(&format!("[rtx] {error}"));
+        self.profile_event(&request, Some(error));
+    }
+
+    fn poll_rtx(&self) {
+        if self.rtx.borrow().is_none() {
+            let Some((_,started)) = self.rtx_request.borrow().clone() else { return; };
+            let snapshot = match crate::rtx::Snapshot::capture(&self.mpv) {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    if started.elapsed().as_secs() >= 8 { self.fail_rtx("El vídeo no se preparó para RTX VSR"); }
+                    return;
+                }
+            };
+            match crate::rtx::Renderer::new(self.main_hwnd, (self.w,self.h), snapshot) {
+                Ok(renderer) => {
+                    let _ = self.mpv.set_property("pause", true);
+                    *self.rtx.borrow_mut() = Some(renderer);
+                }
+                Err(error) => { self.fail_rtx(&error); return; }
+            }
+        }
+        let result = self.rtx.borrow_mut().as_mut().unwrap().poll();
+        match result {
+            Ok(true) => {
+                let request = self.rtx_request.borrow_mut().take();
+                if let Some((request,_)) = request {
+                    let composed = unsafe { self.visual_video.SetContent(None).and_then(|_| self.dcomp.Commit()) };
+                    if composed.is_err() {
+                        // Conservar el token para que el cliente reciba el fallo de su solicitud.
+                        *self.rtx_request.borrow_mut() = Some((request, Instant::now()));
+                        self.fail_rtx("No se pudo componer el vídeo RTX debajo de los controles");
+                        return;
+                    }
+                    self.rtx.borrow().as_ref().unwrap().show();
+                    *self.tier.borrow_mut() = "live_rtx".into();
+                    self.profile_event(&request, None);
+                }
+            }
+            Err(error) => self.fail_rtx(&error),
+            _ => {}
+        }
+    }
+
     /// Crea el motor y engancha su swapchain a `visual_video`. `hwnd` es la ventana
     /// principal (destino del WM_TIMER de render). Requiere el device/context D3D de
     /// la shell (el mismo con el que se creó DComp).
@@ -913,10 +1074,11 @@ impl Player {
             // se desalinearía con la UI (justo el bug de .m2ts).
             let _ = init.set_property("sub-auto", "no");
             // Diagnóstico: log de mpv para ver resolución de render / scalers / hwdec.
-            let log_dir = crate::paths::app_data_dir();
-            let _ = std::fs::create_dir_all(&log_dir);
-            let log_file = log_dir.join("mpv.log");
-            let _ = init.set_property("log-file", log_file.to_string_lossy().as_ref());
+            #[cfg(test)]
+            let diagnostic_log = std::env::temp_dir().join(format!("animanga-player-test-{}.log", std::process::id()));
+            #[cfg(not(test))]
+            let diagnostic_log = crate::paths::app_data_dir().join("mpv.log");
+            let _ = init.set_property("log-file", diagnostic_log.to_string_lossy().as_ref());
             let _ = init.set_property("msg-level", "all=v");
             // Calidad del renderer — réplica exacta del mpv.conf del usuario
             // (sin estas opciones mpv escala en bilinear y la imagen se ve
@@ -967,6 +1129,13 @@ impl Player {
         SetTimer(hwnd, TIMER_RENDER, 8, None);
 
         Ok(Player {
+            study: RefCell::new(None),
+            rtx: RefCell::new(None),
+            rtx_request: RefCell::new(None),
+            rtx_previous: RefCell::new(String::new()),
+            profile_events: RefCell::new(Vec::new()),
+            visual_video: visual_video.clone(),
+            dcomp: dcomp.clone(),
             mpv,
             render_ctx,
             gl,
@@ -1012,6 +1181,8 @@ impl Player {
     /// oscuras, ausente en mpv.exe (que dibuja 1× por frame). Los contadores instrumentan
     /// la cadencia (ticks del timer vs presents reales), logueados 1×/s.
     pub fn render(&self) {
+        self.poll_rtx();
+        if self.rtx.borrow().is_some() { return; }
         if !self.active.get() {
             return; // motor pre-creado pero sin vídeo: no gastar GPU en reposo
         }
@@ -1116,6 +1287,8 @@ impl Player {
         if w == 0 || h == 0 || (w == self.w && h == self.h && want_hdr == self.display_hdr.get()) {
             return;
         }
+        let rtx_error = self.rtx.borrow_mut().as_mut().and_then(|r| r.resize((w,h)).err());
+        if let Some(error) = rtx_error { self.fail_rtx(&error); }
         let gl = &self.gl;
         // Soltar interop + refs a los buffers (ResizeBuffers exige 0 refs).
         (gl.dx_unregister_object)(self.gl_dx_device, self.gl_obj);
@@ -1184,32 +1357,47 @@ impl Player {
     }
 
     pub fn load(&self, path: &str, start: f64) {
+        self.stop_study();
+        let was_rtx = self.rtx.borrow().is_some();
+        let _ = self.leave_rtx(false);
+        if was_rtx { let _ = self.mpv.set_property("pause", false); }
         // Fijar el inicio ANTES de cargar es fiable; un seek justo tras loadfile
         // puede ejecutarse antes de que el archivo cargue y quedar ignorado.
         let s = if start > 1.0 { format!("{start}") } else { "none".to_string() };
-        let _ = self.mpv.set_property("start", s.as_str());
+        let _ = self.engine().set_property("start", s.as_str());
         self.logged.set(false); // volver a registrar params para el archivo nuevo
         self.active.set(true); // empezar a renderizar
         self.needs_render.set(true); // garantizar el primer dibujado del archivo nuevo
         self.mark_discontinuity();
-        if mpv_command_args(&self.mpv, &["loadfile", path, "replace"]) < 0 {
+        if mpv_command_args(&self.engine(), &["loadfile", path, "replace"]) < 0 {
             eprintln!("[player] loadfile falló: {path}");
         }
     }
 
     pub fn stop(&self) {
-        let _ = mpv_command_args(&self.mpv, &["stop"]);
+        self.stop_study();
+        let _ = self.leave_rtx(false);
+        let _ = mpv_command_args(&self.engine(), &["stop"]);
         self.active.set(false); // volver a reposo (sin gasto de GPU)
         self.mark_discontinuity();
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.engine().get_property::<bool>("idle-active").unwrap_or(false)
+    }
+
     pub fn set_pause(&self, paused: bool) {
-        let _ = self.mpv.set_property("pause", paused);
+        if let Some(worker) = self.study.borrow().as_ref() {
+            worker.send(crate::study::Command::Pause(paused));
+        } else {
+            let _ = self.engine().set_property("pause", paused);
+        }
         self.mark_discontinuity();
     }
 
     pub fn seek_absolute(&self, secs: f64) {
-        let _ = mpv_command_args(&self.mpv, &["seek", &secs.to_string(), "absolute"]);
+        self.cancel_study_phrase();
+        let _ = mpv_command_args(&self.engine(), &["seek", &secs.to_string(), "absolute"]);
         self.needs_render.set(true); // en pausa, garantizar el redibujo del frame buscado
         self.mark_discontinuity();
     }
@@ -1222,12 +1410,13 @@ impl Player {
     }
 
     pub fn set_volume(&self, vol: f64) {
-        let _ = self.mpv.set_property("volume", vol);
+        let _ = self.engine().set_property("volume", vol);
     }
 
     pub fn set_track(&self, prop: &str, id: &str) {
+        self.cancel_study_phrase();
         // prop = "aid" (audio) o "sid" (subtítulos); id numérico o "no"/"auto".
-        let _ = mpv_command_args(&self.mpv, &["set", prop, id]);
+        let _ = mpv_command_args(&self.engine(), &["set", prop, id]);
         self.needs_render.set(true); // el cambio de pista de subs debe verse ya en pausa
     }
 
@@ -1236,31 +1425,88 @@ impl Player {
     /// lista del gestor → los sid quedan alineados con la UI. Al ser pistas normales,
     /// heredan sub-delay/sub-scale/estilo como cualquier subtítulo incrustado.
     pub fn sub_add(&self, path: &str) {
-        let _ = mpv_command_args(&self.mpv, &["sub-add", path, "auto"]);
+        let _ = mpv_command_args(&self.engine(), &["sub-add", path, "auto"]);
+    }
+
+    pub fn replace_subtitle(&self, video: &str, path: &str) -> Result<String, String> {
+        let command = |args: &[&str]| -> Result<(), String> {
+            let code = mpv_command_args(&self.engine(), args);
+            if code < 0 { Err(format!("mpv no pudo actualizar el subtítulo ({code})")) } else { Ok(()) }
+        };
+        let normalize = |value: &str| value.replace('/', "\\").to_lowercase();
+        let current = self.engine().get_property::<String>("path").unwrap_or_default();
+        if normalize(&current) != normalize(video) {
+            return Err("El vídeo cambió; vuelve a abrir sus subtítulos".into());
+        }
+        let count = self.engine().get_property::<i64>("track-list/count").unwrap_or(0);
+        let mut previous = Vec::new();
+        let mut same = None;
+        for index in 0..count {
+            let prefix = format!("track-list/{index}");
+            if self.engine().get_property::<String>(&format!("{prefix}/type")).unwrap_or_default() != "sub" { continue; }
+            let external = self.engine().get_property::<String>(&format!("{prefix}/external-filename")).unwrap_or_default();
+            let id = self.engine().get_property::<i64>(&format!("{prefix}/id")).unwrap_or(0);
+            if external.is_empty() || id == 0 { continue; }
+            if normalize(&external) == normalize(path) {
+                same = Some(id);
+            } else if same_subtitle_base(&external, path) {
+                previous.push(id);
+            }
+        }
+        if let Some(id) = same {
+            command(&["sub-reload", &id.to_string()])?;
+            command(&["set", "sid", &id.to_string()])?;
+        } else {
+            command(&["sub-add", path, "select"])?;
+        }
+        for id in previous {
+            let _ = mpv_command_args(&self.engine(), &["sub-remove", &id.to_string()]);
+        }
+        let count = self.engine().get_property::<i64>("track-list/count").unwrap_or(0);
+        let mut tracks = Vec::new();
+        for index in 0..count {
+            let prefix = format!("track-list/{index}");
+            let text = |field: &str| self.engine().get_property::<String>(&format!("{prefix}/{field}")).unwrap_or_default();
+            if text("type") != "sub" { continue; }
+            let id = self.engine().get_property::<i64>(&format!("{prefix}/id")).unwrap_or(0);
+            let external = text("external-filename");
+            tracks.push(format!(r#"{{"index":{},"lang":{},"title":{},"external":{},"win_path":{}}}"#,
+                id - 1, crate::study_state::json_string(&text("lang")),
+                crate::study_state::json_string(&text("title")), !external.is_empty(),
+                crate::study_state::json_string(&external)));
+        }
+        self.needs_render.set(true);
+        let sid = self.engine().get_property::<i64>("sid").unwrap_or(0);
+        Ok(format!(r#"{{"sid":{sid},"tracks":[{}]}}"#, tracks.join(",")))
     }
 
     /// Fija una propiedad mpv arbitraria por valor de texto (mpv convierte el tipo):
     /// speed, sub-scale, sub-delay, etc. Un solo comando IPC para varios controles.
     pub fn set_prop(&self, name: &str, val: &str) {
-        let _ = self.mpv.set_property(name, val);
+        if matches!(name, "speed" | "sub-delay" | "sid" | "secondary-sid") {
+            self.cancel_study_phrase();
+        }
+        let _ = self.engine().set_property(name, val);
         self.needs_render.set(true); // reflejar sub-scale/sub-delay/etc. aunque esté en pausa
     }
 
     /// Aplica un tier de Anime4K en vivo con un único cambio de lista. Hacer `clr` + ocho
     /// `append` dejaba hasta ocho recompilaciones intermedias y exponía un pipeline incompleto
     /// durante el cambio; `set` reemplaza la lista entera de forma atómica.
-    pub fn set_shaders(&self, tier: &str) {
+    pub fn set_shaders(&self, tier: &str) -> Result<(), String> {
+        self.leave_rtx(true)?;
         let paths = shader_paths(tier);
-        let rc = mpv_command_args(&self.mpv, &["change-list", "glsl-shaders", "set", &paths]);
+        let rc = mpv_command_args(&self.engine(), &["change-list", "glsl-shaders", "set", &paths]);
         if rc < 0 {
             log_line(&format!("[shaders] no se pudo aplicar tier={tier} rc={rc}"));
-            return;
+            return Err("No se pudo aplicar el perfil de escalado".into());
         }
         *self.tier.borrow_mut() = tier.to_string();
         // (Sin shader de ganancia: distorsionaba el color tras Anime4K —rojo/saturado— y
         // metía un pase extra que lagueaba. El match de brillo con mpv es ahora automático
         // vía el colorspace correcto por contenido, ver apply_content_colorspace.)
         self.needs_render.set(true); // aplicar el tier al frame actual aunque esté en pausa
+        Ok(())
     }
 
     /// Ajuste de gamma del usuario, por el ecualizador NATIVO de mpv (propiedad `gamma`,
@@ -1271,7 +1517,7 @@ impl Player {
         let m = mult.clamp(0.5, 3.0);
         self.bright.set(m);
         let gamma = ((m - 1.0) * 50.0).round().clamp(-100.0, 100.0) as i64;
-        let _ = self.mpv.set_property("gamma", gamma);
+        let _ = self.engine().set_property("gamma", gamma);
         log_line(&format!("[bright] mult={m:.3} -> gamma={gamma}"));
         self.needs_render.set(true);
     }
@@ -1282,7 +1528,7 @@ impl Player {
     pub fn set_sat(&self, mult: f32) {
         let m = mult.clamp(0.5, 3.0);
         let sat = ((m - 1.0) * 50.0).round().clamp(-100.0, 100.0) as i64;
-        let _ = self.mpv.set_property("saturation", sat);
+        let _ = self.engine().set_property("saturation", sat);
         log_line(&format!("[sat] mult={m:.3} -> saturation={sat}"));
         self.needs_render.set(true);
     }
@@ -1398,15 +1644,50 @@ impl Player {
         log_line("---- [params] end ----");
     }
 
+    pub fn start_study(&self, session: String) -> bool {
+        if self.rtx.borrow().is_some() { return false; }
+        self.stop_study();
+        let worker = crate::study::StudyWorker::start(self.mpv.ctx.as_ptr(), session);
+        let started = worker.is_some();
+        *self.study.borrow_mut() = worker;
+        if started { unsafe { SetTimer(self.main_hwnd, crate::study::TIMER_STUDY, 50, None); } }
+        started
+    }
+
+    pub fn study_command(&self, session: &str, command: crate::study::Command) {
+        if let Some(worker) = self.study.borrow().as_ref() {
+            if worker.session == session { worker.send(command); }
+        }
+    }
+
+    pub fn cancel_study_phrase(&self) {
+        if let Some(worker) = self.study.borrow().as_ref() { worker.send(crate::study::Command::Cancel); }
+    }
+
+    pub fn stop_study(&self) {
+        unsafe { let _ = KillTimer(self.main_hwnd, crate::study::TIMER_STUDY); }
+        self.study.borrow_mut().take();
+    }
+
+    pub fn stop_study_session(&self, session: &str) {
+        let matches = self.study.borrow().as_ref().map(|w| w.session == session).unwrap_or(false);
+        if matches { self.stop_study(); }
+    }
+
+    pub fn study_events(&self) -> Vec<String> {
+        self.study.borrow().as_ref().map(|w| w.drain()).unwrap_or_default()
+    }
+
     // Estado para reportar a JS (resume/visto). Se leen por polling en el timer de
     // render, evitando montar el event-loop de mpv (bajo riesgo).
     pub fn time_pos(&self) -> Option<f64> {
-        self.mpv.get_property("time-pos").ok()
+        if self.rtx_request.borrow().is_some() { return None; }
+        self.engine().get_property("time-pos").ok()
     }
     pub fn duration(&self) -> Option<f64> {
-        self.mpv.get_property("duration").ok()
+        self.engine().get_property("duration").ok()
     }
     pub fn paused(&self) -> bool {
-        self.mpv.get_property("pause").unwrap_or(false)
+        self.engine().get_property("pause").unwrap_or(false)
     }
 }

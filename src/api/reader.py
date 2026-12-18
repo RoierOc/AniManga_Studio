@@ -5,6 +5,7 @@ Reader API - Read manga chapters
 
 from flask import Blueprint, jsonify, request
 from pathlib import Path
+import random
 import time
 from decimal import Decimal, InvalidOperation
 
@@ -104,7 +105,7 @@ def _progress_read() -> dict:
 # Guardar la lápida DENTRO de la propia entrada (y no en un mapa aparte tipo `_deleted`) evita
 # inventar un espacio de nombres que podría chocar con una obra que se llame igual.
 #
-# La resolución es el `ts` de la OBRA, no el del capítulo — los marcados legados son
+# ponytail: la resolución es el `ts` de la OBRA, no el del capítulo — los marcados legados son
 # `true` y no llevan hora propia. Basta para el caso real (desmarcar y volver a marcar), y si
 # algún día hiciera falta más fino, el sitio es guardar la hora en `read[cap]` en vez de `true`.
 
@@ -230,8 +231,12 @@ def put_progress():
     incoming = request.get_json(silent=True)
     if not isinstance(incoming, dict):
         return jsonify({'error': 'se esperaba un objeto {obra: progreso}'}), 400
-    merged = merge_progress(_progress_read(), incoming)
+    actual = _progress_read()
+    merged = merge_progress(actual, incoming)
     write_json_atomic(_progress_path(), merged, indent=2, keep_backup=True)
+    if merged != actual:
+        from api.runtime import push_sse_event
+        push_sse_event('manga_progress_changed')
     return jsonify(merged if _quiere_lapidas() else sin_lapidas(merged))
 
 
@@ -338,7 +343,6 @@ def random_chapter():
     if not all_chapters:
         return jsonify({'error': 'No manga in library'})
 
-    import random
     title = random.choice(all_chapters)
 
     images = sorted(series_pages(title))

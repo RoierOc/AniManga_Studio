@@ -185,7 +185,10 @@ onBeforeUnmount(() => {
           <li><span>Manga original</span><i>{{ fmtGB(data.storage.original) }}</i></li>
           <li><span>Escalado 4K</span><i>{{ fmtGB(data.storage.upscaled) }}</i></li>
           <li class="stats__bars-total"><span>Total usado</span><i>{{ fmtGB(data.storage.total) }}</i></li>
-          <li v-if="data.storage.disk_free"><span>Libre en disco</span><i>{{ fmtGB(data.storage.disk_free) }}</i></li>
+          <li v-for="root in data.storage.roots || []" :key="root.id">
+            <span>{{ root.label }} · {{ root.online ? 'libres' : 'no disponible' }}</span>
+            <i>{{ root.online && root.total ? `${fmtGB(root.free)} / ${fmtGB(root.total)}` : '—' }}</i>
+          </li>
         </ul>
       </section>
     </div>
@@ -250,7 +253,7 @@ onBeforeUnmount(() => {
   flex: 1; width: 100%; display: flex; flex-direction: column; justify-content: flex-end;
   gap: 1px; min-height: 0;
 }
-.stats__bar { width: 100%; border-radius: 2px 2px 0 0; min-height: 0; transition: height var(--t-fast); }
+.stats__bar { width: 100%; border-radius: 2px 2px 0 0; min-height: 0; }
 .stats__bar--watch { background: var(--azure-bright); }
 /* --violet, no un morado a mano: el hex de antes (#7c5cff) no era ningún token, así que la
    leyenda y la barra quedaban fuera de la paleta y sordas al tema. */

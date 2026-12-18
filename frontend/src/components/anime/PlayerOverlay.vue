@@ -471,6 +471,9 @@ function teardownMedia() {
   a4kActive.value = false
   window.removeEventListener('resize', updateCanvasRect)
   clearTimeout(restartTimer)
+  clearTimeout(hideTimer)
+  clearTimeout(rippleTimer)
+  clearTimeout(bubbleTimer)
   restartToken++
   streamBase.value = 0
   publishedRel.value = 0
@@ -762,20 +765,19 @@ function onKey(ev) {
   poke()
 }
 
-watch(p, (val) => {
-  if (val) {
-    document.addEventListener('keydown', onKey)
-    document.addEventListener('fullscreenchange', onFsChange)
-    window.addEventListener('pagehide', onPageHide)
-    document.addEventListener('visibilitychange', onVisibility)
-  } else {
+watch(() => !!p.value, (open, _, onCleanup) => {
+  if (!open) return
+  document.addEventListener('keydown', onKey)
+  document.addEventListener('fullscreenchange', onFsChange)
+  window.addEventListener('pagehide', onPageHide)
+  document.addEventListener('visibilitychange', onVisibility)
+  onCleanup(() => {
     document.removeEventListener('keydown', onKey)
     document.removeEventListener('fullscreenchange', onFsChange)
     window.removeEventListener('pagehide', onPageHide)
     document.removeEventListener('visibilitychange', onVisibility)
-    teardownMedia()
-  }
-})
+  })
+}, { immediate: true })
 onBeforeUnmount(() => { if (p.value) sendProgress(false, true, true); teardownMedia() })
 
 const fmt = (s) => {

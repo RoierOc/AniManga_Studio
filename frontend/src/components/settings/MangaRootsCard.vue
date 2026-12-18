@@ -22,7 +22,7 @@ const explorando = ref(false)
 
 /* Se rellena con la ruta de WINDOWS (`D:\Manga`): es la que el usuario reconoce, y `roots.py`
  * la traduce con `wslpath`. La de Linux se guardaría igual, pero al leerla nadie sabría si
- * `/Manga_Upscaler_project/…` está en D: o dentro del disco virtual de WSL — que es C:. */
+ * `/opt/animanga/…` está en D: o dentro del disco virtual de WSL — que es C:. */
 function elegida({ path, win }) {
   nueva.value = win || path
   abierto.value = true

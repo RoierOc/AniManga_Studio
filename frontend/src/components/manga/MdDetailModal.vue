@@ -31,7 +31,7 @@ useModal(() => !!d.value, () => store.closeDetail(), modalEl)
 
 <template>
   <Teleport to="body">
-    <Transition name="modal">
+    <Transition name="modal" appear>
       <div v-if="d" class="ov" @click.self="store.closeDetail()">
         <div class="modal" ref="modalEl">
           <button class="modal__x" @click="store.closeDetail()"><Icon name="close" :size="18" /></button>

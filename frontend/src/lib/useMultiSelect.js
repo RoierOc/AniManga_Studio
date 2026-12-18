@@ -47,6 +47,12 @@ export function createMultiSelect(order) {
     selected.value = s
   }
 
+  function activate(key, ev) {
+    if (ev.detail !== 0) return
+    down(key, ev)
+    endPaint()
+  }
+
   // mousedown (no click): hay que empezar a pintar ANTES de soltar el botón.
   function down(key, ev) {
     if (ev?.shiftKey && lastTouched.value != null) {
@@ -75,7 +81,7 @@ export function createMultiSelect(order) {
 
   function endPaint() { painting.value = null }
 
-  return { selected, count, active, has, down, over, set, clear, all, endPaint }
+  return { selected, count, active, has, activate, down, over, set, clear, all, endPaint }
 }
 
 export function useMultiSelect(order) {

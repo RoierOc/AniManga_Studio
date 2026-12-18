@@ -10,6 +10,8 @@ const props = defineProps({
   sources: { type: Array, default: () => [] },   // [{sourceKind,sourceId,mangaId,sourceName,sourceLang,chapters[],count,completeness,quality}]
   assigned: { type: Object, default: () => ({}) }, // {chapterNorm: {sourceId,mangaId,...}}
   totalKnownChapters: { type: Number, default: 0 },
+  readOnly: Boolean,
+  language: { type: String, default: '' },
 })
 const emit = defineEmits(['assign-range', 'select-source'])
 
@@ -18,6 +20,8 @@ const ROW_GAP = 3
 const PAD_L = 4
 const canvasEl = ref(null)
 const wrapEl = ref(null)
+const topScrollEl = ref(null)
+const scrollEl = ref(null)
 const colWidth = ref(6)
 const drag = ref(null)       // { rowIdx, startCol, endCol }
 const hoverInfo = ref(null)  // { x, y, text }
@@ -49,7 +53,12 @@ function cellKind(src, col) {
   return isAssigned ? 'assigned' : 'alt'
 }
 
-const rows = computed(() => props.sources.map(s => ({ ...s, chaptersSet: new Set(s.chapters) })))
+const rows = computed(() => props.sources.filter(s => !props.language || s.sourceLang === props.language).map(s => ({ ...s, chaptersSet: new Set(s.chapters) })))
+const canvasWidth = computed(() => chapterCols.value * colWidth.value + PAD_L)
+function syncScroll(event) {
+  const other = event.target === topScrollEl.value ? scrollEl.value : topScrollEl.value
+  if (other && other.scrollLeft !== event.target.scrollLeft) other.scrollLeft = event.target.scrollLeft
+}
 
 // `ctx.fillStyle` de un <canvas> NO entiende `var(--token)` (las custom properties solo se
 // resuelven dentro de la cascada CSS del DOM, no en el contexto 2D) — asignar un string con
@@ -110,6 +119,7 @@ function coordsToCell(evt) {
 }
 
 function onMouseDown(evt) {
+  if (props.readOnly) return
   const hit = coordsToCell(evt)
   if (!hit) return
   drag.value = { rowIdx: hit.rowIdx, startCol: hit.col, endCol: hit.col }
@@ -154,19 +164,25 @@ onMounted(() => {
 })
 onBeforeUnmount(() => { if (ro) ro.disconnect() })
 watch(() => [props.sources, props.assigned, props.totalKnownChapters], () => nextTick(draw), { deep: true })
+watch(() => props.language, () => { drag.value = null; hoverInfo.value = null; nextTick(draw) })
 </script>
 
 <template>
-  <div class="cvg" ref="wrapEl">
+  <div class="cvg" :class="{ 'cvg--readonly': readOnly }" ref="wrapEl">
     <div class="cvg__rows">
       <div v-for="s in rows" :key="sourceKey(s)" class="cvg__rowlabel" :style="{ height: ROW_H + 'px', marginBottom: ROW_GAP + 'px' }">
-        <span class="cvg__name">{{ s.sourceName }}</span>
-        <span class="cvg__meta">{{ s.count }} cap.<template v-if="s.completeness != null"> · {{ Math.round(s.completeness * 100) }}%</template></span>
+        <span class="cvg__name" :data-tip="s.sourceName">{{ s.sourceName }}</span>
+        <span class="cvg__meta">{{ s.count }} cap.<template v-if="s.completeness != null && s.completeness <= 1"> · {{ Math.round(s.completeness * 100) }}%</template></span>
       </div>
     </div>
-    <div class="cvg__scroll">
+    <div class="cvg__body">
+    <div ref="topScrollEl" class="cvg__topscroll" role="region" aria-label="Desplazamiento horizontal de cobertura" tabindex="0" @scroll="syncScroll">
+      <div :style="{ width: canvasWidth + 'px' }" class="cvg__scrollspace" />
+    </div>
+    <div ref="scrollEl" class="cvg__scroll" @scroll="syncScroll">
       <canvas ref="canvasEl" class="cvg__canvas"
         @mousedown="onMouseDown" @mousemove="onMouseMoveCanvas" @mouseup="onMouseUp" @mouseleave="onMouseLeave" />
+    </div>
     </div>
     <div v-if="hoverInfo" class="cvg__tip" :style="{ left: hoverInfo.x + 12 + 'px', top: hoverInfo.y + 12 + 'px' }">{{ hoverInfo.text }}</div>
   </div>
@@ -174,11 +190,15 @@ watch(() => [props.sources, props.assigned, props.totalKnownChapters], () => nex
 
 <style scoped>
 .cvg { display: flex; gap: var(--s-2); align-items: flex-start; }
-.cvg__rows { display: flex; flex-direction: column; flex-shrink: 0; width: 9rem; }
+.cvg__rows { display: flex; flex-direction: column; flex-shrink: 0; width: 9rem; padding-top: calc(1rem + var(--s-2)); }
 .cvg__rowlabel { display: flex; flex-direction: column; justify-content: center; font-size: var(--fs-2xs); overflow: hidden; }
 .cvg__name { color: var(--ink); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .cvg__meta { color: var(--ink-faint); font-family: var(--font-mono); }
-.cvg__scroll { overflow-x: auto; flex: 1; min-width: 0; }
+.cvg__body { flex: 1; min-width: 0; }
+.cvg__topscroll { overflow-x: auto; overflow-y: hidden; height: 1rem; margin-bottom: var(--s-2); }
+.cvg__scrollspace { height: 1px; }
+.cvg__scroll { overflow-x: auto; min-width: 0; }
+.cvg--readonly .cvg__canvas { cursor: default; }
 .cvg__canvas { display: block; cursor: crosshair; }
 .cvg__tip { position: fixed; z-index: 50; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm);
   padding: 3px 0.5rem; font-size: var(--fs-2xs); color: var(--ink); pointer-events: none; white-space: nowrap; }

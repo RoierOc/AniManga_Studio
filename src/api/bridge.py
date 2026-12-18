@@ -36,7 +36,7 @@ from api.runtime import cache_get, cache_set, manga_dir
 bridge_bp = Blueprint("bridge", __name__)
 
 _AL = "https://graphql.anilist.co"
-_TTL = 24 * 3600          # un día: una adaptación no se anuncia dos veces en una tarde
+_TTL = 7 * 24 * 3600     # relaciones estables; la pertenencia a biblioteca se calcula aparte
 
 # `type` es el del NODO relacionado, no el de la obra: pidiendo un manga, su adaptación es ANIME.
 _Q = """query($id:Int,$type:MediaType){Media(id:$id,type:$type){

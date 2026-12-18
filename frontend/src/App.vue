@@ -1,32 +1,39 @@
 <script setup>
 import { computed, onErrorCaptured, ref, watch, onMounted, onUnmounted } from 'vue'
 import { useUiStore, VIEWS } from '@/stores/ui'
+import { useSubBatchStore } from '@/stores/subbatch'
+import { useNovelsStore } from '@/stores/novels'
+import { useMangadexStore } from '@/stores/mangadex'
 import { useMangaStore } from '@/stores/manga'
 import { lazyView, esFalloDeChunk } from '@/lib/lazyView'
 import { useAnimeStore } from '@/stores/anime'
 import Icon from '@/components/ui/Icon.vue'
+import { usePrisma } from '@/lib/usePrisma'
 import Sidebar from '@/components/layout/Sidebar.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import TitleBar from '@/components/layout/TitleBar.vue'
 import { isNative, onMessage } from '@/lib/nativeBridge'
 import { useDocTitle } from '@/lib/docTitle'
 import { useTaskbarProgress } from '@/lib/taskbar'
+import { useEpisodePreviewWarmup } from '@/lib/animeHover'
 import { supportsVT } from '@/lib/vt'
 import Toaster from '@/components/ui/Toaster.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
 import TagPicker from '@/components/ui/TagPicker.vue'
 import FileDropZone from '@/components/ui/FileDropZone.vue'
 import ActivityDrawer from '@/components/ui/ActivityDrawer.vue'
-import ShortcutsModal from '@/components/ui/ShortcutsModal.vue'
-import Retrospective from '@/views/home/Retrospective.vue'
+const ShortcutsModal = lazyView(() => import('@/components/ui/ShortcutsModal.vue'))
+const Retrospective = lazyView(() => import('@/views/home/Retrospective.vue'))
 import CommandPalette from '@/components/ui/CommandPalette.vue'
+import MangaNav from '@/components/manga/MangaNav.vue'
 import MangaModal from '@/components/manga/MangaModal.vue'
-import MdDetailModal from '@/components/manga/MdDetailModal.vue'
+const MdDetailModal = lazyView(() => import('@/components/manga/MdDetailModal.vue'))
 import Reader from '@/components/manga/Reader.vue'
 import NovelReader from '@/components/manga/NovelReader.vue'
-import NovelModal from '@/components/manga/NovelModal.vue'
-import NovelBrowse from '@/components/manga/NovelBrowse.vue'
-import SubBatchModal from '@/components/subtitle/SubBatchModal.vue'
+const NovelModal = lazyView(() => import('@/components/manga/NovelModal.vue'))
+const NovelBrowse = lazyView(() => import('@/components/manga/NovelBrowse.vue'))
+const TaskDetailDialog = lazyView(() => import('@/components/ui/TaskDetailDialog.vue'))
+const SubBatchModal = lazyView(() => import('@/components/subtitle/SubBatchModal.vue'))
 // Player WEB (legado): lazy — arrastra hls.js + jassub (+wasm), y en la app nativa no se usa
 // nunca. Eager metía ~medio MB en el chunk de entrada de cada arranque.
 const PlayerOverlay = lazyView(() => import('@/components/anime/PlayerOverlay.vue'))
@@ -48,13 +55,38 @@ const ExploreView  = lazyView(() => import('@/views/ExploreView.vue'))
 const DiscoverView = lazyView(() => import('@/views/manga/Discover.vue'))
 const WorkshopView = lazyView(() => import('@/views/WorkshopView.vue'))
 const ActivityView = lazyView(() => import('@/views/ActivityView.vue'))
+const HistoryCalendar = lazyView(() => import('@/views/HistoryCalendar.vue'))
 const MediaView    = lazyView(() => import('@/views/media/MediaStudio.vue'))
 const AnimeStudio  = lazyView(() => import('@/views/anime/AnimeStudio.vue'))
 const SettingsView = lazyView(() => import('@/views/SettingsView.vue'))
 const KitchenView  = lazyView(() => import('@/views/KitchenView.vue'))
 
+const prisma = usePrisma()
+const compact = window.matchMedia('(max-width: 860px)')
+const narrow = ref(compact.matches)
+const horizontal = computed(() => prisma.value && !narrow.value)
+const palette = ref(null)
+function onResize() { narrow.value = compact.matches }
+compact.addEventListener('change', onResize)
+onUnmounted(() => compact.removeEventListener('change', onResize))
+watch(horizontal, () => { ui.sidebarMobileOpen = false })
+
 const ui = useUiStore()
 const manga = useMangaStore()
+const novels = useNovelsStore()
+const dex = useMangadexStore()
+const batches = useSubBatchStore()
+// El seguimiento SSE permanece activo incluso antes de abrir el panel de subtítulos.
+watch(() => manga.subtitleBatches, jobs => batches.syncBatches(jobs), { immediate: true })
+
+// Una vez abiertos, conservan su estado, transición de salida y restauración del foco.
+const afterFirstOpen = source => computed(previous => previous || !!source())
+const showBatchPanel = afterFirstOpen(() => batches.open)
+const showDexPanel = afterFirstOpen(() => dex.detail)
+const showNovelPanel = afterFirstOpen(() => novels.detail)
+const showNovelBrowse = afterFirstOpen(() => novels.browseOpen)
+const showShortcuts = afterFirstOpen(() => ui.showShortcuts)
+const showTaskDetail = afterFirstOpen(() => ui.activityTask)
 
 // La ventana (y con ella la barra de tareas y Alt-Tab) dice QUÉ estás haciendo, no sólo cómo se
 // llama la app. Ver lib/docTitle.js.
@@ -75,8 +107,11 @@ if (native) document.documentElement.classList.add('native-shell')
 // barra de título SOLO en fullscreen; mientras la ventana esté normal la barra queda por
 // encima de los overlays inmersivos (lector/player) para poder arrastrar la ventana.
 const _anime = useAnimeStore()
+useEpisodePreviewWarmup(() => _anime.continueWatching,
+  () => !manga.current && !_anime.loading && !_anime.nativePlayer && !_anime.player,
+  () => ui.hiddenModeActive)
 watch(
-  () => ui.fullscreen || !!_anime.nativePlayer?.fullscreen,
+  () => ui.fullscreen || _anime.nativeFullscreen,
   (fs) => document.documentElement.classList.toggle('native-fs', fs),
   { immediate: true },
 )
@@ -89,7 +124,7 @@ function onGlobalKey(e) {
     e.preventDefault()
     try {
       const a = useAnimeStore()
-      if (a.nativePlayer) { a.toggleNativeFullscreen(); return }
+      if (a.nativePlayer || a.nativeFullscreen) { a.toggleNativeFullscreen(); return }
     } catch {}
     ui.toggleFullscreen()
     return
@@ -152,7 +187,7 @@ onUnmounted(() => {
 // defensive fallback and should never render in normal use.
 const meta = computed(() => VIEWS.flatMap(g => g.items).find(i => i.id === ui.currentView))
 
-const VIEW_COMPONENTS = { home: HomeView, library: LibraryHub, discover: DiscoverView, explore: ExploreView, workshop: WorkshopView, activity: ActivityView, anime: AnimeStudio, media: MediaView, settings: SettingsView, kitchen: KitchenView }
+const VIEW_COMPONENTS = { home: HomeView, library: LibraryHub, discover: DiscoverView, explore: ExploreView, workshop: WorkshopView, activity: ActivityView, historyCalendar: HistoryCalendar, anime: AnimeStudio, media: MediaView, settings: SettingsView, kitchen: KitchenView }
 const activeComponent = computed(() => VIEW_COMPONENTS[ui.currentView] || null)
 
 // Error boundary: a render error in any view/modal shows a recoverable panel instead of
@@ -179,7 +214,7 @@ watch(() => ui.currentView, () => { crash.value = null })
 <template>
   <div class="shell">
     <TitleBar v-if="native" />
-    <Sidebar />
+    <Sidebar v-if="!horizontal" />
     <div
       v-if="ui.sidebarMobileOpen"
       class="scrim-mobile"
@@ -187,8 +222,11 @@ watch(() => ui.currentView, () => { crash.value = null })
     />
 
     <div class="shell__main">
-      <TopBar />
+      <TopBar :horizontal="horizontal">
+        <Sidebar v-if="horizontal" horizontal @search="palette?.show()" />
+      </TopBar>
       <main class="shell__content">
+        <MangaNav v-if="ui.currentView === 'discover' || ui.currentView === 'explore'" />
         <div v-if="crash" class="crash">
           <div class="crash__glyph"><Icon name="alert" :size="38" /></div>
           <h2>Algo salió mal en esta vista</h2>
@@ -221,18 +259,19 @@ watch(() => ui.currentView, () => { crash.value = null })
     <!-- La ficha de MangaDex (con «Añadir a la biblioteca») vivía DENTRO de Explorar, así que sólo
          se podía añadir una obra estando allí. Ahora es global: el puente manga⇄anime la abre
          desde la ficha de un anime sin sacarte de donde estás. -->
-    <MdDetailModal />
+    <MdDetailModal v-if="showDexPanel" />
     <Reader />
-    <NovelModal />
-    <NovelBrowse />
-    <SubBatchModal />
+    <NovelModal v-if="showNovelPanel" />
+    <NovelBrowse v-if="showNovelBrowse" />
+    <SubBatchModal v-if="showBatchPanel" />
+    <TaskDetailDialog v-if="showTaskDetail" />
     <NovelReader />
     <!-- Solo se monta (y se descarga su chunk) cuando de verdad se abre el player web. -->
     <PlayerOverlay v-if="_anime.player" />
     <NativePlayerOverlay />
     <ActivityDrawer />
-    <CommandPalette />
-    <ShortcutsModal />
+    <CommandPalette ref="palette" />
+    <ShortcutsModal v-if="showShortcuts" />
     <Retrospective v-if="ui.showRetro" @close="ui.showRetro = false" />
     <ConfirmDialog />
     <TagPicker />
@@ -248,7 +287,7 @@ watch(() => ui.currentView, () => { crash.value = null })
 .shell__content { flex: 1; }
 
 .scrim-mobile {
-  position: fixed; inset: 0; z-index: 35;
+  position: fixed; inset: 0; z-index: calc(var(--z-topbar) + 1);
   background: rgba(7, 10, 18, 0.6); backdrop-filter: blur(2px);
   animation: fade var(--t-base);
 }

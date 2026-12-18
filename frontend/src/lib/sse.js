@@ -1,6 +1,7 @@
 /* Single shared EventSource to /api/status/stream.
 
-   The backend pushes ONE aggregated message every 500ms:
+   The backend checks every 500ms and sends aggregated status only on change
+   (or alongside bus events), with a heartbeat after 15s of silence:
      { downloads: {...}, upscale: {...}, exports: {...}, events?: [{seq,type,...}] }
 
    - Aggregated status (downloads/upscale/exports) → onStatus() subscribers.
@@ -46,13 +47,13 @@ function ensure() {
         sseState.value = 'down'
         return
       }
-      const hasStatus = ['downloads', 'upscale', 'exports', 'transplant', 'subtitles', 'subtitle_batches', 'anime_upscale']
+      const hasStatus = ['downloads', 'upscale', 'exports', 'transplant', 'subtitles', 'subtitle_batches', 'anime_upscale', 'anime_moves']
         .some(key => Object.prototype.hasOwnProperty.call(data, key))
       if (!hasStatus && !Array.isArray(data.events) && data.hb !== 1) return
       _alive()
 
       // Aggregated status snapshot
-      if (data.downloads || data.upscale || data.exports || data.transplant || data.subtitles || data.subtitle_batches || data.anime_upscale) {
+      if (data.downloads || data.upscale || data.exports || data.transplant || data.subtitles || data.subtitle_batches || data.anime_upscale || data.anime_moves) {
         statusListeners.forEach(fn => { try { fn(data) } catch (_) {} })
       }
       // Event bus

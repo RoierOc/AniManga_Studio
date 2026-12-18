@@ -31,18 +31,25 @@ useModal(() => !!m.value, () => store.subTrackModal = null, modalEl)
           </header>
 
           <div class="modal__body">
+            <p v-if="m.translation && (m.tracks.length || m.externalTracks.length)" class="missing">Traducción: {{ m.translation.label }} · {{ m.translation.model }}</p>
+            <p v-if="m.policy === 'solo_ia'" class="note" role="status">Solo IA · Sin búsquedas web. Elige una pista incrustada para traducir.</p>
+            <p v-if="m.policy === 'solo_ia' && !m.tracks.length" class="missing" role="status">No hay pistas incrustadas de texto disponibles para traducir.</p>
             <!-- Español que YA viene dentro del archivo. Va primero y sin botón a propósito: no
                  hay nada que hacer, el player lo elige solo por `slang`. Antes salía en la lista
                  de "traducir" y te invitaba a traducir español a español. -->
             <section v-if="m.embeddedSpanish?.length">
-              <h3 class="sec"><Icon name="check" :size="13" /> Ya en el archivo · no hay que hacer nada</h3>
+              <h3 class="sec"><Icon name="check" :size="13" /> Pistas españolas del vídeo</h3>
               <div v-for="t in m.embeddedSpanish" :key="'emb' + t.sub_index" class="trk trk--have">
                 <span class="trk__lang">{{ (t.language || 'spa').toUpperCase().slice(0,3) }}</span>
                 <span class="trk__name">{{ t.title || `Pista ${t.sub_index + 1}` }} <em>{{ t.codec }}</em></span>
                 <span class="trk__src">incrustado</span>
               </div>
-              <p class="note">El reproductor la selecciona sola (prioriza latino). Traducir con IA
-                crearía otra pista, probablemente peor que ésta.</p>
+              <p class="note">Puedes elegir otra versión si no sincroniza. Las pistas originales del vídeo se conservan.</p>
+            </section>
+            <section v-if="m.managedSubtitle && !m.onPick">
+              <h3 class="sec">Subtítulo externo de la app</h3>
+              <p class="note">Elegir otra versión sustituye este archivo, no los subtítulos incrustados.</p>
+              <button class="trk" @click="store.reinjectSub(m.anime, m.ep)"><Icon name="refresh" :size="14" /><span class="trk__name">Recargar subtítulo actual</span></button>
             </section>
 
             <!-- Ready-made Spanish subs: inject directly -->
@@ -61,8 +68,8 @@ useModal(() => !!m.value, () => store.subTrackModal = null, modalEl)
             <section v-if="m.tracks.length">
               <h3 class="sec"><Icon name="spark" :size="13" /> Traducir pista incrustada (IA)</h3>
               <!-- OJO: se manda `sub_index` (índice ENTRE SUBTÍTULOS: 0,1,2…), NO `index` (índice
-                   absoluto del stream en el MKV: 2,3,4…). Mandar `index` confundía los dos espacios
-                   y podía traducir una pista de otro idioma con el mismo número. -->
+                   absoluto del stream en el MKV: 2,3,4…). Mandar `index` hacía que pedir la pista
+                   inglesa (index 2) tradujera la ÁRABE (sub_index 2) — ver PENDING_BUGS. -->
               <button v-for="t in m.tracks" :key="'t' + t.sub_index" class="trk"
                       @click="m.onPick ? m.onPick({ kind: 'track', sub_index: t.sub_index, language: t.language }) : store.startTranslate(m.anime, m.ep, t.sub_index)">
                 <span class="trk__lang">{{ (t.language || 'und').toUpperCase().slice(0,3) }}</span>
@@ -98,7 +105,7 @@ useModal(() => !!m.value, () => store.subTrackModal = null, modalEl)
 </template>
 
 <style scoped>
-.ov { position: fixed; inset: 0; z-index: var(--z-modal); display: grid; place-items: center; padding: var(--s-5); background: rgba(7,10,18,.72); backdrop-filter: blur(8px); }
+.ov { position: fixed; inset: 0; z-index: calc(var(--z-modal) + 5); display: grid; place-items: center; padding: var(--s-5); background: rgba(7,10,18,.72); backdrop-filter: blur(8px); }
 .modal { position: relative; width: min(35rem, 100%); max-height: 86vh; display: flex; flex-direction: column; background: var(--glass-strong); border: 1px solid var(--line-2); border-radius: var(--r-lg); box-shadow: var(--shadow-xl); overflow: hidden; }
 .modal__x { position: absolute; top: var(--s-3); right: var(--s-3); width: 2rem; height: 2rem; display: grid; place-items: center; border-radius: var(--r-sm); color: var(--ink-soft); background: var(--surface); border: 1px solid var(--line); }
 .modal__head { padding: var(--s-5) var(--s-5) var(--s-3); border-bottom: 1px solid var(--line); }

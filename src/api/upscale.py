@@ -3,7 +3,9 @@
 Upscale API - single GPU worker thread with tile batching.
 """
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file, abort
+from api.model_previews import preview_catalog, preview_path
+from api.upscale_profiles import job_settings
 from pathlib import Path
 import re
 import threading
@@ -127,6 +129,8 @@ def _load_model_registry() -> dict:
 
 MODEL_REGISTRY = _load_model_registry()
 _active_model_key = ['eula' if 'eula' in MODEL_REGISTRY else next(iter(MODEL_REGISTRY), 'eula')]
+# El modelo residente cambia con cada trabajo; no es la preferencia general.
+_general_model_key = [_active_model_key[0]]
 
 COLOR_DIFF_THRESHOLD = int(os.environ.get("COLOR_DIFF_THRESHOLD", "15"))
 COLOR_PIXEL_FRACTION = float(os.environ.get("COLOR_PIXEL_FRACTION", "0.10"))
@@ -154,7 +158,7 @@ _FULL_THROTTLE_MS = 0
 _gpu_throttle_ms = [GPU_THROTTLE_MS]   # mutable; worker reads this after each batch
 _gpu_tile_throttle_ms = [0]            # mutable; worker reads this between tiles
 
-# Un único lock cubre modelo, throttling, worker y buffers por capítulo; separar
+# ponytail: un único lock cubre modelo, throttling, worker y buffers por capítulo; separar
 # locks por modelo sólo tendría sentido si se admite más de un dispositivo GPU.
 _gpu_job_lock = threading.Lock()
 
@@ -320,7 +324,7 @@ def _gpu_worker_loop():
         import torch._inductor.config as _ind_cfg
         _ind_cfg.fx_graph_cache = True
         # Usar directorio persistente en lugar de /tmp (que se borra al reiniciar WSL)
-        os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', '/root/.cache/torchinductor')
+        os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', str(Path.home() / '.cache' / 'torchinductor'))
 
         # Load all models for the active key
         active_key = _active_model_key[0]
@@ -669,6 +673,11 @@ def set_upscale_status(task_id, status):
     payload.setdefault('task_id', task_id)
     old = upscale_status.get(task_id, {})
     old_status = old.get('status')
+    # El worker publica contadores parciales. Conservar la obra sin arrastrar errores de otro intento.
+    if old_status in _UPSCALE_IN_FLIGHT:
+        for field in ('title', 'chapter', 'color', 'repair'):
+            if field in old:
+                payload.setdefault(field, old[field])
     # Stamp completion time once, on entering a terminal state — feeds the Activity history.
     if payload.get('status') in ('done', 'complete', 'error', 'cancelled', 'interrupted'):
         payload.setdefault('ended_at', old.get('ended_at') or time.time())
@@ -748,15 +757,14 @@ def repair_chapter():
         data = request.get_json()
         title = data.get('title')
         chapter = data.get('chapter')
-        mode = _mode_from(data)
-        with _gpu_worker_lock:
-            model_key = _active_model_key[0]
-
         if not title or chapter is None:
             return jsonify({'status': 'error', 'message': 'title and chapter required'}), 400
 
         from api.library import find_manga_folder
         actual_folder = find_manga_folder(title)
+        settings = job_settings(actual_folder, data, _general_model_key[0])
+        model_key = settings['model']
+        mode = 'eco' if settings['eco'] else 'full'
         input_folder, output_folder = _folders_for(actual_folder)
 
         # "No está en NINGÚN disco" es lo único que es un 404 aquí. Mirar si existe en UNA
@@ -793,7 +801,7 @@ def repair_chapter():
 
         _clear_status_files(upscale_id)
         set_upscale_status(upscale_id, {
-            'status': 'upscaling',
+            'status': 'upscaling', 'waiting': True,
             'current': 0,
             'progress': 0,
             'total': len(missing_images),
@@ -818,6 +826,8 @@ def repair_chapter():
             'task_id': upscale_id,
             'repair': True,
         })
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
@@ -826,10 +836,20 @@ def repair_chapter():
 def get_models():
     """List available models and which is active."""
     return jsonify({
-        'active': _active_model_key[0],
+        'active': _general_model_key[0],
         'models': {k: v['label'] for k, v in MODEL_REGISTRY.items()},
         'color': {k: bool(v.get('color')) for k, v in MODEL_REGISTRY.items()},
+        'available': {k: bool(v['models']) and all(Path(m['file']).is_file() for m in v['models']) for k, v in MODEL_REGISTRY.items()},
+        'previews': preview_catalog(MODEL_REGISTRY),
     })
+
+
+@upscale_bp.route('/preview/<key>/<view>/<side>', methods=['GET'])
+def get_model_preview(key, view, side):
+    path = preview_path(key, view, side) if key in MODEL_REGISTRY else None
+    if path is None:
+        abort(404)
+    return send_file(path, mimetype='image/webp', conditional=True, max_age=86400)
 
 
 @upscale_bp.route('/set_model', methods=['POST'])
@@ -849,6 +869,8 @@ def set_model():
         return jsonify({'status': 'busy', 'message': 'Hay un escalado en curso; cambia el modelo al terminar.'}), 409
     try:
         ok, message = _switch_model(key)
+        if ok:
+            _general_model_key[0] = key
     finally:
         _gpu_job_lock.release()
     if not ok:
@@ -900,15 +922,17 @@ def start_upscale_chapter(data):
     try:
         title = data.get('title')
         chapter = data.get('chapter')
-        mode = _mode_from(data)
         fast_mode = _fast_from(data)
 
         if not title or chapter is None:
             return {'status': 'error', 'message': 'title required'}, 400
 
-        with _gpu_worker_lock:
-            model_key = _active_model_key[0]
-        cfg = MODEL_REGISTRY.get(model_key, MODEL_REGISTRY['eula'])
+        from api.library import find_manga_folder
+        actual_folder = find_manga_folder(title)
+        settings = job_settings(actual_folder, data, _general_model_key[0])
+        model_key = settings['model']
+        mode = 'eco' if settings['eco'] else 'full'
+        cfg = MODEL_REGISTRY[model_key]
         missing = [m['file'] for m in cfg['models'] if not Path(m['file']).exists()]
         if missing:
             return {
@@ -917,8 +941,6 @@ def start_upscale_chapter(data):
                 'missing_paths': missing,
             }, 404
 
-        from api.library import find_manga_folder
-        actual_folder = find_manga_folder(title)
         input_folder, output_folder = _folders_for(actual_folder)
         output_folder.mkdir(parents=True, exist_ok=True)
 
@@ -985,7 +1007,7 @@ def start_upscale_chapter(data):
         _clear_status_files(upscale_id)
 
         set_upscale_status(upscale_id, {
-            'status': 'upscaling',
+            'status': 'upscaling', 'waiting': True,
             'current': 0,
             'progress': 0,
             'total': total,
@@ -1006,6 +1028,8 @@ def start_upscale_chapter(data):
         ).start()
 
         return {'status': 'started', 'total': total, 'chapter': chapter_norm, 'upscale_id': upscale_id, 'task_id': upscale_id, 'async': True, 'mode': mode, 'resumed': skipped_already > 0, 'skipped_existing': skipped_already}, 200
+    except ValueError as e:
+        return {'status': 'error', 'message': str(e)}, 400
     except Exception as e:
         return {'status': 'error', 'message': str(e)}, 500
 
@@ -1076,9 +1100,9 @@ def _chapter_norm_of(filename):
     return normalize_chapter(m.group(1))
 
 
-def _run_color_job(input_folder, output_folder, images, upscale_id, chapter_norms, model_key):
+def _run_color_job(input_folder, output_folder, images, upscale_id, chapter_norms, model_key, eco=False):
     run_upscale_chapter(input_folder, output_folder, images, upscale_id,
-                        model_key=model_key, color_chapters=chapter_norms)
+                        model_key=model_key, color_chapters=chapter_norms, eco=eco)
 
 
 def _measure_page_color(path):
@@ -1113,7 +1137,7 @@ def _detect_color(candidates):
     return out
 
 
-def _start_color(actual_folder, input_folder, output_folder, images, chapter_norms, id_suffix, model_key):
+def _start_color(actual_folder, input_folder, output_folder, images, chapter_norms, id_suffix, model_key, eco=False):
     """Arranca el hilo de escalado a color con estado inicial. Devuelve (json, code).
     `chapter_norms` = lista de capítulos tocados (uno en el flujo por capítulo, varios en el
     masivo); se usa para borrar/escribir los marcadores '.color_done_<cap>'."""
@@ -1128,14 +1152,14 @@ def _start_color(actual_folder, input_folder, output_folder, images, chapter_nor
     output_folder.mkdir(parents=True, exist_ok=True)
     _clear_status_files(upscale_id)
     set_upscale_status(upscale_id, {
-        'status': 'upscaling', 'current': 0, 'progress': 0, 'total': len(images),
+        'status': 'upscaling', 'waiting': True, 'current': 0, 'progress': 0, 'total': len(images),
         'percent': 0, 'title': actual_folder,
         'chapter': chapter_norms[0] if len(chapter_norms) == 1 else 'todo',
         'model': MODEL_REGISTRY[model_key]['label'], 'scale': _gpu_scale[0], 'color': True,
     })
     threading.Thread(
         target=_run_color_job,
-        args=(input_folder, output_folder, images, upscale_id, chapter_norms, model_key),
+        args=(input_folder, output_folder, images, upscale_id, chapter_norms, model_key, eco),
         daemon=True,
     ).start()
     return {'status': 'started', 'total': len(images), 'task_id': upscale_id,
@@ -1143,20 +1167,20 @@ def _start_color(actual_folder, input_folder, output_folder, images, chapter_nor
 
 
 def _color_ctx(data):
-    """Resuelve (actual_folder, input_folder, output_folder, model_key) o (None, error, code)."""
+    """Captura carpeta, modelo y modo antes de encolar páginas a color."""
     title = data.get('title')
     if not title:
         return None, ({'status': 'error', 'message': 'title requerido'}, 400)
-    color_default = next((k for k, v in MODEL_REGISTRY.items() if v.get('color')), _active_model_key[0])
-    model_key = data.get('model') or color_default
-    if not MODEL_REGISTRY.get(model_key, {}).get('color'):
-        return None, ({'status': 'error', 'message': f'{model_key} no es un modelo a color'}, 400)
     from api.library import find_manga_folder
     actual_folder = find_manga_folder(title)
+    try:
+        settings = job_settings(actual_folder, data, _general_model_key[0], color=True)
+    except ValueError as error:
+        return None, ({'status': 'error', 'message': str(error)}, 400)
     input_folder, output_folder = _folders_for(actual_folder)
     if not series_dirs(actual_folder):
         return None, ({'status': 'error', 'message': 'Folder not found'}, 404)
-    return (actual_folder, input_folder, output_folder, model_key), None
+    return (actual_folder, input_folder, output_folder, settings['color_model'], settings['eco']), None
 
 
 @upscale_bp.route('/color_pages', methods=['GET'])
@@ -1242,14 +1266,14 @@ def upscale_pages():
         ctx, err = _color_ctx(data)
         if err:
             return jsonify(err[0]), err[1]
-        actual_folder, input_folder, output_folder, model_key = ctx
+        actual_folder, input_folder, output_folder, model_key, eco = ctx
         chapter_norm, prefix = _color_prefix(chapter)
         wanted = {p if isinstance(p, str) else str(p) for p in pages}
         images = [p for p in _pages_for(actual_folder, prefix) if p.name in wanted]
         if not images:
             return jsonify({'status': 'error', 'message': 'Ninguna de las páginas elegidas existe'}), 404
         body, code = _start_color(actual_folder, input_folder, output_folder, images,
-                                  [chapter_norm], chapter_norm + '_color', model_key)
+                                  [chapter_norm], chapter_norm + '_color', model_key, eco)
         return jsonify(body), code
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -1268,7 +1292,7 @@ def upscale_pages_multi():
         ctx, err = _color_ctx(data)
         if err:
             return jsonify(err[0]), err[1]
-        actual_folder, input_folder, output_folder, model_key = ctx
+        actual_folder, input_folder, output_folder, model_key, eco = ctx
         images, norms = [], []
         for sel in selections:
             chapter = sel.get('chapter')
@@ -1283,7 +1307,7 @@ def upscale_pages_multi():
         if not images:
             return jsonify({'status': 'error', 'message': 'Ninguna de las páginas elegidas existe'}), 404
         body, code = _start_color(actual_folder, input_folder, output_folder, images,
-                                  norms, 'all_color', model_key)
+                                  norms, 'all_color', model_key, eco)
         return jsonify(body), code
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -1298,7 +1322,7 @@ def upscale_color():
         ctx, err = _color_ctx(data)
         if err:
             return jsonify(err[0]), err[1]
-        actual_folder, input_folder, output_folder, model_key = ctx
+        actual_folder, input_folder, output_folder, model_key, eco = ctx
         chapter = data.get('chapter')
         if chapter is not None and str(chapter) != '':
             chapter_norm, prefix = _color_prefix(chapter)
@@ -1313,7 +1337,7 @@ def upscale_color():
             return jsonify({'status': 'none', 'total': 0, 'message': 'No se detectaron páginas a color'}), 200
         norms = [chapter_norm] if chapter_norm else sorted({_chapter_norm_of(p.name) for p in color_imgs})
         body, code = _start_color(actual_folder, input_folder, output_folder, color_imgs,
-                                  norms, id_suffix, model_key)
+                                  norms, id_suffix, model_key, eco)
         return jsonify(body), code
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -1325,6 +1349,9 @@ def run_upscale_chapter(input_folder, output_folder, images, upscale_id, eco=Fal
                         model_key=None, color_chapters=()):
     """Serializa el estado global de GPU/modelo y conserva el resultado de color completo."""
     with _gpu_job_lock:
+        job = upscale_status.get(upscale_id)
+        if job and job.get('waiting'):
+            set_upscale_status(upscale_id, {**job, 'waiting': False})
         if model_key:
             ok, message = _switch_model(model_key)
             if not ok:

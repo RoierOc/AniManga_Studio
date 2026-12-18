@@ -71,3 +71,11 @@ describe('lote de subtítulos · Centro de Actividad', () => {
     expect(s.historyTasks.some(t => t.kind === 'subtitle_batch')).toBe(true)
   })
 })
+
+it('usa el progreso agregado aunque no llegue la traducción hija', () => {
+  setActivePinia(createPinia())
+  const s = useMangaStore()
+  s.subtitleBatches = { b: { batch_id: 'b', status: 'running', done: 1, total: 3, current_progress: 50, current_message: 'Luna: 50/100 líneas' } }
+  const task = s.normalizedTasks.find(t => t.batchId === 'b')
+  expect(task.pct).toBe(50); expect(task.msg).toBe('Luna: 50/100 líneas')
+})

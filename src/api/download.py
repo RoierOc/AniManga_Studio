@@ -9,7 +9,7 @@ import json
 import time
 import threading
 from api.resilient_http import http as http_requests  # retry + backoff + per-host rate limiting
-from api.observability import thread_guard
+from api.observability import thread_guard, record_error
 import subprocess
 import re
 from decimal import Decimal, InvalidOperation
@@ -19,8 +19,6 @@ from api.runtime import (
     read_json_safe,
     DATA_ROOT,
     MANGA_DIR,
-    manga_dir,
-    upscaled_dir,
     PROJECT_ROOT,
     PYTHON_EXECUTABLE,
     build_task_id,
@@ -30,6 +28,7 @@ from api.runtime import (
 # `series_dir(title, root_id)` decide EN QUÉ DISCO cae la descarga: el que pida la UI, o el
 # que ya tenga la obra. Ver `api/roots.py`.
 from api.roots import series_dir
+from api.storage_locations import disk_for_path
 from api.library_events import mark_changed
 
 
@@ -220,7 +219,7 @@ def set_download_status(task_id, status):
     old_status = old.get('status')
     # Los workers publican snapshots completos y no conocen metadatos opcionales de la tarea.
     # Arrastrar la intención de cadena evita perderla al pasar de starting → downloading → complete.
-    for field in _CHAIN_FIELDS:
+    for field in (*_CHAIN_FIELDS, 'storage_disk'):
         if field not in payload and field in old:
             payload[field] = old[field]
     # Stamp completion time once, on entering a terminal state — feeds the Activity history
@@ -423,6 +422,8 @@ def _run_download_chapter(download_id, title, chapter_norm, chapter_id, manga_id
     with _dl_semaphore:
         folder = series_dir(title, root_id)
         folder.mkdir(parents=True, exist_ok=True)
+        set_download_status(download_id, {**download_status.get(download_id, {}),
+                                         'storage_disk': disk_for_path(folder)['label']})
 
         try:
             # Resolve manga_id if missing
@@ -629,7 +630,7 @@ def delete_manga():
     de local_library.json — por id (trackedId) o por título. Así también se pueden eliminar
     mangas 'solo seguidos' (importados por JSON, sin carpeta en disco), que antes daban 404
     y reaparecían."""
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     title = data.get('title')
     track_id = data.get('trackedId') or data.get('id')
 
@@ -640,28 +641,27 @@ def delete_manga():
         import shutil
         # Borrar la obra la borra de TODOS los discos donde viva: si quedara la mitad en el
         # otro, reaparecería en la biblioteca como una obra a medias.
-        from api.roots import series_dirs, series_up_dirs
+        from api.roots import series_dirs, series_up_dirs, titulo_en_disco, INTERNAL_MANGA_DIRS
+        if titulo_en_disco(title) in INTERNAL_MANGA_DIRS:
+            return jsonify({'error': 'Esta carpeta contiene datos internos de la aplicación, no un manga'}), 400
 
         deleted = 0
         for d in series_dirs(title) + series_up_dirs(title):
-            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(d)
             deleted += 1
 
         # Auto-sana: quita la entrada seguida (por id exacto o por título insensible a mayúsculas)
         purged = 0
-        try:
-            from api.mangadex import load_local_library, save_local_library
-            lib = load_local_library()
-            tnorm = (title or '').strip().lower()
-            new_lib = [m for m in lib if not (
-                (track_id and m.get('id') == track_id) or
-                ((m.get('title') or '').strip().lower() == tnorm)
-            )]
-            purged = len(lib) - len(new_lib)
-            if purged:
-                save_local_library(new_lib)
-        except Exception:
-            pass
+        from api.mangadex import load_local_library, save_local_library
+        lib = load_local_library()
+        tnorm = (title or '').strip().lower()
+        new_lib = [m for m in lib if not (
+            (track_id and m.get('id') == track_id) or
+            ((m.get('title') or '').strip().lower() == tnorm)
+        )]
+        purged = len(lib) - len(new_lib)
+        if purged:
+            save_local_library(new_lib)
 
         if deleted or purged:
             mark_changed()
@@ -669,6 +669,7 @@ def delete_manga():
         return jsonify({'error': 'Manga no encontrado'}), 404
 
     except Exception as e:
+        record_error('download', e, op='delete_manga', title=title)
         return jsonify({'error': str(e)}), 500
 
 @download_bp.route('/download_source_chapter', methods=['POST'])
@@ -721,6 +722,8 @@ def _run_source_download(download_id, title, chapter_norm, page_urls, source_id=
     with _dl_semaphore:
         folder = series_dir(title, root_id)
         folder.mkdir(parents=True, exist_ok=True)
+        set_download_status(download_id, {**download_status.get(download_id, {}),
+                                         'storage_disk': disk_for_path(folder)['label']})
         # Persist source context so the library can reload chapters from Suwayomi
         if source_id and manga_id:
             meta_path = folder / '.source_meta.json'
@@ -859,6 +862,8 @@ def run_download(download_id, manga_id, title, max_chapters, root_id=None):
 
         folder = series_dir(title, root_id)
         folder.mkdir(parents=True, exist_ok=True)
+        set_download_status(download_id, {**download_status.get(download_id, {}),
+                                         'storage_disk': disk_for_path(folder)['label']})
 
         for i, ch in enumerate(chapters):
             set_download_status(download_id, {

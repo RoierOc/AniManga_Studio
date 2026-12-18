@@ -76,3 +76,36 @@ def test_invalidate_borra_solo_los_derivados_de_esa_url(tmp_path, monkeypatch):
     assert unrelated.exists()
     assert key not in m._INDEX
     assert m.invalidate('https://untrusted.example/image.jpg') == 0
+
+
+def test_peticiones_frias_comparten_descarga_y_permiten_reintento(tmp_path, monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+
+    m = _mod(tmp_path, monkeypatch)
+    waiting = Event()
+    calls = []
+
+    class ObservedFuture(Future):
+        def result(self, *args, **kwargs):
+            waiting.set()
+            return super().result(*args, **kwargs)
+
+    def download(url, key):
+        calls.append(url)
+        if len(calls) == 1:
+            assert waiting.wait(3)
+            return None
+        dest = tmp_path / (key + '.jpg')
+        dest.write_bytes(b'image')
+        return dest
+
+    monkeypatch.setattr(m, 'Future', ObservedFuture)
+    monkeypatch.setattr(m, '_download_original', download)
+    url = 'https://image.tmdb.org/example.jpg'
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(m._fetch_and_cache, [url, url])) == [None, None]
+    assert calls == [url]
+    assert m._fetch_and_cache(url).read_bytes() == b'image'
+    assert m._fetch_and_cache(url).read_bytes() == b'image'
+    assert calls == [url, url]

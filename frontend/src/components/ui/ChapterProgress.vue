@@ -1,4 +1,5 @@
 <script setup>
+import TaskProgress from '@/components/ui/TaskProgress.vue'
 /* Progreso de UNA tarea de descarga de capítulo, en vivo.
  *
  * Existe porque el progreso se pintaba SÓLO en el modal de MangaDex: bajando desde una fuente
@@ -35,13 +36,12 @@ const pct = computed(() => {
       <template v-if="t.total > 0">{{ t.progress || 0 }}/{{ t.total }}</template>
       <template v-else>{{ t.status === 'starting' ? 'Empezando…' : 'Descargando…' }}</template>
     </span>
-    <span v-if="t.total > 0" class="dlp__bar"><i :style="{ width: pct + '%' }" /></span>
+    <TaskProgress class="dlp__bar" :value="pct" :indeterminate="!(t.total > 0)" label="Descarga del capítulo" />
   </div>
 </template>
 
 <style scoped>
 .dlp { display: inline-flex; align-items: center; gap: var(--s-2); flex-shrink: 0; }
 .dlp__n { font-size: var(--fs-xs); color: var(--ink-soft); font-variant-numeric: tabular-nums; }
-.dlp__bar { display: block; width: 3.5rem; height: 3px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
-.dlp__bar i { display: block; height: 100%; background: var(--azure-bright); transition: width var(--t-fast); }
+.dlp__bar { width: 3.5rem; }
 </style>

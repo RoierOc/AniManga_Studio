@@ -52,6 +52,7 @@ function place(target) {
 }
 
 function show(target, text) {
+  if (!target.isConnected) return
   current = target
   const b = bubble()
   b.textContent = text
@@ -136,6 +137,7 @@ export function installTooltips() {
 
   nameIcons(document)
   new MutationObserver((muts) => {
+    if (current && !current.isConnected) hide()
     for (const m of muts) {
       for (const n of m.addedNodes) if (n.nodeType === 1) { nameIcons(n); }
       if (m.type === 'attributes' && m.target.nodeType === 1) nameIcons(m.target.parentNode || document)

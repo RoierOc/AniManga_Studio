@@ -1,116 +1,102 @@
 <script setup>
+import DiscoveryBanner from '@/components/anime/DiscoveryBanner.vue'
+import { usePrisma } from '@/lib/usePrisma'
 import { computed, onMounted } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
 import DiscoverCard from '@/components/anime/DiscoverCard.vue'
+import ExploreFilters from '@/components/anime/ExploreFilters.vue'
 import Icon from '@/components/ui/Icon.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
 import Select from '@/components/ui/Select.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import { genero } from '@/lib/etiquetas'
+import { imgProxy } from '@/lib/img'
+import { similarityReasons } from '@/lib/animeSimilarity'
 
 const store = useAnimeStore()
-
+const prisma = usePrisma()
+const lead = computed(() => store.explore[0])
 const SORTS = [
-  { id: 'score', label: 'Mejor puntuados' },
-  { id: 'popularity', label: 'Más populares' },
-  { id: 'trending', label: 'Tendencia' },
+  { value: 'score', label: 'Mejor puntuados' }, { value: 'popularity', label: 'Más populares' },
+  { value: 'trending', label: 'Tendencia' }, { value: 'favourites', label: 'Más favoritos' },
+  { value: 'newest', label: 'Más recientes' },
 ]
-const FORMATS = [
-  { id: '', label: 'Todo' },
-  { id: 'TV', label: 'TV' },
-  { id: 'MOVIE', label: 'Película' },
-  { id: 'OVA', label: 'OVA' },
-  { id: 'ONA', label: 'ONA' },
-  { id: 'SPECIAL', label: 'Especial' },
-]
-const years = computed(() => {
-  const cur = new Date().getFullYear(); const arr = []
-  for (let y = cur + 1; y >= 1970; y--) arr.push(y)
-  return arr
-})
-// Solo géneros "reales" (no tags) para el chip-rail; los tags saturan la lista.
-const genres = computed(() => store.exploreGenreList.filter(g => g.type === 'genre').map(g => g.name))
-
-function reload() { store.loadExplore(false) }
-function setSort(id) { store.exploreSort = id; reload() }
-function setGenre(g) { store.exploreGenre = store.exploreGenre === g ? '' : g; reload() }
-
-onMounted(() => {
-  store.loadExploreGenres()
-  if (!store.explore.length) store.loadExplore(false)
-})
+const summary = computed(() => [
+  ...store.exploreGenres.map(genero), ...store.exploreTags.map(genero),
+  ...store.exploreExcludedTags.map(t => `Sin ${genero(t)}`),
+  ...(store.exploreExcludedGenres || []).map(t => `Sin ${genero(t)}`),
+  store.exploreShorter && store.exploreReference?.episodes && `Menos de ${store.exploreReference.episodes} episodios`,
+  (store.exploreTags.length || store.exploreExcludedTags.length) && `Relevancia mínima ${store.exploreTagRank}%`,
+  store.exploreYearFrom && `Desde ${store.exploreYearFrom}`, store.exploreYearTo && `Hasta ${store.exploreYearTo}`,
+  store.exploreMinScore && `Nota ≥${store.exploreMinScore / 10}`,
+  store.exploreEpisodeLimit && (store.exploreEpisodeLimit === 'long' ? 'Más de 26 episodios' : `Hasta ${store.exploreEpisodeLimit} episodios`),
+  store.exploreFormat && ({ MOVIE: 'Película', TV_SHORT: 'TV corta', SPECIAL: 'Especial' }[store.exploreFormat] || store.exploreFormat),
+  store.exploreStatus && ({ FINISHED: 'Finalizados', RELEASING: 'En emisión', NOT_YET_RELEASED: 'Próximos estrenos', HIATUS: 'En pausa', CANCELLED: 'Cancelados' }[store.exploreStatus]),
+].filter(Boolean).join(' · ') || 'Todo el catálogo')
+function setSort(value) { store.exploreSort = value; store.loadExplore(false) }
+function reason(anime) {
+  const common = similarityReasons(store.exploreReference, anime, store.exploreTagRank)
+  const labels = [...new Set([...common.genres, ...common.tags])].slice(0, 3).map(genero)
+  return [labels.length && `En común: ${labels.join(' · ')}`, common.shorter && 'Menos episodios'].filter(Boolean).join(' · ') || 'Sin rasgos compartidos disponibles'
+}
+onMounted(() => { store.loadExploreGenres(); if (!store.explore.length) store.loadExplore(false) })
 </script>
 
 <template>
   <div class="expl">
     <header class="expl__head">
-      <div>
-        <p class="eyebrow"><span class="tick" /> EXPLORAR</p>
-        <h1>Descubre anime</h1>
-      </div>
-
-      <div class="expl__controls">
-        <Select :model-value="store.exploreYear" aria-label="Año"
-                :options="[{ value: 0, label: 'Cualquier año' }, ...years.map(y => ({ value: y, label: String(y) }))]"
-                @change="store.exploreYear = Number($event); reload()" />
-        <Select :model-value="store.exploreFormat" aria-label="Formato"
-                :options="FORMATS.map(f => ({ value: f.id, label: f.label }))"
-                @change="store.exploreFormat = $event; reload()" />
-        <div class="segm">
-          <button v-for="s in SORTS" :key="s.id" :class="{ 'is-active': store.exploreSort === s.id }" @click="setSort(s.id)">{{ s.label }}</button>
-        </div>
-      </div>
+      <h1>{{ store.exploreReference ? 'Encuentra algo parecido' : 'Descubre anime' }}</h1>
     </header>
-
-    <div v-if="genres.length" class="genres">
-      <button class="gchip" :class="{ 'is-active': !store.exploreGenre }" @click="setGenre(store.exploreGenre)">Todos</button>
-      <button v-for="g in genres" :key="g" class="gchip" :class="{ 'is-active': store.exploreGenre === g }" @click="setGenre(g)">{{ genero(g) }}</button>
+    <DiscoveryBanner v-if="prisma && lead && !store.exploreReference" :key="lead.al_id"
+                     :anime="lead" :label="SORTS.find(s => s.value === store.exploreSort)?.label"
+                     @open="store.openDiscoveryDetail(lead)">
+      <template v-if="lead.cover && lead.banner" #poster>
+        <img class="expl__poster" :src="imgProxy(lead.cover, 180)" alt="" @error="$event.target.hidden = true" />
+      </template>
+      {{ [lead.year, ...(lead.genres || []).slice(0, 3).map(genero)].filter(Boolean).join(' · ') }}
+    </DiscoveryBanner>
+    <div v-if="store.exploreReference" class="expl__reference">
+      <img v-if="store.exploreReference.cover" :src="imgProxy(store.exploreReference.cover, 96)" alt="" />
+      <div><span>Tu referencia</span><strong>{{ store.exploreReference.title }}</strong></div>
+      <button type="button" @click="store.openDiscoveryDetail(store.exploreReference)">Ver ficha</button>
+      <button type="button" @click="store.clearSimilarity()">Salir de similares</button>
     </div>
-
-    <div v-if="store.exploreLoading && !store.explore.length" class="grid">
-      <Skeleton v-for="n in 12" :key="n" variant="poster" />
-    </div>
-    <!-- El fallo va ANTES del vacío: con AniList caída, «sin resultados» sería mentira. -->
-    <ErrorState v-else-if="store.exploreError && !store.explore.length"
-                title="No se pudo cargar el catálogo." :detail="store.exploreError"
-                @retry="store.loadExplore()" />
-    <EmptyState v-else-if="!store.explore.length" icon="spark" title="Sin resultados con estos filtros."
-                hint="Prueba a quitar un filtro: género, año o formato." />
+    <ExploreFilters :key="store.exploreReference?.al_id || 'catalogue'">
+      <template #sort>
+        <label>Ordenar por <Select :model-value="store.exploreSort" aria-label="Orden del catálogo" :options="SORTS" @change="setSort" /></label>
+      </template>
+    </ExploreFilters>
+    <ErrorState v-if="store.exploreGenreError" title="No se pudieron cargar los filtros" :detail="store.exploreGenreError" @retry="store.loadExploreGenres()" />
+    <p class="expl__summary" role="status">{{ store.exploreSort === 'score' ? 'Ranking por puntuación' : SORTS.find(s => s.value === store.exploreSort)?.label }} · {{ summary }}</p>
+    <div v-if="store.exploreLoading && !store.explore.length" class="grid"><Skeleton v-for="n in 12" :key="n" variant="poster" /></div>
+    <ErrorState v-else-if="store.exploreError && !store.explore.length" title="No se pudo cargar el catálogo." :detail="store.exploreError" @retry="store.loadExplore()" />
+    <EmptyState v-else-if="!store.explore.length" icon="spark" title="Sin resultados con estos filtros." hint="Prueba a quitar una categoría, reducir la relevancia o ampliar los otros filtros." />
     <template v-else>
-      <div class="grid">
-        <DiscoverCard v-for="a in store.explore" :key="a.al_id" :anime="a" />
-      </div>
-      <div v-if="store.exploreHasNext" class="more">
-        <button class="morebtn" :disabled="store.exploreLoading" @click="store.loadExploreMore()">
-          <Icon name="chevron" :size="15" :style="{ transform: 'rotate(90deg)' }" />
-          {{ store.exploreLoading ? 'Cargando…' : 'Cargar más' }}
-        </button>
-      </div>
+      <div class="grid"><div v-for="(a, index) in store.explore" :key="a.al_id" class="expl__result"><DiscoverCard :anime="a" detail-on-open :rank="!store.exploreReference && store.exploreSort === 'score' ? index + 1 : 0" /><p v-if="store.exploreReference" class="expl__reason">{{ reason(a) }}</p></div></div>
+      <ErrorState v-if="store.exploreError" title="No se pudo cargar más anime" :detail="store.exploreError" @retry="store.loadExploreMore()" />
+      <div v-if="store.exploreHasNext" class="more"><button class="morebtn" :disabled="store.exploreLoading" @click="store.loadExploreMore()"><Icon name="chevron" :size="15" :style="{ transform: 'rotate(90deg)' }" /> {{ store.exploreLoading ? 'Cargando…' : 'Cargar más' }}</button></div>
     </template>
   </div>
 </template>
 
 <style scoped>
 .expl { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--s-6) var(--s-8); }
-.expl__head { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: var(--s-4); padding: var(--s-5) 0; }
-.eyebrow { display: flex; align-items: center; gap: var(--s-2); font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: var(--tracking-caps); color: var(--azure); margin-bottom: var(--s-2); }
-.tick { width: 0.875rem; height: 1px; background: var(--azure); box-shadow: 0 0 8px var(--azure-glow); }
-
-.expl__controls { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
-
-.genres { display: flex; gap: var(--s-2); flex-wrap: wrap; margin-bottom: var(--s-5); }
-.gchip { padding: 0.3125rem 0.75rem; border-radius: var(--r-pill); font-size: var(--fs-xs); color: var(--ink-soft); border: 1px solid var(--line); transition: all var(--t-fast); }
-.gchip:hover { color: var(--ink); border-color: var(--line-strong); }
-.gchip.is-active { background: var(--azure-haze); border-color: var(--azure); color: var(--azure-bright); }
-
-/* Ancho base propio; el resto de la rejilla (densidad, hueco, móvil) vive en base.css */
+.expl__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--s-4); padding: var(--s-5) 0; }
+.expl__summary { margin-bottom: var(--s-4); font-size: var(--fs-sm); color: var(--ink-soft); line-height: var(--lh-body); }
+.expl__reference { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-3); margin-bottom: var(--s-5); padding-bottom: var(--s-4); border-bottom: 1px solid var(--line); }
+.expl__reference img { width: 3rem; aspect-ratio: 2/3; object-fit: cover; border-radius: var(--r-sm); }
+.expl__reference > div { flex: 1; min-width: 10rem; }
+.expl__reference span, .expl__reference strong { display: block; }
+.expl__reference span { font-size: var(--fs-xs); color: var(--ink-soft); }
+.expl__reference strong { font-size: var(--fs-md); color: var(--ink); }
+.expl__reference button { padding: var(--s-2) var(--s-3); border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--ink-soft); font-size: var(--fs-sm); background: var(--surface); }
+.expl__result { min-width: 0; }
+.expl__reason { margin-top: var(--s-2); padding: 0 var(--s-1); font-size: var(--fs-xs); line-height: var(--lh-body); color: var(--ink-soft); }
 .grid { --card-min: 11.875rem; gap: var(--s-5); }
-
-.more { display: flex; justify-content: center; padding: var(--s-6) 0 0; }
-.morebtn { display: inline-flex; align-items: center; gap: var(--s-2); padding: var(--s-3) var(--s-5); border-radius: var(--r-pill); border: 1px solid var(--line-2); background: var(--surface); color: var(--ink-soft); font-size: var(--fs-sm); font-weight: 600; transition: all var(--t-fast); }
+.more { display: flex; justify-content: center; padding-top: var(--s-6); }
+.morebtn { display: inline-flex; align-items: center; gap: var(--s-2); padding: var(--s-3) var(--s-5); border-radius: var(--r-pill); border: 1px solid var(--line-2); background: var(--surface); color: var(--ink-soft); font-size: var(--fs-sm); font-weight: 600; }
 .morebtn:hover:not(:disabled) { color: var(--ink); border-color: var(--azure); background: var(--azure-haze); }
-.morebtn:disabled { opacity: .6; cursor: default; }
-
+.morebtn:disabled { opacity: .6; }
 @media (max-width: 640px) { .expl { padding: 0 var(--s-4) var(--s-8); } .grid { --card-min: 8.75rem; } }
 </style>

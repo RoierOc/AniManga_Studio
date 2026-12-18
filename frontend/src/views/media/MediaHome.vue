@@ -1,4 +1,5 @@
 <script setup>
+import { remainingPlayback } from '@/lib/format'
 import { mediaStatusLabel } from '@/lib/format'
 /* Home de Series y Películas — espejo de `views/anime/AnimeLibrary.vue`:
    aura + hero a sangre + riel "Seguir viendo" + toolbar + rejilla de tarjetas. */
@@ -7,6 +8,8 @@ import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
 import { imgProxy } from '@/lib/img'
 import MediaCard from '@/components/media/MediaCard.vue'
+import { useSpotlight } from '@/lib/useSpotlight'
+import AuraTrack from '@/components/media/AuraTrack.vue'
 import MediaHero from '@/components/media/MediaHero.vue'
 import ContinueRail, { RAIL_W } from '@/components/media/ContinueRail.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
@@ -23,8 +26,13 @@ import { useTagsStore } from '@/stores/tags'
 const store = useMediaStore()
 const ui = useUiStore()
 const tags = useTagsStore()
+const { prisma, selected, select, cancel, reset } = useSpotlight()
+const featured = ref(null)
 const heroTint = ref('rgb(77, 141, 255)')
 const menu = ref(null)
+function clearFilters() {
+  store.search = ''; store.filter = 'all'; store.libraryKind = 'all'; store.libraryGenre = ''
+}
 
 onMounted(() => {
   store.init()
@@ -36,10 +44,13 @@ onMounted(() => {
    estás tú con ello (viendo/vistas/sin empezar) y al final el estado de los archivos.
    Los tres del medio no son un estado que tengas que marcar a mano — Sonarr no lo tiene y pedirte
    que lo mantengas sería peaje: salen del progreso que ya guardamos al reproducir. */
+const unavailableSections = computed(() => [
+  store.errors.sonarr && store.libraryKind !== 'movie' ? 'Series' : null,
+  store.errors.radarr && store.libraryKind !== 'series' ? 'Películas' : null,
+].filter(Boolean))
+
 const FILTERS = [
   { id: 'all', label: 'Todo' },
-  { id: 'series', label: 'Series' },
-  { id: 'movies', label: 'Películas' },
   { id: 'watching', label: 'Viendo', color: 'var(--jade)' },
   { id: 'unseen', label: 'Sin empezar', color: 'var(--violet)' },
   { id: 'seen', label: 'Vistas', color: 'var(--azure-bright)' },
@@ -48,21 +59,29 @@ const FILTERS = [
 const SORTS = [
   { id: 'recent', label: 'Recientes' },
   { id: 'title', label: 'A–Z' },
-  { id: 'progress', label: 'Progreso' },
+  { id: 'watched', label: 'Última actividad' },
+  { id: 'progress', label: 'Visionado' },
+  { id: 'available', label: 'Disponibilidad' },
+  { id: 'year', label: 'Año' },
 ]
 
 // El hero necesita acciones, y esas ya son de dominio: se montan aquí, no dentro del componente.
+function primaryAction({ raw, cont }) {
+  if (raw.kind === 'movie') {
+    if (!raw.have) return { label: 'Elegir torrent', icon: 'download', run: () => store.openPicker(raw) }
+    return { label: cont ? 'Continuar película' : 'Ver película', icon: 'play', run: () => store.playMovie(raw) }
+  }
+  if (!cont || cont.has_file === false) {
+    return { label: 'Ver episodios', icon: 'play', run: () => store.openDetail(raw) }
+  }
+  return { label: `Continuar · T${cont.season}E${String(cont.num).padStart(2, '0')}`,
+    icon: 'play', run: () => store.playContinue(cont) }
+}
+
 const heroItems = computed(() => store.heroItems.map(h => ({
   ...h,
   actions: [
-    h.raw.kind === 'movie'
-      ? { label: 'Ver película', icon: 'play', primary: true, run: () => store.playMovie(h.raw) }
-      // Si el hero dice «sigue viendo», el botón tiene que REANUDAR, no abrir la ficha para que
-      // busques tú el episodio. Igual que en Mi Anime.
-      : h.cont
-        ? { label: `Continuar · T${h.cont.season}E${String(h.cont.num).padStart(2, '0')}`,
-            icon: 'play', primary: true, run: () => store.playContinue(h.cont) }
-        : { label: 'Ver episodios', icon: 'play', primary: true, run: () => store.openDetail(h.raw) },
+    { ...primaryAction(h), primary: true },
     { label: 'Información', icon: 'spark', run: () => store.openDetail(h.raw) },
   ],
   // Mismo gesto que en Inicio y en Mi Anime: el título abre la ficha. Sin esto, Cine sería la
@@ -73,13 +92,15 @@ const heroItems = computed(() => store.heroItems.map(h => ({
 // El riel mezcla series y películas: una película no tiene temporada ni episodio, así que su
 // subtítulo dice cuánto le queda, que es la información útil para decidir si la retomas ahora.
 const rail = computed(() => store.continueItems.map(c => ({
-  id: c.kind === 'movie' ? `mv:${c.movie_id}` : `${c.series_id}:${c.episode_id}`,
+  id: c.kind === 'movie' ? `movie:${c.movie_id}` : `series:${c.series_id}`,
+  current: prisma.value && featured.value === (c.kind === 'movie' ? `movie:${c.movie_id}` : `series:${c.series_id}`),
   raw: c,
-  thumb: imgProxy(c.still, RAIL_W),
+  thumb: imgProxy(c.still || c.cover, RAIL_W),
   title: c.title,
-  subtitle: c.kind === 'movie'
-    ? (c.duration ? `Te quedan ${Math.max(1, Math.round((c.duration - c.pos) / 60))} min` : 'Película')
-    : `T${c.season} · Episodio ${c.num}${c.episode_title ? ` — ${c.episode_title}` : ''}`,
+  subtitle: [
+    c.kind === 'movie' ? 'Película' : `T${c.season} · Episodio ${c.num}`,
+    remainingPlayback(c.duration, c.pos) || (c.kind !== 'movie' && c.episode_title),
+  ].filter(Boolean).join(' · '),
   badge: c.kind === 'movie' ? 'PELÍCULA' : `${c.season}x${String(c.num).padStart(2, '0')}`,
   progress: c.duration ? (c.pos / c.duration) * 100 : 0,
 })))
@@ -101,6 +122,9 @@ const tagFilter = computed({
 
 function cardFor(it) {
   const est = store.watchState[tagId(it)]
+  const resume = store.continueByWork.get(tagId(it))
+  const progress = resume?.season != null ? `T${resume.season} · Ep. ${resume.num}`
+    : resume?.duration ? `${Math.floor(100 * resume.pos / resume.duration)} % visto` : ''
   return {
     cover: it.poster,
     title: it.title,
@@ -114,16 +138,21 @@ function cardFor(it) {
     // Sin `total` la tarjeta pintaba un «0» suelto bajo el título, que no dice nada (pasaba en
     // Rick and Morty y Arcane). Si no hay contra qué contar, no se cuenta.
     count: it.kind === 'series' && it.total ? { done: it.have, total: it.total } : null,
-    tags: [it.year ? String(it.year) : '', mediaStatusLabel(it.status)].filter(Boolean),
+    watchProgress: it.kind === 'series' && it.watched_count != null ? {
+      watched: it.watched_count, total: it.total, available: it.have,
+      fraction: Math.min(1, (it.watched_count || 0) / (it.total || 1)),
+    } : null,
+    tags: [progress, resume?.quality || it.quality, it.year ? String(it.year) : '', mediaStatusLabel(it.status)].filter(Boolean),
   }
 }
 
 function openMenu(ev, it) {
   menu.value = {
+    open: true,
     x: ev.clientX, y: ev.clientY,
     items: [
       { label: 'Abrir', icon: 'film', action: () => store.openDetail(it) },
-      ...(it.kind === 'movie' ? [
+      ...(it.kind === 'movie' && it.have ? [
         { label: 'Ver ahora', icon: 'play', action: () => store.playMovie(it) },
         { label: 'Subtítulos en español', icon: 'globe', action: () => store.movieSubs(it) },
       ] : []),
@@ -154,17 +183,13 @@ async function remove(it, withFiles) {
     it.ext_id ? { label: 'Deshacer', fn: () => store.add(it.ext_id, it.kind) } : null)
 }
 
-function play(it) {
-  if (it.kind === 'movie') store.playMovie(it)
-  else store.openDetail(it)     // una serie no tiene "un" vídeo: se abre para elegir episodio
-}
 </script>
 
 <template>
-  <div class="mlib">
-    <div class="mlib__aura" :style="{ '--tint-c': heroTint }" />
+  <div class="mlib" :class="{ alib: prisma }">
+    <div class="mlib__aura" :class="{ alib__aura: prisma }" :style="{ '--tint-c': heroTint }" />
 
-    <header class="mlib__head">
+    <header class="mlib__head" :class="{ alib__head: prisma }">
       <p class="eyebrow"><span class="tick" /> SERIES Y PELÍCULAS</p>
     </header>
 
@@ -174,25 +199,38 @@ function play(it) {
       {{ store.offline.join(' y ') }} no responde. Arráncalo con <code>servarr/start.sh</code>.
     </p>
 
-    <div v-if="heroItems.length" class="mlib__hero">
-      <MediaHero :items="heroItems" bleed @tint="c => heroTint = c" />
+    <div v-if="heroItems.length" class="mlib__hero" :class="{ alib__hero: prisma }">
+      <MediaHero :items="heroItems" bleed :aura="prisma" :highlighted="heroItems.find(h => h.id === selected)"
+                 @featured="featured = $event" @release="reset" @tint="c => heroTint = c" />
     </div>
 
-    <ContinueRail :items="rail" @play="({ raw }) => store.playContinue(raw)" />
+    <ContinueRail :items="rail" class="pr-resume" @play="({ raw }) => store.playContinue(raw)"
+                  @enter="select($event.id)" @focus="select($event.id, true)" @leave="cancel">
+      <template v-if="prisma" #track><AuraTrack :items="rail" :active="featured" /></template>
+    </ContinueRail>
 
     <ContentToolbar :filters="FILTERS.map(f => ({ ...f, n: f.id === 'all' ? undefined : store.counts[f.id] }))"
                     :filter="store.filter" @update:filter="store.filter = $event"
-                    :genres="store.generos"
-                    :sorts="SORTS" :sort="store.sort" @update:sort="store.sort = $event"
                     :search="store.search" @update:search="store.search = $event"
                     search-placeholder="Buscar en tu biblioteca…">
       <template #extra>
+        <Select v-model="store.libraryKind" aria-label="Tipo de contenido" :options="[{ value: 'all', label: 'Series y películas' }, { value: 'series', label: 'Series' }, { value: 'movie', label: 'Películas' }]" />
+        <Select v-if="store.generos.length" v-model="store.libraryGenre" icon="palette" aria-label="Género de biblioteca" :options="store.generos" />
+        <Select v-model="store.sort" aria-label="Ordenar biblioteca" :options="SORTS.map(s => ({ value: s.id, label: s.label }))" />
         <DensityToggle />
         <!-- Sin etiquetas puestas no aparece: quien no las usa no ve un control de más. -->
         <Select v-if="tagOptions.length > 1" v-model="tagFilter" icon="spark"
                 aria-label="Filtrar por etiqueta" :options="tagOptions" />
       </template>
     </ContentToolbar>
+
+    <div v-if="unavailableSections.length" class="mlib__partial" role="status">
+      <Icon name="alert" :size="16" />
+      <span>{{ unavailableSections.join(' y ') }}: no se pudo actualizar la biblioteca.</span>
+      <button type="button" :disabled="store.loading" @click="store.load()">
+        {{ store.loading ? 'Actualizando…' : 'Reintentar' }}
+      </button>
+    </div>
 
     <!-- Mismo esqueleto que Manga y Anime: la rejilla ya tiene forma antes de llegar los datos,
          en vez del parpadeo en blanco con el que el contenido saltaba de golpe. -->
@@ -205,12 +243,12 @@ function play(it) {
                 title="No se pudo cargar tu biblioteca." :detail="store.loadError"
                 @retry="store.load()" />
 
-    <EmptyState v-else-if="!store.items.length" icon="film"
-                :title="store.search ? 'Nada coincide' : 'Tu biblioteca está vacía'"
-                :hint="store.search ? 'Prueba con otro título.' : 'Ve a Buscar o Descubrir para añadir series y películas.'">
+    <EmptyState v-else-if="!store.items.length && !unavailableSections.length" icon="film"
+                :title="store.all.length ? 'Nada coincide con estos filtros' : 'Tu biblioteca está vacía'"
+                :hint="store.all.length ? 'Prueba con otros filtros o con otro título.' : 'Ve a Buscar o Descubrir para añadir series y películas.'">
       <template #action>
-        <button v-if="store.search" class="is-primary" @click="store.search = ''">
-          <Icon name="close" :size="15" /> Limpiar la búsqueda
+        <button v-if="store.all.length" class="is-primary" @click="clearFilters">
+          <Icon name="close" :size="15" /> Limpiar filtros
         </button>
         <template v-else>
           <button class="is-primary" @click="store.setSub('search')"><Icon name="search" :size="15" /> Buscar</button>
@@ -220,11 +258,9 @@ function play(it) {
     </EmptyState>
 
     <TransitionGroup v-else name="grid" tag="div" class="grid mlib__grid">
-      <MediaCard v-for="it in store.items" :key="it.kind + it.id" v-bind="cardFor(it)"
-                 :play-label="it.kind === 'movie' ? 'Ver' : 'Episodios'"
-                 alt-label="Torrents" alt-icon="download"
-                 @open="store.openDetail(it)" @play="play(it)"
-                 @alt="store.openPicker(it)"
+      <MediaCard v-for="it in store.items" :key="it.kind + it.id" :data-grid-key="it.kind + it.id" v-bind="cardFor(it)"
+                 :hover-actions="false"
+                 @open="store.openDetail(it)"
                  @contextmenu.prevent="openMenu($event, it)" />
     </TransitionGroup>
 
@@ -247,15 +283,24 @@ function play(it) {
                    :play-icon="d.already ? 'check' : (store.adding === d.tmdb_id ? 'refresh' : 'plus')"
                    :play-done="!!d.already" :play-busy="store.adding === d.tmdb_id"
                    alt-label=""
-                   @open="store.addFromTmdb(d, d.kind)" @play="store.addFromTmdb(d, d.kind)" />
+                   @open="store.openCatalog(d, d.kind)" @play="store.addFromTmdb(d, d.kind)" />
       </div>
     </section>
 
-    <ContextMenu v-if="menu" v-bind="menu" @close="menu = null" />
+    <ContextMenu v-if="menu" v-model:open="menu.open" :x="menu.x" :y="menu.y" :items="menu.items" />
   </div>
 </template>
 
 <style scoped>
+.mlib__partial {
+  display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2);
+  margin-block: var(--s-3); padding: var(--s-2) var(--s-3);
+  background: var(--surface); border-inline-start: 2px solid var(--gold);
+  color: var(--ink-soft); font-size: var(--fs-sm);
+}
+.mlib__partial button { color: var(--azure-bright); padding: var(--s-1) var(--s-2); }
+.mlib__partial button:disabled { opacity: .65; }
+
 /* `display:block` a propósito: como hijo de un flex column, los márgenes automáticos harían
    que la vista se encogiera al ancho del contenido y la rejilla colapsara (gotcha del repo). */
 .mlib { display: block; position: relative; --alib-pad: var(--s-6); }
@@ -276,6 +321,7 @@ function play(it) {
   color: var(--warn); font-size: var(--fs-sm); }
 .mlib__hero { margin-bottom: var(--s-6); }
 .toolbar, .mlib__grid { position: relative; padding-inline: var(--alib-pad); }
+.mlib :deep(.toolbar__right) { width: 100%; }
 /* La rejilla es la compartida (`.grid` en base.css); aquí sólo su ancho base y el respiro. */
 /* El MISMO ancho base que Mi Anime y Biblioteca (`14.0625rem`). Con 11rem la tarjeta medía
    241×362 y las de anime/manga 332×498: la misma `MediaCard`, un 28 % más pequeña sólo aquí, y al

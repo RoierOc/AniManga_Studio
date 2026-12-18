@@ -86,10 +86,12 @@ def test_la_api_no_se_come_la_marca_a4k(tmp_path, monkeypatch):
     _crea(tmp_path, 'Serie - 01.mkv', 'Serie - 01.a4k.mkv', 'Serie - 02.mkv')
     monkeypatch.setattr(anime, '_video_duration', lambda p: 1400.0)
     monkeypatch.setattr(anime, '_es_sub_injected', lambda p: False)
+    monkeypatch.setattr(anime, '_backfill_done', True)
     monkeypatch.setattr(anime, '_lib_read', lambda: {
         '1': {'id': '1', 'title': 'Serie', 'local_path': str(tmp_path), 'episodes': {}},
     })
-    monkeypatch.setattr(anime, '_qbt_torrents', lambda *a, **k: [], raising=False)
+    from unittest.mock import Mock
+    monkeypatch.setattr(anime, '_q', Mock(return_value=Mock(json=lambda: [])))
     anime._scan_cache.clear()
 
     from flask import Flask

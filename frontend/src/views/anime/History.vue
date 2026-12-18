@@ -1,17 +1,55 @@
 <script setup>
-import { computed, onMounted } from 'vue'
+import { tintArtwork } from '@/lib/prismaPalette'
+
+import { computed, onMounted, ref } from 'vue'
 import { useAnimeStore } from '@/stores/anime'
+import { useUiStore } from '@/stores/ui'
 import { imgProxy } from '@/lib/img'
 import Icon from '@/components/ui/Icon.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorState from '@/components/ui/ErrorState.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
+import { isEpisodePlayable, batchInfo } from '@/lib/anime'
 
 const store = useAnimeStore()
+const ui = useUiStore()
 onMounted(() => { if (!store.historyLoaded) store.loadHistory() })
 
+const expanded = ref(new Set())
+const cm = ref({ open: false, x: 0, y: 0, items: [] })
+const keyOf = h => `${h.anime_id}:${h.watched_at}`
+function target(item) {
+  const anime = store.library.find(x => String(x.id) === String(item.anime_id))
+  const matches = anime?.episodes?.filter(e => String(e.num) === String(item.episode) && e.ep_type !== 'special') || []
+  const episode = matches.length === 1 ? matches[0] : null
+  return { anime, episode }
+}
+function play(item) {
+  const { anime, episode } = target(item)
+  if (anime && episode && isEpisodePlayable(episode, batchInfo(anime.episodes))) store.play(anime, episode)
+  else if (anime) store.openDetail(anime)
+}
 function open(item) {
-  const a = store.library.find(x => x.id === item.anime_id)
-  if (a) store.openDetail(a)
+  if (item.entries?.length > 1) {
+    const next = new Set(expanded.value)
+    const key = keyOf(item)
+    if (next.has(key)) next.delete(key); else next.add(key)
+    expanded.value = next
+  } else play(item)
+}
+function menu(event, item) {
+  const { anime, episode } = target(item)
+  const bounds = event.currentTarget?.getBoundingClientRect()
+  cm.value = { open: true, x: event.clientX ?? bounds?.left ?? 0, y: event.clientY ?? bounds?.bottom ?? 0, items: [
+    { label: `Reproducir episodio ${item.episode}`, icon: 'play', disabled: !episode || !isEpisodePlayable(episode, batchInfo(anime?.episodes)), action: () => play(item) },
+    { label: 'Abrir serie', icon: 'film', disabled: !anime, action: () => store.openDetail(anime) },
+    ...(item.entries?.length > 1 ? [
+      { label: 'Ver registros de esta sesión', icon: 'menu', action: () => open(item) },
+    ] : [
+      { sep: true },
+      { label: 'Quitar este registro del historial', icon: 'close', action: () => store.removeHistoryEntry(item) },
+    ]),
+  ] }
 }
 
 /* El historial eran 500 filas planas: el título de la serie repetido una y otra vez (tres
@@ -42,12 +80,17 @@ const dias = computed(() => {
     if (!dia || dia.clave !== d) { dia = { clave: d, etiqueta: etiquetaDia(h.watched_at), filas: [] }; out.push(dia); grupo = null }
     // Episodios CONSECUTIVOS de la misma serie = una sola fila. El historial llega ordenado de
     // más reciente a más antiguo, así que los `eps` se guardan al revés y se leen invertidos.
-    if (grupo && grupo.anime_id === h.anime_id) { grupo.eps.push(h.episode); grupo.desde = h.watched_at; continue }
-    grupo = { ...h, eps: [h.episode], desde: h.watched_at }
+    if (grupo && grupo.anime_id === h.anime_id) { grupo.eps.push(h.episode); grupo.entries.push(h); grupo.desde = h.watched_at; continue }
+    grupo = { ...h, eps: [h.episode], entries: [h], desde: h.watched_at }
     dia.filas.push(grupo)
   }
   return out
 })
+function rows(day) {
+  return day.filas.flatMap(g => expanded.value.has(keyOf(g)) && g.entries.length > 1
+    ? [g, ...g.entries.map(h => ({ ...h, eps: [h.episode], desde: h.watched_at, individual: true }))]
+    : [g])
+}
 
 function episodios(g) {
   if (g.eps.length === 1) return `Episodio ${g.eps[0]}`
@@ -69,6 +112,7 @@ function rango(g) {
         <p class="eyebrow"><span class="tick" /> CONTINÚA DONDE LO DEJASTE</p>
         <h1>Historial</h1>
       </div>
+      <button class="clear" @click="ui.goto('historyCalendar')"><Icon name="clock" :size="13" /> Calendario</button>
       <button v-if="store.history.length" class="clear" @click="store.clearHistory()">
         <Icon name="close" :size="13" /> Limpiar
       </button>
@@ -89,9 +133,11 @@ function rango(g) {
       <section v-for="d in dias" :key="d.clave" class="hday">
         <h2 class="hday__lbl">{{ d.etiqueta }}</h2>
         <div class="hist__list">
-          <button v-for="(g, i) in d.filas" :key="i" class="hrow" @click="open(g)">
+          <button v-for="(g, i) in rows(d)" :key="`${keyOf(g)}:${i}`" class="hrow" data-artwork
+                  :class="{ 'hrow--individual': g.individual }" @click="open(g)" @contextmenu.prevent="menu($event, g)"
+                  @keydown.shift.f10.prevent="menu($event, g)">
             <div class="hrow__cover">
-              <img v-if="g.cover" :src="imgProxy(g.cover, 96)" :alt="g.title" loading="lazy" decoding="async" />
+              <img v-if="g.cover" @load="tintArtwork" :src="imgProxy(g.cover, 96)" :alt="g.title" loading="lazy" decoding="async" />
               <Icon v-else name="film" :size="14" />
             </div>
             <div class="hrow__meta">
@@ -99,11 +145,12 @@ function rango(g) {
               <div class="hrow__sub">{{ episodios(g) }}</div>
             </div>
             <span class="hrow__time">{{ rango(g) }}</span>
-            <Icon name="play" :size="16" class="hrow__play" />
+            <Icon :name="g.entries?.length > 1 ? 'menu' : 'play'" :size="16" class="hrow__play" />
           </button>
         </div>
       </section>
     </div>
+    <ContextMenu v-model:open="cm.open" :x="cm.x" :y="cm.y" :items="cm.items" />
   </div>
 </template>
 
@@ -131,6 +178,7 @@ function rango(g) {
   text-transform: uppercase; color: var(--ink-faint); margin-bottom: var(--s-2);
 }
 .hist__list { display: flex; flex-direction: column; gap: var(--s-2); }
+.hrow--individual { margin-left: var(--s-5); background: var(--surface-2); }
 .hrow__time { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--ink-faint); flex-shrink: 0; }
 .hrow { display: flex; align-items: center; gap: var(--s-4); padding: var(--s-2) var(--s-3); border-radius: var(--r-md); border: 1px solid var(--line); background: var(--surface); text-align: left; transition: all var(--t-fast); }
 .hrow:hover { border-color: var(--line-strong); background: var(--surface-2); }

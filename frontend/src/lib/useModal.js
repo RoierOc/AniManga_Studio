@@ -8,7 +8,7 @@
  *   const el = ref(null)
  *   useModal(() => !!store.current, () => store.close(), el)   // <div ref="el" …>
  */
-import { isRef, nextTick, onBeforeUnmount, watch } from 'vue'
+import { isRef, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 
 const FOCUSABLE = [
   'a[href]', 'button:not([disabled])', 'input:not([disabled])', 'select:not([disabled])',
@@ -18,6 +18,7 @@ const FOCUSABLE = [
 // Pila de modales: con dos abiertos (p.ej. la ficha + el diálogo de confirmar) Escape debe cerrar
 // SOLO el de encima, y el scroll del fondo no debe soltarse hasta que se cierre el último.
 const stack = []
+export const modalDepth = ref(0)
 
 function focusables(root) {
   if (!root) return []
@@ -52,6 +53,8 @@ export function useModal(isOpen, close, elRef, opts = {}) {
     // Sólo actúa el modal que está ARRIBA de la pila.
     if (stack[stack.length - 1] !== entry) return
     if (e.key === 'Escape' && closeOnEsc) {
+      // El primer Escape pertenece al selector abierto, incluido su menú teletransportado.
+      if (e.target?.closest?.('.usel__btn[aria-expanded="true"], .usel__menu')) return
       e.preventDefault()
       e.stopPropagation()
       close()
@@ -78,6 +81,7 @@ export function useModal(isOpen, close, elRef, opts = {}) {
     if (stack.includes(entry)) return
     restoreTo = document.activeElement
     stack.push(entry)
+    modalDepth.value = stack.length
     if (lockScroll && stack.length === 1) document.documentElement.style.overflow = 'hidden'
     window.addEventListener('keydown', onKey, true)   // captura: gana a los atajos de la vista
     await nextTick()
@@ -94,6 +98,7 @@ export function useModal(isOpen, close, elRef, opts = {}) {
     const i = stack.indexOf(entry)
     if (i < 0) return
     stack.splice(i, 1)
+    modalDepth.value = stack.length
     window.removeEventListener('keydown', onKey, true)
     if (lockScroll && !stack.length) document.documentElement.style.overflow = ''
     // Devuelve el foco a lo que lo tenía antes: sin esto, al cerrar te quedas al principio del

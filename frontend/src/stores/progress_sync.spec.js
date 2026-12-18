@@ -11,8 +11,9 @@ import { setActivePinia, createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const post = vi.fn().mockResolvedValue({})
+const get = vi.fn().mockResolvedValue({})
 vi.mock('@/lib/api', () => ({
-  api: { get: vi.fn().mockResolvedValue({}), post: (...a) => post(...a), del: vi.fn().mockResolvedValue({}) },
+  api: { get: (...a) => get(...a), post: (...a) => post(...a), del: vi.fn().mockResolvedValue({}) },
 }))
 vi.mock('@/lib/sse', () => ({ onSSE: vi.fn(), onStatus: vi.fn() }))
 
@@ -30,6 +31,36 @@ const olvidos = () => post.mock.calls.filter(c => c[0] === '/api/reader/progress
 
 describe('progreso de lectura con copia durable', () => {
   beforeEach(() => { setActivePinia(createPinia()); post.mockClear() })
+
+  it('actualiza progreso remoto sin F5 ni reenviarlo', async () => {
+    const s = useMangaStore()
+    s.progress = { Obra: { lastPage: 2, ts: 1 } }
+    get.mockResolvedValueOnce({ Obra: { lastPage: 12, ts: 20 } })
+    await s._refreshProgress()
+    expect(s.progress.Obra.lastPage).toBe(12)
+    expect(JSON.parse(localStorage.getItem('manga-progress-v1')).Obra.lastPage).toBe(12)
+    expect(post).not.toHaveBeenCalled()
+  })
+
+  it('un refresco no pisa avance local mas reciente', async () => {
+    const s = useMangaStore()
+    s.progress = { Obra: { lastPage: 18, ts: 30 } }
+    get.mockResolvedValueOnce({ Obra: { lastPage: 12, ts: 20 } })
+    await s._refreshProgress()
+    expect(s.progress.Obra.lastPage).toBe(18)
+  })
+
+  it('protege cambios hechos mientras esperaba la respuesta', async () => {
+    const s = useMangaStore()
+    s.progress = { Obra: { lastPage: 2, ts: 1 } }
+    let responder
+    get.mockImplementationOnce(() => new Promise(resolve => { responder = resolve }))
+    const refresco = s._refreshProgress()
+    s.progress.Obra = { lastPage: 18, ts: 30 }
+    responder({ Obra: { lastPage: 12, ts: 40 } })
+    await refresco
+    expect(s.progress.Obra.lastPage).toBe(18)
+  })
 
   it('desmarcar un capítulo DECLARA el olvido (o la fusión lo volvería a marcar)', () => {
     const s = useMangaStore()

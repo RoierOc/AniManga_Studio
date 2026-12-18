@@ -1,4 +1,7 @@
 <script setup>
+import TaskProgress from '@/components/ui/TaskProgress.vue'
+import TorrentResultRow from '@/components/anime/TorrentResultRow.vue'
+import ContentPanel from '@/components/ui/ContentPanel.vue'
 /* "Cocina" — todos los componentes del sistema de diseño, en todos sus estados, a la vez.
  *
  * Existe para que los estados RAROS (vacío, cargando, error, título kilométrico, sin portada,
@@ -8,9 +11,13 @@
  *
  * Regla al añadir un componente al sistema: añádelo TAMBIÉN aquí, con su caso límite.
  */
-import { ref } from 'vue'
+import { ref, reactive } from 'vue'
 import { useTagsStore } from '@/stores/tags'
 import { useUiStore } from '@/stores/ui'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
+import PlayerTrackList from '@/components/anime/PlayerTrackList.vue'
+import SubtitleTrackList from '@/components/anime/SubtitleTrackList.vue'
+import VolumeResultPreview from '@/components/manga/VolumeResultPreview.vue'
 import Icon, { ICON_NAMES } from '@/components/ui/Icon.vue'
 import Spinner from '@/components/ui/Spinner.vue'
 import ChapterProgress from '@/components/ui/ChapterProgress.vue'
@@ -22,9 +29,16 @@ import ContentToolbar from '@/components/ui/ContentToolbar.vue'
 import DensityToggle from '@/components/ui/DensityToggle.vue'
 import MediaCard from '@/components/media/MediaCard.vue'
 import ContinueRail from '@/components/media/ContinueRail.vue'
+import EpisodeMatchTable from '@/components/anime/EpisodeMatchTable.vue'
+import BatchFileSelector from '@/components/anime/BatchFileSelector.vue'
 import CounterpartRow from '@/components/media/CounterpartRow.vue'
+import EpisodeHoverPreview from '@/components/anime/EpisodeHoverPreview.vue'
+import ImageComparison from '@/components/ui/ImageComparison.vue'
+import VolumeExportSelector from '@/components/manga/VolumeExportSelector.vue'
+import UpscaleModelPicker from '@/components/manga/UpscaleModelPicker.vue'
 
 const ui = useUiStore()
+const continuityTab = ref('first')
 
 /* Caso límite del filtro de género: nombre kilométrico (que tiene que recortarse con puntos
    suspensivos, no ensanchar la barra) y contadores de 1 a 4 cifras. */
@@ -36,11 +50,17 @@ const KIT_GEN = [
 ]
 
 const LONG = 'Shuu ni Ichido Classmate wo Kau Hanashi: Futari no Jikan, Iiwake no 5000-en'
+const groupedMenu = ref({ open: false, x: 0, y: 0 })
+function openGroupedMenu(event) { const r = event.currentTarget.getBoundingClientRect(); groupedMenu.value = { open: true, x: r.left, y: r.bottom } }
 const sel1 = ref('leyendo')
 const sel2 = ref('')
 const tbFilter = ref('all')
 const tbSort = ref('recent')
 const tbSearch = ref('')
+const matchSelected = ref([1, 2]), matchEdits = ref({})
+const matchFiles = [{ id: 1, name: 'Serie de ejemplo - 01.mkv', is_video: true, episode: 1, season: 1, ep_type: 'episode', size: 1e9 },
+  { id: 2, name: LONG + ' - copia 01.mkv', is_video: true, episode: 1, season: 1, ep_type: 'episode', size: 1e9 },
+  { id: 3, name: 'Sin identificar.mkv', is_video: true, episode: null, season: null, ep_type: 'episode', size: 2e8 }]
 
 const STATUS_OPTS = [
   { value: '', label: 'Sin estado' },
@@ -51,6 +71,8 @@ const STATUS_OPTS = [
 const MANY = Array.from({ length: 40 }, (_, i) => ({ value: `v${i}`, label: `Opción número ${i + 1}`, hint: `${i * 7}px` }))
 
 const CARDS = [
+  { caso: 'Hover informativo · biblioteca', props: { hoverActions: false, cover: '', title: 'Serie de ejemplo', tags: ['Aventura', 'Drama'], count: { done: 6, total: 12 } } },
+  { caso: 'Sin acciones ni géneros', props: { hoverActions: false, cover: '', title: 'Otra serie de ejemplo' } },
   { caso: 'Vistos ≠ disponibles', props: { cover: '', title: 'Serie de ejemplo', kindLabel: 'TV', watchProgress: { watched: 5, total: 12, available: 12, fraction: 5 / 12 }, tags: ['Aventura'] } },
   { caso: 'Normal', props: { cover: '', title: 'Ao no Hako', kindLabel: 'MANGA', status: { label: 'Leyendo', color: 'var(--azure)' }, count: { done: 24, total: 158 }, tags: ['Romance', 'Deportes'] } },
   { caso: 'Título kilométrico', props: { cover: '', title: LONG, kindLabel: 'MANGA', count: { done: 7, total: 12 }, tags: ['Comedia'] } },
@@ -69,6 +91,20 @@ const RAIL = [
 /* Riel «lo dejaste a medias»: el subtítulo lleva el TIEMPO (es lo que te hace reconocer la obra)
    y el recordatorio son las últimas páginas leídas. Aquí sin arte: interesa comprobar que la
    tarjeta aguanta sin miniatura y con un título kilométrico. */
+const RAIL_LONG = Array.from({ length: 18 }, (_, i) => ({ ...RAIL[i % RAIL.length], id: `rail-${i}`, title: `Serie en curso ${i + 1}` }))
+const cinemaBatchDemo = reactive({
+  batchSelector: null,
+  reviewSelection: () => ({ matches: {}, error: '' }),
+  closeBatchSelector() { this.batchSelector = null },
+  applyBatchSelection() { this.batchSelector = null },
+})
+function showCinemaBatch() {
+  cinemaBatchDemo.batchSelector = { status: 'ready', torrent: { title: 'Serie · Temporadas 1 y 2' }, files: [
+    { id: 0, name: 'Temporada 1/Serie S01E01.mkv', is_video: true, selected: false, size: 900000000, other_series: 'Otra temporada' },
+    { id: 1, name: 'Temporada 2/Serie S02E01.mkv', is_video: true, selected: true, size: 1200000000 },
+    { id: 2, name: 'Temporada 2/Serie S02E02.mkv', is_video: true, selected: true, size: 1200000000 },
+  ] }
+}
 const RAIL_MEDIAS = [
   { id: 1, thumb: '', title: 'Ikoku Nikki', subtitle: 'Cap. 34 · pág. 17 de 34 · hace 22 días',
     badge: 'Manga', tone: 'manga', progress: 47, recap: ['', '', ''] },
@@ -107,6 +143,27 @@ async function demoConfirm(danger) {
     </header>
 
     <section class="kit__s">
+      <h2 class="kit__h">Exportación y selección de subtítulos</h2>
+      <button class="kbtn" @click="openGroupedMenu">Menú agrupado · teclado</button>
+      <ContextMenu v-model:open="groupedMenu.open" :x="groupedMenu.x" :y="groupedMenu.y" :items="[{ section: 'Lectura' }, { label: 'Abrir muestra', icon: 'book', action: () => {} }, { section: 'Biblioteca' }, { label: 'Acción no disponible', disabled: true }, { label: 'Acción destructiva de muestra', danger: true, action: () => {} }]" />
+      <button class="kbtn" @click="ui.activityTask = { id: '__kitchen_task', title: 'Trabajo de muestra', label: 'Resultado parcial', status: 'error', outcome: { completed: 8, total: 10, unit: 'elementos', failed: [], retry: null } }">Detalle de trabajo · resultado parcial</button>
+    <div class="kit__continuity">
+      <button class="kbtn" @click="continuityTab = 'first'">Primer panel</button>
+      <button class="kbtn" @click="continuityTab = 'second'">Segundo panel</button>
+      <ContentPanel :view-key="continuityTab"><p>{{ continuityTab === 'first' ? 'El contenido aparece sin esperar una animación de salida.' : 'Los cambios de datos no reinician el panel; reducir movimiento desactiva esta entrada.' }}</p></ContentPanel>
+    </div>
+    <PlayerTrackList kind="audio" compact :tracks="[{ lang: 'jpn', title: 'Pista original con un nombre largo para verificar el truncado', codec: 'flac' }, { lang: 'spa', title: 'Doblaje español', codec: 'aac', channels: 2 }]" :selected="0" style="max-width: 14rem" />
+    <SubtitleTrackList compact style="max-width: 14rem" :tracks="[{ lang: 'spa', title: 'Una pista con un nombre largo para comprobar el ajuste', external: true, codec: 'ass' }, { lang: 'eng', external: false }]" :selected="0" />
+    <VolumeResultPreview name="Una obra con un nombre muy largo - Tomo 12" format="cbz" codec="webp" :quality="95" :chapters="[12, 13, 14]" :excluded="2" />
+    </section>
+    <section class="kit__s">
+      <h2 class="kit__h">Vista previa de episodio · sin archivo disponible</h2>
+      <button type="button" style="position: relative; width: 16rem; aspect-ratio: 16/9; background: var(--surface); border-radius: var(--r-sm)">
+        Portada conservada · episodio sin descargar
+        <EpisodeHoverPreview :anime="{ id: '__demo' }" :ep="{ num: 1 }" :enabled="false" />
+      </button>
+    </section>
+    <section class="kit__s">
       <h2 class="kit__h">Tipografía</h2>
       <div class="kit__box">
         <h1>Título h1 — display</h1>
@@ -118,6 +175,13 @@ async function demoConfirm(danger) {
         <p class="kit__mono">JetBrains Mono · 1234567890</p>
       </div>
     </section>
+    <section class="kit__s"><h2 class="kit__h">Exportación por tomos</h2><p class="kit__sub">Completo, incompleto, sin capítulos locales y sin rango confirmado. Ejemplo sin exportación real.</p><VolumeExportSelector title-id="ejemplo" :plan="[
+      { volume: '1', chapters: ['1', '2'], known: true, complete: true, missing: [], range: '1–2' },
+      { volume: '2', chapters: ['3'], known: true, complete: false, missing: ['4'], range: '3–4' },
+      { volume: '3', chapters: [], known: true, complete: false, missing: ['5'], range: '5' },
+      { volume: '4', chapters: [], known: false, complete: false, missing: [], range: '' },
+    ]" @export="ui.toast('Ejemplo: no se han creado archivos', 'info')" /></section>
+    <section class="kit__s"><h2 class="kit__h">Revisión de episodios</h2><p class="kit__sub">Duplicados, archivo sin identificar y nombre largo.</p><EpisodeMatchTable :files="matchFiles" v-model:selected="matchSelected" v-model:edits="matchEdits" /></section>
 
     <section class="kit__s">
       <h2 class="kit__h">Color</h2>
@@ -149,6 +213,10 @@ async function demoConfirm(danger) {
       <div class="kit__box kit__row">
         <ChapterProgress :task="{ status: 'downloading', progress: 7, total: 20 }" />
         <ChapterProgress :task="{ status: 'starting' }" />
+        <TaskProgress :value="42" label="Tarea activa" style="width: 8rem" />
+        <TaskProgress :value="42" state="paused" label="Tarea en pausa" style="width: 8rem" />
+        <TaskProgress :value="42" state="error" label="Tarea con error" style="width: 8rem" />
+        <TaskProgress indeterminate label="Preparando tarea" style="width: 8rem" />
         <ChapterProgress :task="{ status: 'downloading', progress: 288, total: 312 }" />
       </div>
     </section>
@@ -242,7 +310,13 @@ async function demoConfirm(danger) {
 
     <section class="kit__s">
       <h2 class="kit__h">Riel</h2>
-      <div class="kit__box"><ContinueRail :items="RAIL" title="Seguir viendo" /></div>
+      <div class="kit__box"><ContinueRail :items="RAIL" title="Seguir viendo">
+        <template #preview><EpisodeHoverPreview :anime="{ id: '__demo' }" :ep="{ num: 1 }" :enabled="false" /></template>
+      </ContinueRail></div>
+      <div class="kit__box"><ContinueRail :items="RAIL_LONG.slice(0, 12)" title="Seguir viendo" :more="{ label: 'Ver todos', hint: '18 animes iniciados', fn: () => {} }" /></div>
+      <div class="kit__box"><ContinueRail :items="RAIL" grid title="Animes iniciados · cuadros de episodio" /></div>
+      <div class="kit__box"><button class="is-primary" @click="showCinemaBatch">Probar selector de archivos · Cine</button></div>
+      <BatchFileSelector :controller="cinemaBatchDemo" />
       <!-- Los añadidos de la Portada en rieles: subtítulo, enlace lateral (aparece al hover),
            modo apagado y el recordatorio de páginas. Aquí se ven con títulos kilométricos. -->
       <div class="kit__box">
@@ -271,6 +345,30 @@ async function demoConfirm(danger) {
         <div class="kit__box"><EmptyState icon="search" title="Sin resultados para ese filtro.">
           <template #action><button class="is-primary"><Icon name="close" :size="15" /> Quitar filtros</button></template>
         </EmptyState></div>
+      </div>
+    </section>
+
+    <section class="kit__s">
+      <h2 class="kit__h">Selector de modelos · acción por manga</h2>
+      <p class="kit__sub">Borrador con acción propia; esta muestra no guarda preferencias ni carga modelos.</p>
+      <UpscaleModelPicker :models="{ mono: 'Modelo monocromo de muestra', color: 'Modelo a color de muestra', missing: 'Modelo no instalado' }" :colors="{ color: true }" :available="{ missing: false }" model-value="mono">
+        <template #actions="{ selected, valid }">
+          <p class="kit__note">Seleccionado: {{ selected }} · {{ valid ? 'Listo para guardar' : 'No disponible' }}. Confirmar no se simula en esta muestra.</p>
+        </template>
+      </UpscaleModelPicker>
+    </section>
+
+    <section class="kit__s">
+      <h2 class="kit__h">Resultado de torrent</h2>
+      <TorrentResultRow :torrent="{ title: '[Grupo de muestra] Serie con un nombre largo - 03 [1080p][HEVC][Multi-Sub]', group: 'Grupo de muestra', quality: '1080p', size: '1.4 GiB', seeders: 0, leechers: 2, episode: 3, isSpanish: true }" />
+      <TorrentResultRow added :torrent="{ title: 'Un paquete sin datos técnicos', episode: 0, content_status: 'unavailable' }" />
+    </section>
+    <section class="kit__s">
+      <h2 class="kit__h">Comparación de imágenes</h2>
+      <p class="kit__sub">Muestra local con división deslizable y recuperación si falta una imagen.</p>
+      <div class="kit__two">
+        <ImageComparison before="/api/upscale/preview/eula/detail/before" after="/api/upscale/preview/eula/detail/after" />
+        <ImageComparison before="/api/upscale/preview/missing/detail/before" after="/api/upscale/preview/missing/detail/after" />
       </div>
     </section>
 
@@ -320,6 +418,8 @@ async function demoConfirm(danger) {
 .kit__head { margin-bottom: var(--s-6); }
 .kit__head h1 { font-size: var(--fs-3xl); }
 .kit__sub { color: var(--ink-soft); font-size: var(--fs-sm); margin-top: var(--s-2); max-width: 56ch; }
+.kit__continuity { display: flex; flex-wrap: wrap; gap: var(--s-3); margin-block: var(--s-4); }
+.kit__continuity :deep(.content-panel) { flex-basis: 100%; color: var(--ink-soft); font-size: var(--fs-sm); }
 .kit__s { margin-bottom: var(--s-7); }
 .kit__h { font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: var(--tracking-caps);
   text-transform: uppercase; color: var(--azure); margin-bottom: var(--s-3);

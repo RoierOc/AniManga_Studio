@@ -131,3 +131,40 @@ def test_scan_reports_size_so_the_endpoint_need_not_stat(tmp_path):
     eps = _scan_local_episodes(str(tmp_path), {})
     assert eps, 'el escaneo no encontró los episodios'
     assert sum(e.get('size') or 0 for e in eps) == 6144
+
+
+def test_windows_conversion_is_shared_only_within_request(monkeypatch):
+    from flask import Flask
+    import api.anime as A
+    calls = []
+    monkeypatch.setattr(A.subprocess, 'check_output', lambda *a, **kw: calls.append(a) or b'/mnt/e/Anime\n')
+    app = Flask(__name__)
+    with app.test_request_context():
+        assert A._win_to_wsl('E:\\Anime') == '/mnt/e/Anime'
+        assert A._win_to_wsl('E:\\Anime') == '/mnt/e/Anime'
+    assert len(calls) == 1
+    with app.test_request_context():
+        A._win_to_wsl('E:\\Anime')
+    assert len(calls) == 2
+
+
+def test_qbt_request_cache_retains_candidate_containment_and_refreshes_roots(tmp_path, monkeypatch):
+    from flask import Flask
+    import api.anime as A
+    root = tmp_path / 'series'; root.mkdir()
+    first = root / '01.mkv'; first.write_bytes(b'video')
+    second = root / '02.mkv'; second.write_bytes(b'video')
+    outside = tmp_path / 'outside.mkv'; outside.write_bytes(b'private')
+    (root / 'escape.mkv').symlink_to(outside)
+    torrent = {'save_path': str(root)}
+    monkeypatch.setattr(A, '_prefiere_a4k', lambda path: path)
+    app = Flask(__name__)
+    with app.test_request_context():
+        assert A._qbt_file_path(torrent, '01.mkv') == str(first)
+        assert A._qbt_file_path(torrent, '02.mkv') == str(second)
+        assert A._qbt_file_path(torrent, 'escape.mkv') == ''
+        assert A._qbt_file_path(torrent, '../outside.mkv') == ''
+        assert A._qbt_file_path(torrent, '/outside.mkv') == ''
+    first.unlink(); second.unlink(); (root / 'escape.mkv').unlink(); root.rmdir()
+    with app.test_request_context():
+        assert A._qbt_file_path(torrent, '01.mkv') == ''

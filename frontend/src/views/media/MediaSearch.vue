@@ -18,7 +18,7 @@ const results = computed(() => store.results)
 
 async function add(r) {
   if (r.already) return
-  const ok = await store.add(r.ext_id, kind.value)
+  const ok = await store.add(r.ext_id, r.kind)
   if (ok) r.already = true
 }
 
@@ -74,7 +74,7 @@ function onType() {
                  :play-icon="r.already ? 'check' : (store.adding === r.ext_id ? 'refresh' : 'plus')"
                  :play-done="!!r.already" :play-busy="store.adding === r.ext_id"
                  alt-label=""
-                 @open="add(r)" @play="add(r)" />
+                 @open="store.openCatalog(r, r.kind)" @play="add(r)" />
     </div>
   </div>
 </template>

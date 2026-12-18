@@ -8,11 +8,14 @@ const ui = useUiStore()
   <Teleport to="body">
     <div class="toaster">
       <TransitionGroup name="toast">
-        <div v-for="t in ui.toasts" :key="t.id" class="toast" :class="`toast--${t.type}`">
+        <div v-for="t in ui.toasts" :key="t.id" class="toast"
+             @mouseenter="ui.holdToast(t.id, 'hover', true)" @mouseleave="ui.holdToast(t.id, 'hover', false)"
+             @focusin="ui.holdToast(t.id, 'focus', true)" @focusout="ui.holdToast(t.id, 'focus', false)"
+             :class="`toast--${t.type}`">
           <span class="toast__bar" />
-          <span class="toast__msg">{{ t.message }}</span>
+          <span class="toast__msg" :role="t.type === 'error' ? 'alert' : 'status'">{{ t.message }}</span>
           <button v-if="t.action" class="toast__action" @click="ui.runToastAction(t.id)">{{ t.action.label }}</button>
-          <button class="toast__x" @click="ui.dismissToast(t.id)"><Icon name="close" :size="14" /></button>
+          <button class="toast__x" aria-label="Cerrar aviso" @click="ui.dismissToast(t.id)"><Icon name="close" :size="14" /></button>
         </div>
       </TransitionGroup>
     </div>

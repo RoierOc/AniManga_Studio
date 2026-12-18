@@ -53,7 +53,13 @@ function _pushIfChanged() {
 
 // Watch for changes without touching call sites: light poll + flush on tab hide/unload.
 export function startPrefSync() {
-  setInterval(_pushIfChanged, 4000)
-  window.addEventListener('visibilitychange', () => { if (document.hidden) _pushIfChanged() })
+  let timer
+  function syncVisibility() {
+    clearInterval(timer)
+    if (document.hidden) _pushIfChanged()
+    else timer = setInterval(_pushIfChanged, 4000)
+  }
+  syncVisibility()
+  document.addEventListener('visibilitychange', syncVisibility)
   window.addEventListener('beforeunload', _pushIfChanged)
 }
