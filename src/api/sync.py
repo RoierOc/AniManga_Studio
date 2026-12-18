@@ -149,8 +149,8 @@ def _collect_profile():
 def _apply_profile():
     """Merge the profile files back into local state (additive, never destroys)."""
     from api.backup import apply_payload
-    from api.reader import (_history_read, _history_write, _progress_path,
-                            _progress_read, merge_progress)
+    from api.history_store import merge_reading
+    from api.reader import _progress_path, _progress_read, merge_progress
 
     counts = apply_payload({
         'manga': _read_json('manga.json', None),
@@ -161,13 +161,7 @@ def _apply_profile():
     # Reading history: union by (title, chapter), keep the newest read_at.
     incoming = _read_json('reading.json', [])
     if isinstance(incoming, list) and incoming:
-        merged = {}
-        for h in _history_read() + incoming:
-            k = (h.get('title'), str(h.get('chapter')))
-            if k not in merged or h.get('read_at', 0) > merged[k].get('read_at', 0):
-                merged[k] = h
-        ordered = sorted(merged.values(), key=lambda h: h.get('read_at', 0), reverse=True)
-        _history_write(ordered)
+        merge_reading(incoming)
 
     # Progreso de manga: se FUNDE con lo local (unión de leídos, la posición más reciente
     # gana), nunca se sustituye — restaurar no puede borrar lo que has leído en esta máquina.

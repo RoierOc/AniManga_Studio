@@ -1,0 +1,23 @@
+[Unit]
+Description=AniManga Studio - Renderizador Anime4K para Android
+After=animanga-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/animanga-server
+Environment=HOME=%h/apps/animanga-server/data/home
+Environment=DATA_ROOT=%h/apps/animanga-server/data
+Environment=PYTHONPATH=%h/apps/animanga-server/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=ANIMANGA_SHADER_DIR=%h/.config/mpv/shaders
+ExecStart=%h/apps/animanga-server/.venv/bin/python -u deployment/render-pc.py
+StandardOutput=append:%h/apps/animanga-server/data/render-pc.log
+StandardError=append:%h/apps/animanga-server/data/render-pc.log
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

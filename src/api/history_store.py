@@ -97,6 +97,21 @@ def _roll(kind: str, history: list) -> list:
     return history[:LIVE_KEEP]
 
 
+def merge_reading(incoming: list) -> None:
+    """Restore the recent reading list without racing a reader update."""
+    with _write_lock:
+        live, _, _ = _paths('reading')
+        current = _read_history(live)
+        merged = {}
+        for item in current + incoming:
+            key = item.get('title'), str(item.get('chapter'))
+            if key not in merged or item.get('read_at', 0) > merged[key].get('read_at', 0):
+                merged[key] = item
+        ordered = sorted(merged.values(), key=lambda h: h.get('read_at', 0), reverse=True)
+        if ordered != current:
+            write_json_atomic(live, _roll('reading', ordered), indent=2, keep_backup=True)
+
+
 def append(kind: str, entry: dict, **kwargs) -> None:
     with _write_lock:
         _append(kind, entry, **kwargs)

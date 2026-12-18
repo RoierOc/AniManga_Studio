@@ -1,0 +1,20 @@
+[Unit]
+Description=AniManga Studio - Prisma Server
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/animanga-server
+Environment=HOME=%h/apps/animanga-server/data/home
+Environment=DATA_ROOT=%h/apps/animanga-server/data
+Environment=SERVER_LOG=%h/apps/animanga-server/data/flask.log
+Environment=PYTHONPATH=%h/apps/animanga-server/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=REMOTE_PUBLIC_PORT=5103
+ExecStart=%h/apps/animanga-server/.venv/bin/python -m waitress --listen=127.0.0.1:5111 --listen=0.0.0.0:5103 --threads=8 --channel-timeout=3600 app:app
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -2,7 +2,9 @@
 
 <p align="center"><strong>English</strong> · <a href="README.es.md">Español</a></p>
 
-# AniManga Studio
+# AniManga Studio · Linux Lite
+
+[**Linux Lite setup →**](docs/LINUX_LITE.md) · Start here for the systemd services, local pairing and GPU requirements. The Windows instructions below cover the main edition.
 
 **A self-hosted anime and manga manager powered by AI image enhancement.** Organize your collection, discover releases, read manga and watch anime in one desktop application: real-time Anime4K CNN shaders for anime, and local PyTorch super-resolution models for manga.
 
@@ -197,7 +199,7 @@ The main desktop configuration is **Windows with a native Rust/WebView2 + libmpv
 4. Configure qBittorrent's WebUI for torrents and Suwayomi for additional sources.
 
 ```bash
-git clone https://github.com/RoierOc/AniManga_Studio.git
+git clone --branch feature/linux-server https://github.com/RoierOc/AniManga_Studio.git
 cd AniManga_Studio
 ```
 
