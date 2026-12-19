@@ -85,6 +85,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod paths;
 mod player;
+mod hdr;
 mod rtx;
 mod study;
 mod study_state;
@@ -1162,6 +1163,14 @@ fn handle_ipc(webview: &ICoreWebView2, msg: &str) {
             if let Some(v) = json_num(msg, "value") {
                 with_existing_player(move |p| p.set_bright(v as f32));
             }
+        }
+        "hdr" => {
+            let settings = hdr::Settings {
+                original: json_bool(msg, "original").unwrap_or(false),
+                expand: json_bool(msg, "expand").unwrap_or(false),
+                peak: json_num(msg, "peak").unwrap_or_default() as u32,
+            };
+            with_existing_player(move |p| p.set_hdr(settings));
         }
         "sat" => {
             if let Some(v) = json_num(msg, "value") {

@@ -308,6 +308,18 @@ function setA4k(id) { store.setNative4kTier(id); menuOpen.value = ''; poke() }
 function setSpeed(s) { store.setNativeSpeed(s); menuOpen.value = ''; poke() }
 function bumpSubScale(d) { store.setNativeSubScale((np.value.subScale || 1) + d); poke() }
 function bumpSubSync(d) { store.setNativeSubSync((np.value.subSync || 0) + d); poke() }
+const signal = computed(() => {
+  const status = np.value?.hdrStatus
+  if (!status) return 'Detectando señal…'
+  if (status.expanded) return 'SDR → HDR · Luces ampliadas'
+  if (status.pq) return 'HDR · PQ / BT.2020'
+  return status.source ? 'HDR → SDR' : 'SDR'
+})
+function hdr(patch) { store.setNativeHdr(patch); poke() }
+function peakStep(delta) {
+  const n = np.value.peak || np.value.hdrStatus?.peak || 1000
+  hdr({ peak: Math.min(10000, Math.max(250, n + delta)) })
+}
 function bumpBright(d) { store.setNativeBright((np.value.bright || 1) + d); poke() }
 function setBright(v) { store.setNativeBright(v); poke() }
 function bumpSat(d) { store.setNativeSat((np.value.sat || 1) + d); poke() }
@@ -539,7 +551,29 @@ onBeforeUnmount(() => window.removeEventListener('resize', measureStudy))
                     @click="menuOpen = menuOpen === 'a4k' ? '' : 'a4k'">
               <Icon name="spark" :size="13" /> {{ scaleLabel }}
             </button>
-            <div v-if="menuOpen === 'a4k'" class="wp__menu" @wheel.stop>
+            <div v-if="menuOpen === 'hdr'" class="wp__menu wp__menu--hdr" @wheel.stop>
+              <button @click="menuOpen = 'a4k'">‹ Imagen · {{ np.isLive ? 'Cine' : 'Anime' }}</button>
+              <p class="wp__nota" role="status">{{ signal }}</p>
+              <button :aria-pressed="!np.original" @click="hdr({ original: !np.original })">
+                Ajuste HDR · {{ np.original ? 'Original' : 'Adaptativo' }}
+              </button>
+              <template v-if="!np.original && np.hdrStatus?.display">
+                <div class="wp__subsize">
+                  <span>Pico</span>
+                  <button aria-label="Restar 50 nits" :disabled="np.peak === 250" @click="peakStep(-50)">−</button>
+                  <b>{{ np.peak || np.hdrStatus.peak || 'Auto' }}{{ np.peak || np.hdrStatus.peak ? ' nits' : '' }}</b>
+                  <button aria-label="Sumar 50 nits" :disabled="np.peak === 10000" @click="peakStep(50)">+</button>
+                </div>
+                <button v-if="np.peak" @click="hdr({ peak: 0 })">Usar brillo de la pantalla</button>
+                <button v-if="!np.hdrStatus.source" :aria-pressed="np.expand" @click="hdr({ expand: !np.expand })">
+                  Ampliar luces SDR · {{ np.expand ? 'Sí' : 'No' }}
+                </button>
+                <p v-if="np.expand && !np.hdrStatus.source && !np.hdrStatus.expanded" class="wp__nota">Requiere SDR compatible y salida HDR de al menos 400 nits.</p>
+              </template>
+              <p v-else-if="!np.original" class="wp__nota">Activa HDR en Windows para ajustar el pico y ampliar luces SDR.</p>
+            </div>
+            <div v-else-if="menuOpen === 'a4k'" class="wp__menu" @wheel.stop>
+              <button v-if="np.hdrStatus && np.tier !== 'live_rtx'" @click="menuOpen = 'hdr'">HDR y color · {{ signal }} ›</button>
               <div class="wp__subsize" @click.stop data-tip="Ajusta los medios tonos (gamma) para igualar tu mpv. Doble clic = neutro.">
                 <span>Gamma</span>
                 <button :disabled="np.bright <= 0.5" aria-label="Menos gamma" @click="bumpBright(-0.05)">−</button>
@@ -763,6 +797,8 @@ onBeforeUnmount(() => window.removeEventListener('resize', measureStudy))
   background: rgba(10, 14, 24, 0.96); border: 1px solid var(--line); border-radius: var(--r-md);
   backdrop-filter: blur(10px); box-shadow: var(--shadow-lg);
 }
+.wp__menu--hdr { width: 16rem; }
+.wp__menu--hdr .wp__subsize { position: static; margin: 0; }
 .wp__menu--tracks { width: 14rem; max-width: calc(100vw - 2 * var(--s-4)); }
 .wp__menu button {
   display: block; width: 100%; text-align: left; padding: var(--s-2) var(--s-3);

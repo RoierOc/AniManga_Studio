@@ -21,6 +21,7 @@ const { animeStore, nativeSend } = vi.hoisted(() => ({
     setNativeSubScale: vi.fn(),
     setNativeSubSync: vi.fn(),
     setNativeBright: vi.fn(),
+    setNativeHdr: vi.fn(),
     setNativeSat: vi.fn(),
     nativeSkipOp: vi.fn(),
     toggleNativeFullscreen: vi.fn(),
@@ -169,4 +170,16 @@ it('usa el título de la playlist de cine y no consulta metadatos de anime', asy
   expect(wrapper.findAll('.wp__ep')[0].text()).toContain('Piloto')
   expect(wrapper.findAll('.wp__ep')[0].classes()).toContain('is-watched')
   expect(animeStore.loadEpMeta).not.toHaveBeenCalled()
+})
+
+it('muestra el pico medido y solo ofrece ampliar luces para material SDR', async () => {
+  animeStore.nativePlayer.hdrStatus = { source: false, display: true, peak: 1037, pq: false }
+  wrapper = mount(NativePlayerOverlay, { global: { stubs: { Teleport: true, Icon: true } } })
+  await wrapper.get('button[aria-label="Anime4K"]').trigger('click')
+  await wrapper.findAll('button').find(b => b.text().includes('HDR y color')).trigger('click')
+  expect(wrapper.get('.wp__menu--hdr').text()).toContain('1037 nits')
+  await wrapper.get('[aria-label="Restar 50 nits"]').trigger('click')
+  expect(animeStore.setNativeHdr).toHaveBeenCalledWith({ peak: 987 })
+  await wrapper.findAll('button').find(b => b.text().includes('Ampliar luces SDR')).trigger('click')
+  expect(animeStore.setNativeHdr).toHaveBeenCalledWith({ expand: true })
 })

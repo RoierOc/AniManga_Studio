@@ -770,6 +770,8 @@ pub struct Player {
     // display HDR. El contenido SDR (la mayoría) va como SDR sRGB aunque el display sea
     // HDR — igual que mpv.exe con target-colorspace-hint=yes (Windows aplica el slider).
     pq: Cell<bool>,
+    hdr: Cell<crate::hdr::Settings>,
+    expanded: Cell<bool>,
     // Control manual OPCIONAL de gamma del usuario (neutro por defecto; el match con mpv
     // ya es automático vía colorspace, esto solo permite gusto personal fino).
     bright: Cell<f32>,
@@ -1153,6 +1155,8 @@ impl Player {
             main_hwnd: hwnd,
             display_hdr: Cell::new(want_hdr),
             pq: Cell::new(false),
+            hdr: Cell::default(),
+            expanded: Cell::new(false),
             bright: Cell::new(1.0),
             tier: RefCell::new(String::new()),
             active: Cell::new(false),
@@ -1365,6 +1369,7 @@ impl Player {
         // puede ejecutarse antes de que el archivo cargue y quedar ignorado.
         let s = if start > 1.0 { format!("{start}") } else { "none".to_string() };
         let _ = self.engine().set_property("start", s.as_str());
+        self.expansion(false);
         self.logged.set(false); // volver a registrar params para el archivo nuevo
         self.active.set(true); // empezar a renderizar
         self.needs_render.set(true); // garantizar el primer dibujado del archivo nuevo
@@ -1495,18 +1500,52 @@ impl Player {
     /// durante el cambio; `set` reemplaza la lista entera de forma atómica.
     pub fn set_shaders(&self, tier: &str) -> Result<(), String> {
         self.leave_rtx(true)?;
-        let paths = shader_paths(tier);
-        let rc = mpv_command_args(&self.engine(), &["change-list", "glsl-shaders", "set", &paths]);
+        self.install_chain(tier, self.expanded.get())?;
+        *self.tier.borrow_mut() = tier.to_string();
+        self.needs_render.set(true);
+        Ok(())
+    }
+
+    fn install_chain(&self, tier: &str, expand: bool) -> Result<(), String> {
+        let mut paths = shader_paths(tier);
+        if expand {
+            let file = std::env::current_exe().map_err(|e| e.to_string())?
+                .with_file_name("shaders").join("sdr-highlights.hook");
+            if !file.is_file() { return Err("Falta el shader de luces SDR".into()); }
+            if !paths.is_empty() { paths.push(';'); }
+            paths.push_str(&file.to_string_lossy().replace('\\', "/"));
+        }
+        let rc = mpv_command_args(&self.mpv, &["change-list", "glsl-shaders", "set", &paths]);
         if rc < 0 {
             log_line(&format!("[shaders] no se pudo aplicar tier={tier} rc={rc}"));
             return Err("No se pudo aplicar el perfil de escalado".into());
         }
-        *self.tier.borrow_mut() = tier.to_string();
-        // (Sin shader de ganancia: distorsionaba el color tras Anime4K —rojo/saturado— y
-        // metía un pase extra que lagueaba. El match de brillo con mpv es ahora automático
-        // vía el colorspace correcto por contenido, ver apply_content_colorspace.)
-        self.needs_render.set(true); // aplicar el tier al frame actual aunque esté en pausa
         Ok(())
+    }
+
+    pub fn set_hdr(&self, settings: crate::hdr::Settings) {
+        self.hdr.set(settings);
+        if self.logged.get() && self.rtx.borrow().is_none() {
+            unsafe { self.apply_content_colorspace(); }
+            self.needs_render.set(true);
+        }
+    }
+
+    fn expansion(&self, enable: bool) -> bool {
+        if enable != self.expanded.get() {
+            if let Err(e) = self.install_chain(&self.tier.borrow(), enable) {
+                log_line(&format!("[hdr] {e}"));
+                return false;
+            }
+            self.expanded.set(enable);
+        }
+        true
+    }
+
+    fn report_hdr(&self, source: bool, peak: u32) {
+        self.profile_events.borrow_mut().push(format!(
+            r#"{{"event":"hdr_status","source":{},"pq":{},"expanded":{},"peak":{},"display":{}}}"#,
+            source, self.pq.get(), self.expanded.get(), peak, self.display_hdr.get()));
     }
 
     /// Ajuste de gamma del usuario, por el ecualizador NATIVO de mpv (propiedad `gamma`,
@@ -1564,7 +1603,15 @@ impl Player {
             return false;
         };
 
-        if display_hdr && content_hdr {
+        let settings = self.hdr.get();
+        let mut desc = monitor_output_desc(&self.device, self.main_hwnd);
+        let peak = settings.target(desc_hdr(&desc).1);
+        let expand = settings.expand_sdr(desc_hdr(&desc).1, content_hdr, &src_gamma);
+        let gamut = if settings.original { "auto" } else { "desaturate" };
+        if self.mpv.set_property("gamut-mapping-mode", gamut).is_err() {
+            log_line("[hdr] gamut mapping unavailable");
+        }
+        if display_hdr && (content_hdr || expand) {
             // Camino HDR real: emitir PQ solo si el swapchain de composición lo ACEPTA
             // (CheckColorSpaceSupport + SetColorSpace1 OK); si no, cae a SDR abajo.
             let cs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -1572,22 +1619,29 @@ impl Player {
                 sc3.CheckColorSpaceSupport(cs),
                 Ok(sup) if sup & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0
             );
-            if supported && sc3.SetColorSpace1(cs).is_ok() {
-                let _ = self.mpv.set_property("target-prim", "bt.2020");
-                let _ = self.mpv.set_property("target-trc", "pq");
-                let _ = self.mpv.set_property("target-peak", "auto");
-                if let Some(d) = monitor_output_desc(&self.device, self.main_hwnd) {
-                    apply_hdr_metadata(&self.swapchain, &d);
+            let target = if peak == 0 { "auto".to_owned() } else { peak.to_string() };
+            if supported && sc3.SetColorSpace1(cs).is_ok()
+                && self.mpv.set_property("target-prim", "bt.2020").is_ok()
+                && self.mpv.set_property("target-trc", "pq").is_ok()
+                && self.mpv.set_property("target-peak", target.as_str()).is_ok()
+                && self.expansion(expand)
+            {
+                if let Some(d) = desc.as_mut() {
+                    if peak != 0 {
+                        d.MaxLuminance = peak as f32;
+                        d.MaxFullFrameLuminance = d.MaxFullFrameLuminance.min(d.MaxLuminance);
+                    }
+                    apply_hdr_metadata(&self.swapchain, d);
                 }
                 self.pq.set(true);
-                log_line(&format!(
-                    "[cs] contenido HDR ({src_gamma}) + display HDR -> salida PQ/bt.2020 real"
-                ));
+                self.report_hdr(content_hdr, peak);
+                log_line(&format!("[cs] {src_gamma} -> PQ/bt.2020 peak={target} expand={expand}"));
                 return true;
             }
             log_line("[cs] contenido HDR pero swapchain NO aceptó PQ -> SDR sRGB");
         }
 
+        self.expansion(false);
         // Camino SDR (default): swapchain sRGB + salida SDR nativa. En display HDR, Windows
         // sube el blanco al slider "brillo de contenido SDR" == comportamiento de mpv.exe.
         let _ = sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -1595,6 +1649,7 @@ impl Player {
         let _ = self.mpv.set_property("target-trc", "auto");
         let _ = self.mpv.set_property("target-peak", "auto");
         self.pq.set(false);
+        self.report_hdr(content_hdr, 0);
         log_line(&format!(
             "[cs] contenido {} + display_hdr={display_hdr} -> salida SDR sRGB (Windows blanco SDR {:.0} nits)",
             if content_hdr { "HDR-sin-PQ" } else { "SDR" },

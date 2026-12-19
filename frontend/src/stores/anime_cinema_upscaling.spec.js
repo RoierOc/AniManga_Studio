@@ -51,3 +51,15 @@ it('no acepta RTX desde el dominio de anime', () => {
   expect(store.nativePlayer.tier).toBe('high')
   expect(send).not.toHaveBeenCalled()
 })
+
+it('separa el perfil de imagen de cine y anime conservando los ajustes anteriores', async () => {
+  const { imageSettings } = await import('@/lib/nativeImage')
+  localStorage.setItem('anime-native-sat', '1.2')
+  const store = useAnimeStore()
+  store.nativePlayer = { isLive: true, ...imageSettings(true) }
+  store.setNativeSat(1.1)
+  store.setNativeHdr({ peak: 800, expand: true })
+  expect(send).toHaveBeenCalledWith('hdr', { peak: 800, expand: true, original: false })
+  expect(imageSettings(false)).toMatchObject({ sat: 1.2, peak: 0, expand: false })
+  expect(imageSettings(true)).toMatchObject({ sat: 1.1, peak: 800, expand: true })
+})

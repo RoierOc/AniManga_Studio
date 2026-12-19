@@ -1,3 +1,4 @@
+import { imageSettings, saveImageSettings } from '@/lib/nativeImage'
 import { retainLibraryIdentity } from '@/lib/libraryIdentity'
 import { applySubtitleTiming, nativeSubtitleIndex } from '@/lib/subtitleTiming'
 import { defineStore } from 'pinia'
@@ -280,8 +281,6 @@ export const useAnimeStore = defineStore('anime', {
     nativeSubScale: Number(localStorage.getItem('anime-native-subscale') ?? 1), // 0.5..2
     nativeSubStyle: _loadSubStyle(),   // {font,size,bold,outline,shadow} — ver SUB_STYLE_DEFAULT
     subFonts: [],                      // familias instaladas, para el selector de Ajustes
-    nativeBright: Number(localStorage.getItem('anime-native-bright') ?? 1), // 0.5..3 gamma (HDR)
-    nativeSat: Number(localStorage.getItem('anime-native-sat') ?? 1), // 0.5..3 saturación (HDR)
   }),
 
   getters: {
@@ -1063,7 +1062,7 @@ export const useAnimeStore = defineStore('anime', {
         _lastReport: 0,
         audioTracks: [], subTracks: [], aid: 1, sid: 0,
         speed: 1, subScale: this.nativeSubScale, subSync: 0, subSpeed: 1,
-        bright: this.nativeBright, sat: this.nativeSat,
+        ...imageSettings(!!opts.progressKey),
         progressKey: opts.progressKey || null,
         onProgress: opts.onProgress || null,
         // Lista para el panel de episodios del reproductor. En anime sale de `anime.episodes`;
@@ -1181,10 +1180,9 @@ export const useAnimeStore = defineStore('anime', {
       // tiene que leer los estilos del MKV, y no merece retrasar la imagen por ello.
       this._applyNativeSubStyle()
       // Ajustes de imagen HDR (ecualizadores nativos de mpv): gamma + saturación.
-      if (this.nativeBright !== 1) nativeSend('bright', { value: this.nativeBright })
-      if (this.nativeSat !== 1) nativeSend('sat', { value: this.nativeSat })
-      this.nativePlayer.bright = this.nativeBright
-      this.nativePlayer.sat = this.nativeSat
+      this.applyNativeHdr()
+      nativeSend('bright', { value: this.nativePlayer.bright })
+      nativeSend('sat', { value: this.nativePlayer.sat })
     },
 
     // Suscripción única a los eventos que envía Rust (tiempo/estado).
@@ -1192,6 +1190,10 @@ export const useAnimeStore = defineStore('anime', {
       if (this._nativeSubbed) return
       this._nativeSubbed = true
       onNativeMessage((d) => {
+        if (d?.event === 'hdr_status' && this.nativePlayer) {
+          this.nativePlayer.hdrStatus = d
+          return
+        }
         if (d?.event === 'video_profile' && d.error && !d.request && this.nativePlayer?.isLive
             && this.nativePlayer.tier === 'live_rtx' && !this.nativePlayer.profileChanging) {
           this.nativePlayer.tier = this.nativeLiveTier = cinemaTier(d.tier)
@@ -1382,23 +1384,25 @@ export const useAnimeStore = defineStore('anime', {
       if (this.nativePlayer) this.nativePlayer.subSync = v
       nativeSend('setprop', { name: 'sub-delay', value: String(v) })
     },
-    // Gamma: ecualizador nativo de mpv para calzar el gamma un pelín superior de mpv en
-    // HDR. 1.0 = neutro. Sin shader (sin rojo/lag).
-    setNativeBright(v) {
-      v = Math.min(3, Math.max(0.5, Math.round(v * 100) / 100))
-      this.nativeBright = v
-      localStorage.setItem('anime-native-bright', String(v))
-      if (this.nativePlayer) this.nativePlayer.bright = v
-      nativeSend('bright', { value: v })
+    applyNativeHdr() {
+      const { original, peak, expand } = this.nativePlayer
+      nativeSend('hdr', { original, peak, expand })
     },
-    // Saturación: ecualizador nativo de mpv; devuelve el "punch" que el gamma le quita.
-    setNativeSat(v) {
-      v = Math.min(3, Math.max(0.5, Math.round(v * 100) / 100))
-      this.nativeSat = v
-      localStorage.setItem('anime-native-sat', String(v))
-      if (this.nativePlayer) this.nativePlayer.sat = v
-      nativeSend('sat', { value: v })
+    setNativeHdr(patch) {
+      if (!this.nativePlayer) return
+      Object.assign(this.nativePlayer, patch)
+      saveImageSettings(this.nativePlayer)
+      this.applyNativeHdr()
     },
+    setNativeLevel(name, value) {
+      if (!this.nativePlayer) return
+      const v = Math.min(3, Math.max(0.5, Math.round(value * 100) / 100))
+      this.nativePlayer[name] = v
+      saveImageSettings(this.nativePlayer)
+      nativeSend(name, { value: v })
+    },
+    setNativeBright(v) { this.setNativeLevel('bright', v) },
+    setNativeSat(v) { this.setNativeLevel('sat', v) },
     toggleNativeFullscreen() {
       if (!this.nativePlayer && !this.nativeFullscreen) return
       if (useUiStore().fullscreen) return useUiStore().setFullscreen(false)
