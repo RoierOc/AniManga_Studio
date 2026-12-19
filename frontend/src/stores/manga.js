@@ -41,31 +41,11 @@ function preferredLang(langs) {
   return langs[0] || ''
 }
 
-// Build a plain { chapterKey: {status, progress, total, pct} } map from a
-// {chapterKey: taskId} table and the live task-status dict. Returns plain data
-// so Vue tracks it through a normal computed (the previous getter-returning-a-
-// function pattern did not re-render the progress rings).
-function buildProgressMap(taskTable, statusDict) {
-  const out = {}
-  for (const [ch, tid] of Object.entries(taskTable)) {
-    const d = statusDict[tid] || {}
-    const total = d.total || 0
-    const progress = d.progress || 0
-    out[ch] = {
-      status: d.status || 'starting',
-      progress,
-      total,
-      pct: total ? Math.min(100, Math.round((progress / total) * 100)) : 0,
-    }
-  }
-  return out
-}
-
 /* ── Modelo unificado de tareas para el Centro de Actividad ─────────────────────
    Aplana CADA entrada de estado del backend (download/upscale/export/transplant) a una
    forma común que el indicador de la TopBar, el drawer, la vista Actividad y el progreso
    contextual del modal consumen por igual — una sola fuente de verdad. */
-const _TASK_TERMINAL = ['done', 'complete', 'cancelled', 'error', 'interrupted']
+const finished = status => ['done', 'cancelled', 'error'].includes(_mapStatus(status))
 
 function _pct(progress, total, fallback = 0) {
   if (total) return Math.min(100, Math.round((progress || 0) / total * 100))
@@ -110,7 +90,7 @@ function normalizeTask(kind, id, v, actual = null) {
   }
   if (kind === 'download')
     return { ...base, mangaId: v.title || '', title: v.title || '', chapter: v.chapter,
-      pct: _pct(v.progress, v.total), label: v.chapter != null ? `Cap. ${v.chapter}` : 'Descarga' }
+      pages: v.progress ?? 0, total: v.total, pct: _pct(v.progress, v.total), label: v.chapter != null ? `Cap. ${v.chapter}` : 'Descarga' }
   if (kind === 'upscale')
     return { ...base, mangaId: v.title || '', title: v.title || '', chapter: v.chapter,
       pages: v.progress ?? v.current ?? 0, total: v.total, color: !!v.color,
@@ -500,30 +480,28 @@ export const useMangaStore = defineStore('manga', {
       const t = s.upscale[taskId(s.current.id, chapter, 'upscale')]
       return t && ['starting', 'started', 'upscaling'].includes(t.status) ? t : null
     },
-    // Download/upscale progress as PLAIN reactive maps keyed by chapter.
-    // A computed map (clear deps on dlTasks + downloads) re-renders reliably,
-    // unlike the old getter-returning-a-function which the template read several
-    // times per binding and Vue failed to track — the rings stayed at 0%.
-    downloadByChapter: (s) => buildProgressMap(s.dlTasks, s.downloads),
-    upscaleByChapter: (s) => buildProgressMap(s.upTasks, s.upscale),
-    // Progreso del escalado a COLOR por capítulo — se lee de las tareas con flag `color`
-    // en el snapshot de upscale (task_id propio `_color`), keyed por número de capítulo.
-    colorByChapter: (s) => {
-      const out = {}
-      for (const v of Object.values(s.upscale)) {
-        if (!v || !v.color || v.chapter == null) continue
-        const total = v.total || 0, progress = v.progress || 0
-        out[String(v.chapter)] = {
-          status: v.status || 'upscaling', progress, total,
-          pct: total ? Math.min(100, Math.round((progress / total) * 100)) : (v.status === 'complete' ? 100 : 0),
+    // El SSE también incluye lotes y trabajos iniciados antes de abrir la ficha.
+    chapterJobs() {
+      const jobs = {}
+      if (!this.current) return jobs
+      for (const t of this.liveTasks) {
+        if (t.mangaId !== this.current.id || t.chapter == null || t.chapter === 'todo') continue
+        if (t.kind !== 'download' && t.kind !== 'upscale') continue
+        if (jobs[t.chapter]?.status === 'running') continue
+        jobs[t.chapter] = t
+      }
+      // Antes del primer evento, mostrar la petición local sin inventar un porcentaje.
+      for (const [kind, ids, snapshot] of [['download', this.dlTasks, this.downloads], ['upscale', this.upTasks, this.upscale]]) {
+        for (const [ch, id] of Object.entries(ids)) {
+          if (!snapshot[id] && !this.cancelledIds.includes(id)) jobs[ch] ??= { kind, id, status: 'starting' }
         }
       }
-      return out
+      return jobs
     },
     sortedChapters: (s) => [...s.chapters].sort((a, b) => parseFloat(b.chapter) - parseFloat(a.chapter)),
     mdLangs: (s) => [...new Set(s.mdChapters.map(c => c.language).filter(Boolean))].sort(),
     // Filas LOCALES (archivos ya descargados), ocultando las que tienen una descarga EN VUELO
-    // (para que se vea el anillo de progreso en vez de las páginas a medias). Base compartida
+    // (para que se vea el progreso en vez de las páginas a medias). Base compartida
     // por `mergedChapters` (modo navegar) y `collectionChapters` (modo curado) — una sola
     // definición de "qué tengo en disco ahora mismo".
     _localRows: (s) => {
@@ -796,7 +774,7 @@ export const useMangaStore = defineStore('manga', {
         // Escalado a color completado → marca el capítulo como "color hecho" (oculta el botón,
         // como el 4K). El marcador en disco (loadColorStatus) es la verdad persistente.
         for (const v of Object.values(this.upscale)) {
-          if (v && v.color && v.chapter != null && (v.status === 'complete' || v.status === 'done') && !this.colorDone[String(v.chapter)])
+          if (v?.color && v.title === this.current?.id && v.chapter != null && v.chapter !== 'todo' && (v.status === 'complete' || v.status === 'done') && !this.colorDone[String(v.chapter)])
             this.colorDone = { ...this.colorDone, [String(v.chapter)]: true }
         }
         // Drop cancelled ids once the backend has actually stopped them (terminal
@@ -814,15 +792,14 @@ export const useMangaStore = defineStore('manga', {
         // Clean up finished chapter tasks straight from the SSE snapshot — this replaces
         // the old 1-second polling loop (one extra request per active task per second),
         // since the stream already carries every download/upscale status every 500 ms.
-        const TERMINAL = ['complete', 'done', 'cancelled', 'error']
         let refreshCh = false, refreshUp = false
         for (const [ch, tid] of Object.entries(this.dlTasks)) {
           const v = this.downloads[tid]
-          if (v && TERMINAL.includes(v.status)) { delete this.dlTasks[ch]; refreshCh = true }
+          if (v && finished(v.status)) { delete this.dlTasks[ch]; refreshCh = true }
         }
         for (const [ch, tid] of Object.entries(this.upTasks)) {
           const v = this.upscale[tid]
-          if (v && TERMINAL.includes(v.status)) { delete this.upTasks[ch]; refreshUp = true }
+          if (v && finished(v.status)) { delete this.upTasks[ch]; refreshUp = true }
         }
         // Catch upscales for the open manga not tracked per-chapter (e.g. "escalar todo"),
         // refreshing only ONCE per newly-completed task (not every 500ms tick).
@@ -1008,7 +985,7 @@ export const useMangaStore = defineStore('manga', {
       let changed = false
       for (const v of Object.values(this.downloads)) {
         if (v.title !== j.title) continue
-        const ch = String(v.chapter || '')
+        const ch = String(v.chapter ?? '')
         if (!ch || !j.waiting.has(ch)) continue
         if (_DL_ACTIVE.has(v.status)) continue      // sigue en marcha: esperar
         // OJO: las descargas terminan en 'complete', NO en 'done' (download.py). Comparar con
@@ -1055,8 +1032,8 @@ export const useMangaStore = defineStore('manga', {
       const curId = this.current?.id
       if (!curId) return
       for (const [tid, v] of Object.entries(this.downloads)) {
-        if (v.title !== curId || _TASK_TERMINAL.includes(v.status)) continue
-        const ch = String(v.chapter || '')
+        if (v.title !== curId || finished(v.status)) continue
+        const ch = String(v.chapter ?? '')
         if (ch && !(ch in this.dlTasks)) this.dlTasks[ch] = tid
       }
     },
@@ -1240,7 +1217,7 @@ export const useMangaStore = defineStore('manga', {
           // If a translation/version-download is already running for this manga, rebind the
           // modal's contextual progress immediately (don't wait for the next 500ms SSE tick).
           this._reconcileTransplant()
-          // Rebuild chapter download tracking so mid-download re-opens show the progress ring
+          // Rebuild chapter download tracking so mid-download re-opens show the progress
           // instead of the partial pages.
           this._reconcileDownloads()
           // Una cadena con traducción que terminó de descargar sin la pestaña abierta queda lista
@@ -1258,6 +1235,10 @@ export const useMangaStore = defineStore('manga', {
       this.recsFor = null
       this.mdChaptersLoading = false
       this.sourceLoading = false
+      if (this.current?.id !== (manga.id || manga.name)) {
+        this.dlTasks = {}
+        this.upTasks = {}
+      }
       this.current = {
         id: manga.id || manga.name, name: manga.name, cover: manga.cover, source_meta: manga.source_meta,
         mdOnly: !!manga.mdOnly, trackedOnly: !!manga.trackedOnly,
@@ -1766,14 +1747,16 @@ export const useMangaStore = defineStore('manga', {
       const src = this.effectiveSource
       const sid = ch._sourceId || ch.id
       if (!src || !sid) return
+      const tasks = this.dlTasks
+      const title = this.current.id
       const chKey = String(ch.chapter)
-      this.dlTasks[chKey] = taskId(this.current.id, chKey, 'download')
+      tasks[chKey] = taskId(title, chKey, 'download')
       try {
         const pg = await api.get(`/api/sources/chapter/${sid}/pages`)
         const pageUrls = pg.pages || []
-        if (!pageUrls.length) { ui.toast('Capítulo sin páginas', 'error'); delete this.dlTasks[chKey]; return }
+        if (!pageUrls.length) { ui.toast('Capítulo sin páginas', 'error'); delete tasks[chKey]; return }
         const res = await api.post('/api/download/download_source_chapter', {
-          title: this.current.id,
+          title,
           chapter: ch.chapterNorm || ch.chapterNumber || ch.chapter,
           pageUrls,
           sourceId: src.sourceId,
@@ -1788,19 +1771,21 @@ export const useMangaStore = defineStore('manga', {
           ...(useRootsStore().target ? { root: useRootsStore().target } : {}),
         })
         // Use real task_id if different from estimated
-        if (res.task_id) this.dlTasks[chKey] = res.task_id
-      } catch (_) { ui.toast('No se pudo descargar', 'error'); delete this.dlTasks[chKey] }
+        if (res.task_id) tasks[chKey] = res.task_id
+      } catch (_) { ui.toast('No se pudo descargar', 'error'); delete tasks[chKey] }
     },
 
     async downloadMdChapter(ch, opts = {}) {
       const ui = useUiStore()
       const cid = ch._mdChapterId
       if (!cid) return
+      const tasks = this.dlTasks
+      const title = this.current.id
       const chKey = String(ch.chapter)
-      this.dlTasks[chKey] = taskId(this.current.id, chKey, 'download')
+      tasks[chKey] = taskId(title, chKey, 'download')
       try {
         const res = await api.post('/api/download/download_chapter', {
-          title: this.current.id, chapter: ch.chapter, chapterId: cid, mangaId: this.mdId,
+          title, chapter: ch.chapter, chapterId: cid, mangaId: this.mdId,
           ...(opts.chainUpscale ? {
             chain_upscale: true,
             chain_eco: opts.chainEco ?? this.eco,
@@ -1808,8 +1793,8 @@ export const useMangaStore = defineStore('manga', {
           } : {}),
           ...(useRootsStore().target ? { root: useRootsStore().target } : {}),
         })
-        if (res.task_id) this.dlTasks[chKey] = res.task_id
-      } catch (_) { ui.toast('No se pudo iniciar la descarga', 'error'); delete this.dlTasks[chKey] }
+        if (res.task_id) tasks[chKey] = res.task_id
+      } catch (_) { ui.toast('No se pudo iniciar la descarga', 'error'); delete tasks[chKey] }
     },
 
     // manga.trackedId is the local_library.json key (MangaDex uuid / src_* composite /
@@ -1866,7 +1851,7 @@ export const useMangaStore = defineStore('manga', {
           // cada original (nunca cruza de disco). Mandarlo rompía el escalado con un 404
           // «Folder not found» en cuanto el disco elegido no era el de la obra.
         })
-        // Use the backend's real task id so the progress ring matches SSE keys
+        // Use the backend's real task id so the progress matches SSE keys
         // even if the optimistic id normalization differs.
         if (res?.task_id && this.current?.id === title) this.upTasks[chKey] = res.task_id
         if (!opts.silent) useUiStore().toast(`Escalando 4K · cap. ${chapter}`, 'info')
@@ -2008,18 +1993,21 @@ export const useMangaStore = defineStore('manga', {
     },
     setEco(v) { this.eco = v; localStorage.setItem('upscale-eco', v ? '1' : '0'); api.post('/api/upscale/mode', { eco: v }).catch(() => {}) },
     async repairChapter(chapter) {
+      const tasks = this.upTasks
+      const title = this.current.id
       const chKey = String(chapter)
-      this.upTasks[chKey] = taskId(this.current.id, chKey, 'upscale')
+      tasks[chKey] = taskId(title, chKey, 'upscale')
       try {
-        await api.post('/api/upscale/repair_chapter', { title: this.current.id, chapter, eco: this.eco })
+        await api.post('/api/upscale/repair_chapter', { title, chapter, eco: this.eco })
         useUiStore().toast(`Reparando cap. ${chapter}`, 'info')
-      } catch (_) { useUiStore().toast('No se pudo reparar', 'error'); delete this.upTasks[chKey] }
+      } catch (_) { useUiStore().toast('No se pudo reparar', 'error'); delete tasks[chKey] }
     },
     async cancelUpscale(chapter) {
       const chKey = String(chapter)
       // Use the real task id stored when the upscale started (falls back to the
-      // optimistic one), then drop it so the progress ring disappears at once.
-      const tid = this.upTasks[chKey] || taskId(this.current.id, chapter, 'upscale')
+      // optimistic one), then drop it so the progress disappears at once.
+      const job = this.chapterJobs[chKey]
+      const tid = job?.kind === 'upscale' ? job.id : this.upTasks[chKey] || taskId(this.current.id, chapter, 'upscale')
       delete this.upTasks[chKey]
       this._markCancelled(tid)
       try { await api.post(`/api/upscale/cancel/${encodeURIComponent(tid)}`, {}) } catch (_) {}
@@ -2027,7 +2015,7 @@ export const useMangaStore = defineStore('manga', {
       // its final 4K/partial state.
       setTimeout(() => this._refreshUpscaled(), 1500)
     },
-    // Hide a task from the queue + modal ring immediately, surviving SSE overwrites
+    // Hide a task from the queue + modal progress immediately, surviving SSE overwrites
     // until the backend reports it as stopped.
     _markCancelled(id) {
       if (!this.cancelledIds.includes(id)) this.cancelledIds = [...this.cancelledIds, id]
@@ -2186,7 +2174,7 @@ export const useMangaStore = defineStore('manga', {
 
     /* ── Task queue actions ─────────────────────────────────────────────── */
     async cancelTask(task) {
-      // Hide it from the queue (and the modal ring if visible) right away.
+      // Hide it from the queue (and the modal progress if visible) right away.
       this._markCancelled(task.id)
       try {
         if (task.kind === 'download') await api.post(`/api/download/cancel/${encodeURIComponent(task.id)}`, {})
@@ -2364,9 +2352,11 @@ export const useMangaStore = defineStore('manga', {
       // carpeta bajo un task 'all') por eso el lote "no funcionaba". Silencioso por
       // capítulo (un solo toast resumen al final); el worker GPU es una cola única, así
       // que lanzarlos en ráfaga es equivalente a pulsar el botón individual N veces.
+      const title = opts.title || this.current?.id
+      if (!title) return
       let started = 0
       for (const ch of targets) {
-        if (await this.upscaleChapter(ch, { ...opts, silent: true })) started++
+        if (await this.upscaleChapter(ch, { ...opts, title, silent: true })) started++
       }
       if (started) ui.toast(`Escalando ${started} capítulo(s) a 4K`, 'info')
       else ui.toast('No se pudo iniciar el escalado', 'error')
@@ -2388,7 +2378,7 @@ export const useMangaStore = defineStore('manga', {
       for (const c of rows) {
         // capítulo ya local (no es fila de fuente/MD/multi) → nada que descargar
         if (!c._sourceId && !c._mdChapterId && !c._covMulti) continue
-        if (this.downloadByChapter[c.chapter] || this.dlTasks[String(c.chapter)]) continue
+        if (this.chapterJobs[c.chapter]?.kind === 'download' || this.dlTasks[String(c.chapter)]) continue
         if (c._assignedSource) vg.downloadChapterFrom(c.chapter, c._assignedSource, chainOpts)
         else if (c._sourceId) this.downloadSourceChapter(c, chainOpts)
         else if (c._mdChapterId) this.downloadMdChapter(c, chainOpts)

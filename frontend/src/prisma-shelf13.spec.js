@@ -398,3 +398,44 @@ it('ordena las altas del mismo día y busca también por el título de seguimien
   await wrapper.get('input[placeholder="Buscar en mi manga…"]').setValue('jardin')
   expect(gridIds(wrapper)).toEqual(['C'])
 })
+
+it('recupera la cola y el progreso por obra sin esperar al hover ni a otro POST', async () => {
+  const { manga, wrapper } = mangaModal(newPinia(), { chapters: [{ chapter: '1' }, { chapter: '2' }] })
+  manga.upscale = {
+    lote: { title: 'Estante', chapter: '1', status: 'upscaling', waiting: true, total: 10 },
+    otro: { title: 'Otro', chapter: '2', status: 'upscaling', color: true },
+  }
+  await nextTick()
+  const row = wrapper.get('[data-manga-chapter="1"]')
+  expect(row.text()).toContain('Escalado en cola')
+  expect(wrapper.find('[data-manga-chapter="2"] .chap__job').exists()).toBe(false)
+  Object.assign(manga.upscale.lote, { waiting: false, progress: 6 })
+  await nextTick()
+  expect(row.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('60')
+  manga.upscale.lote.status = 'done'
+  await nextTick()
+  expect(row.find('.chap__job').exists()).toBe(false)
+  expect(row.find('[data-tip="Escalar a 4K"]').exists()).toBe(true)
+})
+
+it('muestra la descarga de una fuente con y sin total conocido', async () => {
+  const { manga, wrapper } = mangaModal(newPinia(), { sourceChapters: [{ id: 'source-2', chapterNorm: '2', pageCount: 10 }] })
+  manga.downloads = { dl: { title: 'Estante', chapter: '2', status: 'downloading', progress: 3 } }
+  await nextTick()
+  const row = wrapper.get('[data-manga-chapter="2"]')
+  expect(row.text()).toContain('Descargando')
+  expect(row.get('[role="progressbar"]').attributes('aria-valuenow')).toBeUndefined()
+  manga.downloads.dl.total = 10
+  await nextTick()
+  expect(row.text()).toContain('30%')
+})
+
+it('conserva la obra de un lote aunque cambie la ficha mientras se encola', async () => {
+  const { manga } = mangaModal(newPinia(), { chapters: [{ chapter: '1' }, { chapter: '2' }] })
+  const start = vi.spyOn(manga, 'upscaleChapter').mockImplementation(async () => {
+    manga.current = { id: 'Otra', name: 'Otra' }
+    return true
+  })
+  await manga.upscaleChapters(['1', '2'])
+  expect(start.mock.calls.map(([, opts]) => opts.title)).toEqual(['Estante', 'Estante'])
+})

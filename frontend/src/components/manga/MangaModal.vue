@@ -5,6 +5,7 @@ import { buildVolumeExportPlan } from '@/lib/volumeExport'
 import { usePrisma } from '@/lib/usePrisma'
 import { tintArtwork } from '@/lib/prismaPalette'
 import { contextualRef, rememberedRef, viewPositions, viewMemoryKey } from '@/lib/viewMemory'
+import ChapterJob from './ChapterJob.vue'
 import TaskProgress from '@/components/ui/TaskProgress.vue'
 import ContentPanel from '@/components/ui/ContentPanel.vue'
 import { computed, nextTick, ref, watch, onUnmounted, onMounted } from 'vue'
@@ -1718,22 +1719,18 @@ useModal(() => !!m.value && !store.reader, closeModal, modalEl)
                   <span class="chap__pages" v-else>MangaDex</span>
                 </div>
 
-                <div class="chap__actions">
+                <div v-if="store.chapterJobs[c.chapter]" class="chap__job">
+                  <ChapterJob :task="store.chapterJobs[c.chapter]" :chapter="c.chapter" />
+                  <button v-if="store.chapterJobs[c.chapter].kind === 'upscale' && !store.chapterJobs[c.chapter].color"
+                          class="ib ib--danger" aria-label="Cancelar escalado" data-tip="Cancelar" @click="store.cancelUpscale(c.chapter)">
+                    <Icon name="close" :size="13" />
+                  </button>
+                </div>
+                <div v-else class="chap__actions">
                   <!-- multi-fuente: capítulo conocido en cobertura pero aún no descargado.
                        Mismas dos acciones que un capítulo externo normal (Leer/Descargar) —
                        ambas resuelven la fuente en el momento vía chapter_urls. -->
                   <template v-if="c._covMulti">
-                    <template v-if="store.downloadByChapter[c.chapter]">
-                      <div class="chap__dlprog">
-                        <svg class="dl-ring" viewBox="0 0 24 24">
-                          <circle class="dl-ring__track" cx="12" cy="12" r="9" />
-                          <circle class="dl-ring__fill" cx="12" cy="12" r="9"
-                            :style="{ strokeDashoffset: 56.5 - (56.5 * (store.downloadByChapter[c.chapter].pct / 100)) }" />
-                        </svg>
-                        <span class="chap__dlprog-n">{{ store.downloadByChapter[c.chapter].total ? store.downloadByChapter[c.chapter].pct + '%' : '···' }}</span>
-                      </div>
-                    </template>
-                    <template v-else>
                       <button class="chap__dlbtn chap__dlbtn--ghost"
                         :disabled="onlineBusyKey(c) === store.onlineLoadingId" @click="store.readOnline(c)">
                         <Spinner v-if="onlineBusyKey(c) === store.onlineLoadingId" :size="13" /><Icon v-else name="library" :size="14" /> Leer
@@ -1741,22 +1738,10 @@ useModal(() => !!m.value && !store.reader, closeModal, modalEl)
                       <button class="chap__dlbtn" :disabled="!c._assignedSource" @click="vg.downloadChapterFrom(c.chapter, c._assignedSource)">
                         <Icon name="download" :size="14" /> Descargar
                       </button>
-                    </template>
                   </template>
-                  <!-- Source / MD chapter: download button with spinner -->
+                  <!-- Fuente externa o MangaDex -->
                   <template v-else-if="c._sourceId || c._mdChapterId">
                     <span v-if="c._mdGroup || c._mdTitle" class="chap__srcmeta">{{ c._mdGroup || c._scanlator }}<template v-if="c._mdTitle"> · {{ c._mdTitle }}</template></span>
-                    <template v-if="store.downloadByChapter[c.chapter]">
-                      <div class="chap__dlprog">
-                        <svg class="dl-ring" viewBox="0 0 24 24">
-                          <circle class="dl-ring__track" cx="12" cy="12" r="9" />
-                          <circle class="dl-ring__fill" cx="12" cy="12" r="9"
-                            :style="{ strokeDashoffset: 56.5 - (56.5 * (store.downloadByChapter[c.chapter].pct / 100)) }" />
-                        </svg>
-                        <span class="chap__dlprog-n">{{ store.downloadByChapter[c.chapter].total ? store.downloadByChapter[c.chapter].pct + '%' : '···' }}</span>
-                      </div>
-                    </template>
-                    <template v-else>
                       <button class="chap__dlbtn chap__dlbtn--ghost"
                         :disabled="onlineBusyKey(c) === store.onlineLoadingId" @click="store.readOnline(c)">
                         <Spinner v-if="onlineBusyKey(c) === store.onlineLoadingId" :size="13" /><Icon v-else name="library" :size="14" /> Leer
@@ -1765,35 +1750,17 @@ useModal(() => !!m.value && !store.reader, closeModal, modalEl)
                         @click="c._assignedSource ? vg.downloadChapterFrom(c.chapter, c._assignedSource) : (c._sourceId ? store.downloadSourceChapter(c) : store.downloadMdChapter(c))">
                         <Icon name="download" :size="14" /> Descargar
                       </button>
-                    </template>
                   </template>
-                  <!-- running upscale -->
-                  <template v-else>
-                  <div v-if="store.upscaleByChapter[c.chapter]" class="chap__dlprog">
-                    <svg class="dl-ring" viewBox="0 0 24 24">
-                      <circle class="dl-ring__track" cx="12" cy="12" r="9" />
-                      <circle class="dl-ring__fill" cx="12" cy="12" r="9" :style="{ strokeDashoffset: 56.5 - (56.5 * (store.upscaleByChapter[c.chapter].pct / 100)) }" />
-                    </svg>
-                    <span class="chap__dlprog-n">{{ store.upscaleByChapter[c.chapter].total ? store.upscaleByChapter[c.chapter].pct + '%' : '···' }}</span>
-                    <button class="ib ib--danger" data-tip="Cancelar" @click="store.cancelUpscale(c.chapter)"><Icon name="close" :size="13" /></button>
-                  </div>
                   <template v-else>
                     <button class="ib ib--lbl" :class="{ 'ib--read': readMarks[c.chapter] }" :data-tip="readMarks[c.chapter] ? 'Marcar no leído' : 'Marcar leído'" @click="store.toggleChapterRead(c.chapter)"><Icon name="check" :size="14" /><em>{{ readMarks[c.chapter] ? 'No leído' : 'Leído' }}</em></button>
                     <button class="ib ib--lbl" data-tip="Leer el arte original (sin escalar ni traducir)" @click="store.read(c.chapter, 'original')"><Icon name="library" :size="14" /><em>Original</em></button>
                     <button v-if="upState(c.chapter) === 'partial'" class="ib ib--lbl ib--warn" data-tip="Reparar upscale" @click="store.repairChapter(c.chapter)"><Icon name="spark" :size="14" /><em>Reparar</em></button>
                     <button v-else-if="upState(c.chapter) !== true" class="ib ib--lbl ib--accent" data-tip="Escalar a 4K" @click="store.upscaleChapter(c.chapter, m.source_meta?.imported ? { excludePages: store.excludedPages } : {})"><Icon name="spark" :size="14" /><em>4K</em></button>
                     <template v-if="hasColorModel">
-                      <div v-if="store.colorByChapter[c.chapter] && store.colorByChapter[c.chapter].status === 'upscaling'" class="chap__dlprog" :data-tip="`Color: ${store.colorByChapter[c.chapter].pct}%`">
-                        <svg class="dl-ring" viewBox="0 0 24 24">
-                          <circle class="dl-ring__track" cx="12" cy="12" r="9" />
-                          <circle class="dl-ring__fill" cx="12" cy="12" r="9" :style="{ strokeDashoffset: 56.5 - (56.5 * (store.colorByChapter[c.chapter].pct / 100)) }" />
-                        </svg>
-                      </div>
-                      <button v-else-if="store.colorDone[String(c.chapter)]" class="ib ib--colordone" data-tip="Páginas a color ya escaladas" disabled><Icon name="palette" :size="14" /></button>
+                      <button v-if="store.colorDone[String(c.chapter)]" class="ib ib--colordone" data-tip="Páginas a color ya escaladas" disabled><Icon name="palette" :size="14" /></button>
                       <button v-else class="ib ib--color" data-tip="Escalar páginas a color de este capítulo (elige cuáles)" @click="store.openColorPicker(c.chapter)"><Icon name="palette" :size="14" /></button>
                     </template>
                     <button class="ib ib--lbl ib--danger" data-tip="Borrar capítulo" @click="store.deleteChapter(c.chapter)"><Icon name="close" :size="14" /><em>Borrar</em></button>
-                  </template>
                   </template>
                 </div>
               </li>
@@ -2420,7 +2387,8 @@ useModal(() => !!m.value && !store.reader, closeModal, modalEl)
 .chap:hover .chap__actions,
 .chap:focus-within .chap__actions { visibility: visible; opacity: 1; }
 /* Con una tarea en marcha el progreso manda: se ve siempre, aunque no haya ratón encima. */
-.chap__actions:has(.chap__dlprog) { visibility: visible; opacity: 1; }
+.chap__job { display: grid; grid-template-columns: auto 2rem; align-items: center; gap: var(--s-2); flex-shrink: 0; }
+.chap.chap--read:has(.chap__job) { opacity: 1; }
 @media (hover: none) { .chap__actions { visibility: visible; opacity: 1; } }
 .chap--sel { background: var(--azure-haze); border-color: color-mix(in srgb, var(--azure) 45%, transparent); }
 .chap--sel:hover { background: color-mix(in oklab, var(--azure) 20%, transparent); }
@@ -2535,21 +2503,6 @@ useModal(() => !!m.value && !store.reader, closeModal, modalEl)
 .chap__dlbtn--ghost { color: var(--ink-soft); border-color: var(--line-2); }
 .chap__dlbtn--ghost:hover:not(:disabled) { color: var(--azure-bright); border-color: var(--azure); background: var(--azure-haze); }
 .chap__srcmeta { font-size: var(--fs-2xs); color: var(--ink-ghost); max-width: 8.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chap__dlprog { display: inline-flex; align-items: center; gap: var(--s-2); padding: 4px 0.625rem; border-radius: var(--r-sm); background: var(--azure-haze); border: 1px solid var(--azure); }
-/* ANCHO FIJO a propósito. El número era `v-if="…total"`, así que un capítulo EN COLA (aún sin
-   total) no lo pintaba y su recuadro azul salía más estrecho que el que ya descarga: en una lista
-   de capítulos en cola se veía un escalón de anchuras. Ahora siempre hay número («···» mientras
-   no se sabe) y el ancho no baila entre «5%» y «100%». */
-.chap__dlprog-n { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--azure-bright);
-  width: 2.25rem; text-align: right; flex-shrink: 0; }
-.dl-ring { width: 1rem; height: 1rem; flex-shrink: 0; }
-.dl-ring__track { fill: none; stroke: var(--surface-3); stroke-width: 3; }
-.dl-ring__fill { fill: none; stroke: var(--azure); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 56.5; transform: rotate(-90deg); transform-origin: 12px 12px; transition: stroke-dashoffset .4s var(--ease-silk); }
-
-.chap__prog { display: flex; align-items: center; gap: var(--s-2); }
-.chap__prog-bar { width: 5rem; height: 4px; border-radius: var(--r-pill); background: var(--surface-3); overflow: hidden; }
-.chap__prog-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--cyan), var(--azure)); transition: width var(--t-base); }
-.chap__prog-n { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--cyan); }
 
 .modal-enter-active, .modal-leave-active { transition: opacity var(--t-base); }
 .modal-enter-active .modal { transition: transform var(--t-base) var(--ease-snap); }
